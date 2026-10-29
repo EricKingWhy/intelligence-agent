@@ -26,11 +26,11 @@ from agent_harness.memory.v2.capability import (
 )
 from agent_harness.memory.v2.commands import (
     _REMEMBER_NEGATION,
+    authorize_memory_use,
     current_user_message,
     explicit_forget_matches,
     explicit_forget_query_matches,
     has_forget_intent,
-    trusted_identity_for_session,
 )
 from agent_harness.memory.v2.formation import MemoryPayload
 from agent_harness.memory.v2.memory_tool import _grounded_in_user_message
@@ -41,7 +41,6 @@ from agent_harness.memory.v2.types import (
     EvidenceItem,
     MemoryDraftV2,
     MemoryKind,
-    MemoryScope,
     MemoryStatus,
     MemoryTier,
     ProceduralPayload,
@@ -59,11 +58,11 @@ logger = logging.getLogger(__name__)
 
 
 #: 内容侧的"偏好/画像类"信号（#1353 §0 裁决 3 的 kind 推断表：target=user **或**内容为
-#: 偏好/画像类）。ponytail: 词面启发式，只在**没给 target** 时兜底；误判代价不止文件分拣
-#: ——`tier=profile` 还强制 `USER_GLOBAL` + `project_id=None`（§4.2），一条项目事实会被
-#: 提升成跨项目用户画像，影响注入范围。假阳性样例：`I am using PostgreSQL 16 for this
-#: project`（`I am`）、`We always run migrations before deploy`（`We always`）、
-#: `我是不是该用 pytest-xdist`（`我是`）。模型显式传 `target="memory"` 可否决。
+#: 偏好/画像类）。ponytail: 词面启发式，只在**没给 target** 时兜底；误判代价是文件分拣
+#: ——`tier=profile` 落 USER.md（每次注入的画像），一条环境事实会被提升成用户画像。假阳性
+#: 样例：`I am using PostgreSQL 16 for this project`（`I am`）、`We always run migrations
+#: before deploy`（`We always`）、`我是不是该用 pytest-xdist`（`我是`）。模型显式传
+#: `target="memory"` 可否决。
 _PROFILE_CONTENT = re.compile(
     r"\b(?:i|we)\s+(?:prefer|like|love|enjoy|always|usually|never|am|'m)\b|"
     r"\bmy\s+(?:name|role|job|title|timezone|preferred|favorite|favourite)\b|"
@@ -200,7 +199,7 @@ class _RememberV2Args(BaseModel):
 
     @model_validator(mode="after")
     def _kind_tier_payload_combination(self) -> _RememberV2Args:
-        # scope/project 由 execute 期按身份决定，模型可控的组合错误只有这两条；
+        # 模型可控的组合错误只有这一条（#1495：scope/project 已不在参数面）；
         # 在参数面提前拦截（权威规则见 types.assert_content_contract），报错经执行器
         # 带规则文本回模型自纠，而不是走进 execute 后被防泄漏分支吞成通用文案。
         assert self.kind is not None and self.tier is not None and self.payload is not None
@@ -292,18 +291,10 @@ class RememberMemoryV2Tool(Tool):
                     SECRET_CONTENT_REJECTION,
                     MemoryRejectionReason.SECRET_CONTENT,
                 )
-            trusted = trusted_identity_for_session(session_id, self._workspace_index)
+            authorize_memory_use()
             event_text = source_text
-            # §4.2：profile 档位只承载 user_global 的 semantic——用户画像不随项目走。
-            profile = args.tier is MemoryTier.PROFILE
-            scope = (
-                MemoryScope.USER_GLOBAL
-                if profile or trusted.project_id is None
-                else MemoryScope.PROJECT
-            )
             draft = MemoryDraftV2(
-                kind=args.kind, tier=args.tier, scope=scope,
-                project_id=trusted.project_id if scope is MemoryScope.PROJECT else None,
+                kind=args.kind, tier=args.tier,
                 content=args.content, payload=args.payload,
                 importance=args.importance, strength=args.strength,
                 source_type=SourceType.EXPLICIT_COMMAND, source_session_id=session_id,
@@ -316,7 +307,7 @@ class RememberMemoryV2Tool(Tool):
             # #1438：垫片是显式前台指令，自己钉住来源（环境里可能残留后台标）。
             token = set_origin(FOREGROUND)
             try:
-                record = await self._service.create(draft, trusted)
+                record = await self._service.create(draft)
             finally:
                 reset_origin(token)
             record_memory_change(
@@ -421,11 +412,11 @@ class ForgetMemoryV2Tool(Tool):
             suggested_action="用 retrieve_memory 核对删除状态；未知结果时不要盲目重复删除。",
         )
 
-    async def _delete(self, memory_id: str, trusted: Any) -> Any:
+    async def _delete(self, memory_id: str) -> Any:
         """#1438：删除落盘前钉 FOREGROUND（垫片是显式前台指令），退出即还原。"""
         token = set_origin(FOREGROUND)
         try:
-            return await self._service.delete(memory_id, trusted)
+            return await self._service.delete(memory_id)
         finally:
             reset_origin(token)
 
@@ -445,14 +436,14 @@ class ForgetMemoryV2Tool(Tool):
                             "请把 query 改成用户本轮消息里的原话后重试。没有删除。",
                     error_code=ErrorCode.PERMISSION_DENIED,
                 )
-            trusted = trusted_identity_for_session(session_id, self._workspace_index)
+            authorize_memory_use()
             if args.memory_id is not None:
                 if not explicit_forget_matches(source_text, args.memory_id):
                     return ToolResult.failure(
                         message="用户必须在本轮消息中明确选择该 memory_id；没有删除。",
                         error_code=ErrorCode.PERMISSION_DENIED,
                     )
-                receipt = await self._delete(args.memory_id, trusted)
+                receipt = await self._delete(args.memory_id)
                 record_forget(
                     entry_point=ENTRY_TOOL, memory_id=args.memory_id,
                     outcome=OUTCOME_FORGOTTEN if receipt.deleted else OUTCOME_ABSENT,
@@ -463,7 +454,7 @@ class ForgetMemoryV2Tool(Tool):
                 )
 
             matches = await self._service.list_records(
-                trusted, query=args.query, status=MemoryStatus.ACTIVE, limit=3,
+                query=args.query, status=MemoryStatus.ACTIVE, limit=3,
             )
             if not matches:
                 return ToolResult.success(message="没有找到匹配的 active V2 记忆。", data={"matches": []})
@@ -472,12 +463,12 @@ class ForgetMemoryV2Tool(Tool):
                     message="找到多条匹配记忆，未删除任何记录；请把用户选中的 memory_id 交给工具。",
                     data={"selection_required": True, "matches": [
                         {"memory_id": record.id, "content": record.content,
-                         "kind": record.kind.value, "scope": record.scope.value}
+                         "kind": record.kind.value}
                         for record in matches
                     ]},
                 )
             record = matches[0]
-            receipt = await self._delete(record.id, trusted)
+            receipt = await self._delete(record.id)
             record_forget(
                 entry_point=ENTRY_TOOL, memory_id=record.id,
                 outcome=OUTCOME_FORGOTTEN if receipt.deleted else OUTCOME_ABSENT,
@@ -488,10 +479,11 @@ class ForgetMemoryV2Tool(Tool):
                     entry_point=ENTRY_TOOL, memory_id=args.memory_id,
                     outcome=OUTCOME_ABSENT,
                 )
-            return ToolResult.success(message="该 V2 记忆不存在或当前身份不可见。", data={"deleted": False})
+            return ToolResult.success(message="该 V2 记忆不存在。", data={"deleted": False})
         except PermissionError:
             return ToolResult.failure(
-                message="当前身份无权删除该 V2 记忆。", error_code=ErrorCode.PERMISSION_DENIED,
+                message="当前身份无权使用记忆（需要 user scope）。",
+                error_code=ErrorCode.PERMISSION_DENIED,
             )
         except ValueError as error:
             logger.info("V2 explicit memory delete rejected (%s)", type(error).__name__)

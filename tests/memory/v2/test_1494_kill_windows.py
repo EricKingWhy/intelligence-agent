@@ -39,14 +39,12 @@ from agent_harness.memory.v2.markdown_store import (
     entries_digest,
 )
 from agent_harness.memory.v2.receipts import ReceiptState, ReceiptStore
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.memory.v2.write_approval import (
     APPROVED,
     PENDING,
     StagedWriteStore,
 )
 
-LOCAL = TrustedMemoryIdentity(tenant_id="local", user_id="local")
 EXISTING = "已有偏好：使用 pnpm"
 CONTENT = "新偏好：提交前先跑 ruff"
 
@@ -262,22 +260,22 @@ async def test_kill_before_approval_status_retry_replays_once(tmp_path: Path) ->
     _seed(tmp_path, "memory", [EXISTING])
     staged = _staged(tmp_path)
     record = await staged.stage(
-        {"target": "memory", "action": "add", "content": CONTENT}, None, LOCAL)
+        {"target": "memory", "action": "add", "content": CONTENT}, None)
 
     await _kill_at("before_approval_status", tmp_path, record.id)
 
     # 窗口现场：内容已经由审批重放发布（stgp_ 回执 COMMITTED），状态仍是 pending
     assert _read(_memory_path(tmp_path)).count(CONTENT) == 1
-    after_kill = await _staged(tmp_path).get(record.id, LOCAL)
+    after_kill = await _staged(tmp_path).get(record.id)
     assert after_kill is not None and after_kill.status == PENDING
     assert _receipt(tmp_path, f"stgp_{record.id}")["state"] == ReceiptState.COMMITTED
 
-    decision, response = await _staged(tmp_path).approve(record.id, LOCAL)
+    decision, response = await _staged(tmp_path).approve(record.id)
 
     assert decision.allow is True
     assert response is not None and response.get("success") is True
     assert _read(_memory_path(tmp_path)).count(CONTENT) == 1, "重试审批不得写第二份"
-    approved = await _staged(tmp_path).get(record.id, LOCAL)
+    approved = await _staged(tmp_path).get(record.id)
     assert approved is not None and approved.status == APPROVED
     assert _receipt(tmp_path, f"stgp_{record.id}")["state"] == ReceiptState.COMMITTED
 

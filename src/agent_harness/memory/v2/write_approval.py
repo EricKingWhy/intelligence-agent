@@ -73,11 +73,7 @@ from agent_harness.memory.v2.store import (
     SqliteMemoryV2Store,
     _to_record,
 )
-from agent_harness.memory.v2.types import (
-    MemoryDraftV2,
-    MemoryStatus,
-    TrustedMemoryIdentity,
-)
+from agent_harness.memory.v2.types import MemoryDraftV2, MemoryStatus
 
 logger = logging.getLogger(__name__)
 
@@ -99,19 +95,9 @@ APPROVING_LEASE_SECONDS = APPROVING_LEASE.total_seconds()
 SCHEMA_VERSION = 1
 
 
-def _identity(trusted: TrustedMemoryIdentity) -> str:
-    """可信身份的规范化键。审批只对**同一个**身份可见，项目维度也参与。"""
-    return json.dumps(
-        {"tenant_id": trusted.tenant_id, "user_id": trusted.user_id,
-         "project_id": trusted.project_id},
-        sort_keys=True, separators=(",", ":"),
-    )
-
-
-def _identity_trusted(identity: str) -> TrustedMemoryIdentity:
-    raw = json.loads(identity)
-    return TrustedMemoryIdentity(
-        tenant_id=raw["tenant_id"], user_id=raw["user_id"], project_id=raw.get("project_id"))
+#: 旧文件（#1495 之前）里的 `identity` 字段只作**迁移来源标签**保留，不再参与可见性
+#: 判定。新写入不再产生它（裁决 7：不换名 `owner_id` 复制三元路由）。
+LEGACY_IDENTITY = "identity"
 
 
 @dataclass(frozen=True)
@@ -298,15 +284,12 @@ class StagedWriteStore:
 
     async def stage(
         self, payload: dict[str, Any], pins: list[str | None] | None,
-        trusted: TrustedMemoryIdentity,
     ) -> StagedWrite:
         record_id = f"stg_{uuid4().hex}"
         created = stamp()
         document = {
             "schema": SCHEMA_VERSION,
             "id": record_id,
-            "identity": _identity(trusted),
-            "project_id": trusted.project_id,
             "payload": payload,
             "pinned_entry": pins,
             "status": PENDING,
@@ -343,29 +326,30 @@ class StagedWriteStore:
 
     # ------------------------------------------------------------------ 查询
 
-    async def pending(self, trusted: TrustedMemoryIdentity) -> list[StagedWrite]:
-        """本身份的待审写入（旧→新）。legacy ``approving`` 超租约按 PENDING 读。"""
-        identity = _identity(trusted)
+    async def pending(self) -> list[StagedWrite]:
+        """全部待审写入（旧→新）。legacy ``approving`` 超租约按 PENDING 读。
+
+        #1495：审批队列没有身份分片——本机只有一份待审区。旧文件里残留的
+        `identity` 键被忽略（它是迁移来源标签，不是可见性谓词）。
+        """
         rows = await asyncio.to_thread(self._scan)
         wanted = [
             self._to_staged(payload) for payload in rows
-            if payload.get("identity") == identity and payload.get("status") == PENDING
+            if payload.get("status") == PENDING
         ]
         wanted.sort(key=lambda item: item.created_at)
         return wanted
 
-    async def get(self, staged_id: str, trusted: TrustedMemoryIdentity) -> StagedWrite | None:
+    async def get(self, staged_id: str) -> StagedWrite | None:
         payload = await asyncio.to_thread(self._read, staged_id)
-        if payload is None or payload.get("identity") != _identity(trusted):
+        if payload is None:
             return None
         return self._to_staged(
             {**payload, "status": self._effective_status(payload, now=datetime.now(UTC))})
 
     # ------------------------------------------------------------------ 裁决
 
-    async def approve(
-        self, staged_id: str, trusted: TrustedMemoryIdentity,
-    ) -> tuple[GateDecision, dict[str, Any] | None]:
+    async def approve(self, staged_id: str) -> tuple[GateDecision, dict[str, Any] | None]:
         """重放一条待审写入。成功 → 落盘 + 文件转 approved；pin 失效 → blocked 且**保留**。
 
         文件锁在整段重放期间持有：并发的第二个 approve 会等到第一个写完状态，然后
@@ -373,7 +357,7 @@ class StagedWriteStore:
         """
         async with async_file_lock(self._lock_path(staged_id)):
             payload = await asyncio.to_thread(self._read, staged_id)
-            if payload is None or payload.get("identity") != _identity(trusted):
+            if payload is None:
                 return GateDecision(blocked=True, message="No such pending memory write."), None
             status = self._effective_status(payload, now=datetime.now(UTC))
             if status != PENDING:
@@ -419,16 +403,14 @@ class StagedWriteStore:
                 {**payload, "status": APPROVED, "claimed_at": None,
                  "disposed_at": stamp()},
             )
-            await self._project(staged, trusted, response)
+            await self._project(staged, response)
             return GateDecision(allow=True), response
 
-    async def reject(
-        self, staged_id: str, trusted: TrustedMemoryIdentity,
-    ) -> GateDecision:
+    async def reject(self, staged_id: str) -> GateDecision:
         """CAS PENDING→REJECTED；与 approve 抢同一条记录，谁先到谁赢（文件锁）。"""
         async with async_file_lock(self._lock_path(staged_id)):
             payload = await asyncio.to_thread(self._read, staged_id)
-            if payload is None or payload.get("identity") != _identity(trusted):
+            if payload is None:
                 return GateDecision(blocked=True, message="No such pending memory write.")
             status = self._effective_status(payload, now=datetime.now(UTC))
             if status != PENDING:
@@ -445,9 +427,7 @@ class StagedWriteStore:
             )
             return GateDecision(allow=True, message="Memory write rejected.")
 
-    async def _project(
-        self, staged: StagedWrite, trusted: TrustedMemoryIdentity, response: dict[str, Any],
-    ) -> None:
+    async def _project(self, staged: StagedWrite, response: dict[str, Any]) -> None:
         """#1437：审批重放落盘后补投影（与工具直写同一入口）。
 
         只在 approve **成功返回前**调用；失败只留 pending 账本与一条不含内容的 warning，
@@ -460,7 +440,7 @@ class StagedWriteStore:
         target = str(payload["target"])
         try:
             await reprojection.apply_write(
-                self.store, self.commit.engine, target, response, trusted,
+                self.store, self.commit.engine, target, response,
                 operations=payload.get("operations"),
                 content=None if payload.get("action") == "remove" else payload.get("content"),
             )
@@ -578,8 +558,6 @@ class BlockedWrite:
 
     id: str
     job_id: str
-    identity: str
-    project_id: str | None
     origin: str
     reason: str
     payload: dict[str, Any]
@@ -600,9 +578,13 @@ class BlockedDecision:
     superseded: tuple[Any, ...] = ()
 
 
-def blocked_id_for(identity: str, content_hash: str) -> str:
-    """同 identity + 同内容 ⇒ 同一个 id（文件存在即已处置过，不再问第二遍）。"""
-    digest = hashlib.sha256(f"{identity}\x00{content_hash}".encode()).hexdigest()[:32]
+def blocked_id_for(content_hash: str) -> str:
+    """同内容 ⇒ 同一个 id（文件存在即已处置过，不再问第二遍）。
+
+    #1495：去掉了 identity 前缀。剩下的是"这段内容有没有人已经下过结论"，
+    与来源身份无关（本机只有一份记忆）。
+    """
+    digest = hashlib.sha256(content_hash.encode()).hexdigest()[:32]
     return f"blk_{digest}"
 
 
@@ -628,8 +610,8 @@ class BlockedWriteStore:
     # ------------------------------------------------------------------ 路径
 
     @staticmethod
-    def _blocked_id(identity: str, content_hash: str) -> str:
-        return blocked_id_for(identity, content_hash)
+    def _blocked_id(content_hash: str) -> str:
+        return blocked_id_for(content_hash)
 
     def path_for(self, blocked_id: str) -> Path:
         return self.root.blocked_dir / f"{safe_id(blocked_id, what='blocked id')}.json"
@@ -656,7 +638,6 @@ class BlockedWriteStore:
     def _to_blocked(payload: dict[str, Any]) -> BlockedWrite:
         blocked_id = str(payload["id"])
         job_id = str(payload["job_id"])
-        identity = str(payload["identity"])
         body = payload.get("payload")
         if not isinstance(body, dict):
             raise TypeError(f"blocked write {blocked_id} payload is not an object")
@@ -688,8 +669,7 @@ class BlockedWriteStore:
                 raise TypeError(
                     f"blocked write {blocked_id} update action has no pin")
         return BlockedWrite(
-            id=blocked_id, job_id=job_id, identity=identity,
-            project_id=payload.get("project_id"),
+            id=blocked_id, job_id=job_id,
             origin=str(payload.get("origin") or ""), reason=str(payload.get("reason") or ""),
             payload=dict(body), status=str(payload.get("status")),
             disposition_note=payload.get("disposition_note"),
@@ -700,8 +680,7 @@ class BlockedWriteStore:
     # ------------------------------------------------------------------ 第一段：落文件
 
     async def insert(
-        self, *, job_id: str, identity: str, project_id: str | None, payload: dict[str, Any],
-        now_stamp: str | None = None,
+        self, *, job_id: str, payload: dict[str, Any], now_stamp: str | None = None,
     ) -> str | None:
         """落一条 blocked；同一 identity 已有同内容（任意状态）⇒ 返回 `None`。
 
@@ -711,13 +690,11 @@ class BlockedWriteStore:
         """
         canonical = _canonical_payload(payload)
         digest = hashlib.sha256(canonical.encode()).hexdigest()
-        blocked_id = self._blocked_id(identity, digest)
+        blocked_id = self._blocked_id(digest)
         document = {
             "schema": SCHEMA_VERSION_BLOCKED,
             "id": blocked_id,
             "job_id": job_id,
-            "identity": identity,
-            "project_id": project_id,
             "origin": "background_review",
             "reason": BLOCKED_REASON,
             "payload": payload,
@@ -764,23 +741,10 @@ class BlockedWriteStore:
                 found.append(payload)
         return found
 
-    async def list_for(
-        self, tenant_id: str, user_id: str, *, project_id: str | None = None,
-    ) -> list[BlockedWrite]:
-        """本体身份可见的行。identity 的解析只在这一处（串格式由 `_identity` 独占）。"""
+    async def list_for(self) -> list[BlockedWrite]:
+        """全部被拦下的写入（旧→新）。#1495：没有身份/项目分片。"""
         rows = await asyncio.to_thread(self._scan)
-        wanted: list[BlockedWrite] = []
-        for payload in rows:
-            try:
-                owner = _identity_trusted(str(payload["identity"]))
-            except (KeyError, TypeError, ValueError) as error:
-                logger.warning("blocked write has bad identity, skipped: %s", error)
-                continue
-            if (owner.tenant_id, owner.user_id) != (tenant_id, user_id):
-                continue
-            if project_id is not None and payload.get("project_id") != project_id:
-                continue
-            wanted.append(self._to_blocked(payload))
+        wanted = [self._to_blocked(payload) for payload in rows]
         wanted.sort(key=lambda item: (item.created_at, item.id))
         return wanted
 
@@ -790,9 +754,7 @@ class BlockedWriteStore:
 
     # ------------------------------------------------------------------ 第二段：处置
 
-    async def promote(
-        self, blocked_id: str, trusted: TrustedMemoryIdentity,
-    ) -> BlockedDecision:
+    async def promote(self, blocked_id: str) -> BlockedDecision:
         """按 payload 重放一条被拦下的写入。
 
         顺序（ADR-0058 D8）：pin 复核 → records（未提交）→ 内容发布（`blkp_` 回执）→
@@ -804,13 +766,6 @@ class BlockedWriteStore:
         async with async_file_lock(self._lock_path(blocked_id)):
             payload = await asyncio.to_thread(self._read, blocked_id)
             if payload is None:
-                raise KeyError(blocked_id)
-            try:
-                owner = _identity_trusted(str(payload["identity"]))
-            except (KeyError, TypeError, ValueError) as error:
-                # 坏 identity 与「不是你的记录」同语义：拒绝处置而不是 500（review P3-4c）。
-                raise KeyError(blocked_id) from error
-            if (owner.tenant_id, owner.user_id) != (trusted.tenant_id, trusted.user_id):
                 raise KeyError(blocked_id)
             if payload.get("status") != BLOCKED:
                 return BlockedDecision(
@@ -846,7 +801,7 @@ class BlockedWriteStore:
                             applied=False,
                             reason=f"目标已漂移（{drift}），整条拒绝；记录保持 blocked。")
                     records, superseded, invalidated = await self._replay_in(
-                        connection, actions, owner, blocked_id=blocked_id)
+                        connection, actions, blocked_id=blocked_id)
                     # 内容在 records 事务**提交前**发布：失败 ⇒ 整个事务回滚。
                     await self._mirror(records, invalidated=(*invalidated, *superseded),
                                        blocked_id=blocked_id)
@@ -871,19 +826,11 @@ class BlockedWriteStore:
                 applied=True, reason="已放行并落盘。", records=records,
                 invalidated=invalidated, superseded=superseded)
 
-    async def discard(
-        self, blocked_id: str, trusted: TrustedMemoryIdentity,
-    ) -> BlockedDecision:
+    async def discard(self, blocked_id: str) -> BlockedDecision:
         """明确丢弃：只改状态，零记录写入。"""
         async with async_file_lock(self._lock_path(blocked_id)):
             payload = await asyncio.to_thread(self._read, blocked_id)
             if payload is None:
-                raise KeyError(blocked_id)
-            try:
-                owner = _identity_trusted(str(payload["identity"]))
-            except (KeyError, TypeError, ValueError) as error:
-                raise KeyError(blocked_id) from error
-            if (owner.tenant_id, owner.user_id) != (trusted.tenant_id, trusted.user_id):
                 raise KeyError(blocked_id)
             if payload.get("status") != BLOCKED:
                 return BlockedDecision(applied=False, reason="这条写入已被处置。")
@@ -935,7 +882,7 @@ class BlockedWriteStore:
 
     async def _replay_in(
         self, connection: aiosqlite.Connection, actions: list[dict[str, Any]],
-        owner: TrustedMemoryIdentity, *, blocked_id: str,
+        *, blocked_id: str,
     ) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]]:
         """逐条重放 payload；`(新记录, 被取代旧行, 被撤回行)`。
 
@@ -950,14 +897,14 @@ class BlockedWriteStore:
             memory_id = f"blkp-{blocked_id}-{index}"
             if action == "invalidate":
                 record = await self.writer.invalidate_in(
-                    connection, item["pin"]["memory_id"], owner)
+                    connection, item["pin"]["memory_id"])
                 invalidated.append(record)
                 records.append(record)
                 continue
             draft = MemoryDraftV2.model_validate(item["draft"])
             if action == "add":
                 records.append(await self.writer.create_in(
-                    connection, draft, owner, memory_id=memory_id))
+                    connection, draft, memory_id=memory_id))
                 continue
             previous_id = item["pin"]["memory_id"]
             previous = await _current_row(connection, previous_id)
@@ -966,7 +913,7 @@ class BlockedWriteStore:
                     _to_record(previous).model_copy(
                         update={"status": MemoryStatus.SUPERSEDED}))
             records.append(await self.writer.update_in(
-                connection, previous_id, draft, owner, new_memory_id=memory_id))
+                connection, previous_id, draft, new_memory_id=memory_id))
         return tuple(records), tuple(superseded), tuple(invalidated)
 
 

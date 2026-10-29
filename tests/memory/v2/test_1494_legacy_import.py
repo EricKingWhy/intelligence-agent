@@ -33,23 +33,54 @@ from agent_harness.memory.v2.legacy_import import (
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
 from agent_harness.memory.v2.receipts import ReceiptState, ReceiptStore
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.memory.v2.write_approval import (
     BLOCKED,
     StagedWriteStore,
-    _identity,
     blocked_id_for,
 )
 from tests.memory.v2._records import make_draft
 
-LOCAL = TrustedMemoryIdentity(tenant_id="local", user_id="local")
+
+def _legacy_identity() -> str:
+    """旧文件里的 `identity` 字段原文（#1495 起只是迁移来源标签，不参与可见性）。"""
+    return '{"project_id":null,"tenant_id":"local","user_id":"local"}'
+
+
 NOW = datetime.now(UTC)
 CONTENT_ACTIVE = "旧 job 已提交但未发布"
 CONTENT_INVALIDATED = "旧 job 里已失效的版本"
 
-#: 只有这张表在 #1494 之后不再由当前 schema 创建；其余旧表仍被创建（兼容旧库），
-#: 但运行时不再读写它们。
+#: #1494 / #1495 之后这些表都不再由当前 schema 创建（操作状态搬到文件 owner 上）。
+#: 本文件模拟**升级前的旧库**，所以必须自己把旧 DDL 建出来。
 _LEGACY_JOBS_DDL = """
+CREATE TABLE memory_v2_settings (
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    extraction_enabled INTEGER NOT NULL, recall_enabled INTEGER NOT NULL,
+    fallback_enabled INTEGER NOT NULL DEFAULT 1,
+    write_approval INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, user_id)
+);
+CREATE TABLE memory_v2_tombstones (
+    memory_id TEXT PRIMARY KEY, root_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    scope TEXT NOT NULL, project_id TEXT, version INTEGER,
+    deleted_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+    deletion_reason TEXT NOT NULL,
+    content_hashes TEXT NOT NULL, source_hashes TEXT NOT NULL
+);
+CREATE TABLE memory_v2_staged (
+    id TEXT PRIMARY KEY, identity TEXT NOT NULL, payload TEXT NOT NULL,
+    pinned_entry TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, claimed_at TEXT
+);
+CREATE TABLE memory_v2_blocked (
+    id TEXT PRIMARY KEY, job_id TEXT NOT NULL, identity TEXT NOT NULL,
+    project_id TEXT, origin TEXT NOT NULL, reason TEXT NOT NULL,
+    payload TEXT NOT NULL, content_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'blocked', disposition_note TEXT,
+    created_at TEXT NOT NULL, disposed_at TEXT,
+    UNIQUE (job_id, identity, content_hash)
+);
 CREATE TABLE memory_v2_jobs (
     job_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
     tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, project_id TEXT,
@@ -79,14 +110,14 @@ def _seed_legacy(database: Path) -> None:
         connection.commit()
 
     _insert(database, "memory_v2_settings", {
-        "tenant_id": LOCAL.tenant_id, "user_id": LOCAL.user_id,
+        "tenant_id": "local", "user_id": "local",
         "extraction_enabled": 1, "recall_enabled": 1,
         "fallback_enabled": 0, "write_approval": 1,
         "updated_at": NOW.isoformat(),
     })
     _insert(database, "memory_v2_tombstones", {
         "memory_id": "mem-legacy-deleted", "root_id": "mem-legacy-deleted",
-        "tenant_id": LOCAL.tenant_id, "user_id": LOCAL.user_id,
+        "tenant_id": "local", "user_id": "local",
         "scope": "user_global", "project_id": None, "version": 1,
         "deleted_at": (NOW - timedelta(days=1)).isoformat(),
         "expires_at": (NOW + timedelta(days=29)).isoformat(),
@@ -95,7 +126,7 @@ def _seed_legacy(database: Path) -> None:
         "source_hashes": json.dumps(["hash-source"]),
     })
     _insert(database, "memory_v2_staged", {
-        "id": "stg_legacy", "identity": _identity(LOCAL),
+        "id": "stg_legacy", "identity": _legacy_identity(),
         "payload": json.dumps(
             {"target": "memory", "action": "add", "content": "旧待审写入"},
             ensure_ascii=False),
@@ -104,7 +135,7 @@ def _seed_legacy(database: Path) -> None:
     })
     _insert(database, "memory_v2_blocked", {
         "id": "blk_legacy_row", "job_id": "legacy-job-blocked",
-        "identity": _identity(LOCAL), "project_id": None,
+        "identity": _legacy_identity(), "project_id": None,
         "origin": "background_review", "reason": "write_approval_blocked",
         "payload": json.dumps({"actions": []}), "content_hash": "hash-blocked",
         "status": "blocked", "disposition_note": None,
@@ -116,10 +147,10 @@ async def _seed_records(database: Path) -> tuple[str, str]:
     store = SqliteMemoryV2Store(database)
     await store.initialize()
     active = await store.create(
-        make_draft(content=CONTENT_ACTIVE, source_event_ids=["legacy-event-a"]), LOCAL)
+        make_draft(content=CONTENT_ACTIVE, source_event_ids=["legacy-event-a"]))
     invalidated = await store.create(
-        make_draft(content=CONTENT_INVALIDATED, source_event_ids=["legacy-event-b"]), LOCAL)
-    await store.invalidate(invalidated.id, LOCAL)
+        make_draft(content=CONTENT_INVALIDATED, source_event_ids=["legacy-event-b"]))
+    await store.invalidate(invalidated.id)
     return active.id, invalidated.id
 
 
@@ -130,7 +161,7 @@ def _seed_legacy_jobs(database: Path, active_id: str, invalidated_id: str) -> No
     ):
         _insert(database, "memory_v2_jobs", {
             "job_id": legacy_job, "idempotency_key": key,
-            "tenant_id": LOCAL.tenant_id, "user_id": LOCAL.user_id, "project_id": None,
+            "tenant_id": "local", "user_id": "local", "project_id": None,
             "session_id": "legacy-session", "run_id": "legacy-run",
             "protected_fact_token_budget": None,
             "protected_fact_extraction_state": "pending",
@@ -206,12 +237,12 @@ async def test_legacy_state_is_imported_once_and_unpublished_content_is_republis
     store = SqliteMemoryV2Store(workspace.database, state_root=workspace.state)
     staged = StagedWriteStore(workspace.state, build_markdown_commit(
         MarkdownMemoryStore(workspace.root / "memories"), workspace.root), store=store)
-    pending = await staged.pending(LOCAL)
+    pending = await staged.pending()
     assert [(item.id, item.payload["content"]) for item in pending] == [
         ("stg_legacy", "旧待审写入")]
 
     # blocked：确定性 id + 旧行 id 保留为 legacy_id
-    blocked_id = blocked_id_for(_identity(LOCAL), "hash-blocked")
+    blocked_id = blocked_id_for("hash-blocked")
     blocked = read_json(workspace.state.blocked_dir / f"{blocked_id}.json")
     assert blocked is not None
     assert (blocked["legacy_id"], blocked["status"]) == ("blk_legacy_row", BLOCKED)
@@ -388,7 +419,7 @@ async def test_expired_legacy_tombstone_is_not_imported(tmp_path: Path) -> None:
     workspace = await _workspace(tmp_path)
     _insert(workspace.database, "memory_v2_tombstones", {
         "memory_id": "mem-expired", "root_id": "mem-expired",
-        "tenant_id": LOCAL.tenant_id, "user_id": LOCAL.user_id,
+        "tenant_id": "local", "user_id": "local",
         "scope": "user_global", "project_id": None, "version": 1,
         "deleted_at": (NOW - timedelta(days=40)).isoformat(),
         "expires_at": (NOW - timedelta(days=10)).isoformat(),

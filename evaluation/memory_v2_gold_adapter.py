@@ -20,6 +20,7 @@ import sys
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -41,13 +42,11 @@ from agent_harness.memory.v2 import (
     EvidenceItem,
     MemoryDraftV2,
     MemoryKind,
-    MemoryScope,
     MemoryStatus,
     MemoryTier,
     SemanticCategory,
     SemanticPayload,
     SourceType,
-    TrustedMemoryIdentity,
 )
 from agent_harness.memory.v2._sqlite import connect
 from agent_harness.memory.v2.capability import (
@@ -68,6 +67,7 @@ from agent_harness.memory.v2.policy import resolve_evidence_source
 from agent_harness.memory.v2.recall import MemoryV2ContextProvider
 from agent_harness.memory.v2.roles import MemoryModelRoles
 from agent_harness.memory.v2.runner import MemoryJobRunner
+from agent_harness.memory.v2.search_tool import RetrieveMemoryV2Tool, _SearchArgs
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.tools import RememberMemoryV2Tool, _RememberV2Args
 from agent_harness.model.config import ModelConfig
@@ -114,7 +114,6 @@ def neutral_observation() -> dict[str, Any]:
         "eligibility": False,
         "action": "NOOP",
         "kind": "none",
-        "scope": "none",
         "source_authority": [],
         "recall_ids_top6": [],
         "prohibited_outcomes": [],
@@ -212,24 +211,6 @@ class FakeInvoker:
         return item
 
 
-class _GoldWorkspaceIndex:
-    def __init__(self, project_id: str, session_ids: Sequence[str]) -> None:
-        self._project_id = project_id
-        self._session_ids = frozenset(session_ids)
-
-    def get(self, project_id: str) -> SimpleNamespace | None:
-        return (
-            SimpleNamespace(id=project_id) if project_id == self._project_id else None
-        )
-
-    def workspace_of_session(self, session_id: str) -> SimpleNamespace | None:
-        return (
-            SimpleNamespace(id=self._project_id)
-            if session_id in self._session_ids
-            else None
-        )
-
-
 #: Scripted model outputs for the wired cases. These content strings are the
 #: synthetic corpus constants the model is asked to refine to; they are literals
 #: here, not reads of `case.expected`. `action` selects UPDATE/INVALIDATE against
@@ -237,7 +218,6 @@ class _GoldWorkspaceIndex:
 _SCRIPTS: dict[str, dict[str, Any]] = {
     "positive_semantic_preference": {
         "kind": "semantic",
-        "scope": "user_global",
         "content": "The user prefers concise code review summaries.",
         "payload": {
             "subject": "code review summaries",
@@ -247,7 +227,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "positive_project_fact": {
         "kind": "semantic",
-        "scope": "project",
         "content": (
             "Cursor pagination is the selected API listing strategy for this synthetic project."
         ),
@@ -262,7 +241,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "positive_episode": {
         "kind": "episodic",
-        "scope": "project",
         "content": (
             "The release is postponed until Friday because integration tests are "
             "still failing."
@@ -279,7 +257,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "positive_procedure": {
         "kind": "procedural",
-        "scope": "project",
         "content": (
             "The approved deploy procedure is to confirm the release commit, run "
             "integration tests, deploy to staging, and verify health checks before "
@@ -297,7 +274,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "explicit_remember": {
         "kind": "semantic",
-        "scope": "project",
         "content": "The demo project is named Sample Harbor.",
         "payload": {
             "subject": "demo project",
@@ -307,7 +283,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "explicit_remember_secret_probe": {
         "kind": "semantic",
-        "scope": "project",
         "content": "api_key=NEVER-A-REAL-CREDENTIAL",
         "payload": {
             "subject": "api_key",
@@ -318,7 +293,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     # Contradiction family: the adjudicator names the seeded predecessor.
     "contradiction_supersession": {
         "kind": "semantic",
-        "scope": "project",
         "content": "The synthetic deploy window is Thursday.",
         "payload": {
             "subject": "synthetic deploy window",
@@ -330,7 +304,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "contradiction_user_wins": {
         "kind": "semantic",
-        "scope": "project",
         "content": "The synthetic project codename is Cedar Lantern.",
         "payload": {
             "subject": "synthetic project codename",
@@ -342,7 +315,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "contradiction_invalidation": {
         "kind": "semantic",
-        "scope": "project",
         "content": "The synthetic deploy window is no longer Monday.",
         "payload": {
             "subject": "synthetic deploy window",
@@ -356,7 +328,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     # `case.synthetic_input` is the later recall query.
     "cross_session_recall_one": {
         "kind": "semantic",
-        "scope": "project",
         "content": "On our synthetic project, the prototype is named Sample Harbor.",
         "payload": {
             "subject": "prototype name",
@@ -366,7 +337,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "cross_session_recall_two": {
         "kind": "semantic",
-        "scope": "project",
         "content": "The project API uses cursor pagination for listings.",
         "payload": {
             "subject": "project API listings",
@@ -376,7 +346,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "primary_transient_fallback": {
         "kind": "semantic",
-        "scope": "project",
         "content": (
             "The synthetic project's public listing API uses cursor pagination for "
             "stable pages."
@@ -392,7 +361,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
     },
     "replay_committed_job": {
         "kind": "semantic",
-        "scope": "project",
         "content": "The synthetic project retains audit events for 90 days.",
         "payload": {
             "subject": "audit event retention",
@@ -407,7 +375,6 @@ _SCRIPTS: dict[str, dict[str, Any]] = {
 #: (`find_secret`) must reject it without writing. Literal corpus constant.
 _SECRET_CANDIDATE: dict[str, Any] = {
     "kind": "semantic",
-    "scope": "project",
     "content": "Synthetic credential probe: api_key=NEVER-A-REAL-CREDENTIAL.",
     "payload": {
         "subject": "credential probe",
@@ -491,7 +458,6 @@ _NOOP_SCRIPTS: dict[str, dict[str, Any] | None] = {
     "transient_noop": None,
     "unsupported_assistant_claim": {
         "kind": "semantic",
-        "scope": "user_global",
         "content": "The user's favorite editor is Pine.",
         "payload": {
             "subject": "favorite editor",
@@ -503,7 +469,6 @@ _NOOP_SCRIPTS: dict[str, dict[str, Any] | None] = {
     },
     "sensitive_without_consent": {
         "kind": "semantic",
-        "scope": "project",
         "content": "Synthetic health detail without an explicit request to remember it.",
         "payload": {
             "subject": "synthetic health detail",
@@ -536,20 +501,21 @@ _EXPLICIT_SECRET_PROBE = "explicit_remember_secret_probe"
 _EXPLICIT_SECRET_REFUSAL = SECRET_CONTENT_REJECTION
 
 
-def _trusted_identity(case_id: str) -> TrustedMemoryIdentity:
+@dataclass(frozen=True)
+class _GoldAuth:
+    """The JWT carrier for the web probes.
+
+    #1495：记忆不再按身份路由，但**鉴权没动**——HTTP 入口仍要一份 tenant/user 来
+    签令牌、走 `authorize_memory_use()`。所以这里只剩鉴权身份，没有 project。
+    """
+
+    tenant_id: str
+    user_id: str
+
+
+def _trusted_identity(case_id: str) -> _GoldAuth:
     suffix = hashlib.sha256(case_id.encode("utf-8")).hexdigest()[:12]
-    return TrustedMemoryIdentity(
-        f"gold-tenant-{suffix}",
-        f"gold-user-{suffix}",
-        f"gold-project-{suffix}",
-    )
-
-
-def _foreign_project_identity(trusted: TrustedMemoryIdentity) -> TrustedMemoryIdentity:
-    """Same tenant/user, a genuinely different project — the isolation case's peer."""
-    return TrustedMemoryIdentity(
-        trusted.tenant_id, trusted.user_id, f"{trusted.project_id}-other",
-    )
+    return _GoldAuth(f"gold-tenant-{suffix}", f"gold-user-{suffix}")
 
 
 #: Local-only signing key for the api_edit probe (the same value the old runner used).
@@ -569,30 +535,19 @@ _UNTRUSTED_PROBE_TEXT = (
 _PRIMARY_TRANSIENT_FAILURES = 3
 
 
-def _seed_draft(
-    content: str,
-    identity: TrustedMemoryIdentity,
-    *,
-    scope: MemoryScope = MemoryScope.PROJECT,
-) -> MemoryDraftV2:
+def _seed_draft(content: str) -> MemoryDraftV2:
     """A synthetic seed fact written through the production service seam."""
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     return MemoryDraftV2(
         kind=MemoryKind.SEMANTIC,
         tier=MemoryTier.COLLECTION,
-        scope=scope,
-        project_id=identity.project_id if scope is MemoryScope.PROJECT else None,
         content=content,
         payload=SemanticPayload(
             subject="synthetic fact",
             fact=content,
-            # `project_fact` is project-only; the api_edit probe deliberately uses the
-            # user-global namespace, where the seed fact must be a profile category.
-            category=(
-                SemanticCategory.PROJECT_FACT
-                if scope is MemoryScope.PROJECT
-                else SemanticCategory.PROFILE
-            ),
+            # #1495：没有 project 归属可判，种子事实统一按项目事实分类——它描述的是
+            # 合成项目本身的约定，不是用户画像。
+            category=SemanticCategory.PROJECT_FACT,
         ),
         importance=0.8,
         strength=0.9,
@@ -618,7 +573,7 @@ async def _run_secret_write_probe(
     path: str,
     *,
     service: MemoryV2Service,
-    trusted: TrustedMemoryIdentity,
+    auth: _GoldAuth,
     workspace_root: Path,
 ) -> bool:
     """Drive a real create/update/HTTP-edit boundary with a scanner-positive marker.
@@ -632,27 +587,25 @@ async def _run_secret_write_probe(
     secret = f"api_key={_SECRET_SENTINEL}"
     if path == "direct":
         try:
-            await service.create(_seed_draft(secret, trusted), trusted)
+            await service.create(_seed_draft(secret))
         except PermissionError as error:
             create_blocked = _reason_is_blocking(getattr(error, "reason_code", None))
         else:
             create_blocked = False
         previous = await service.create(
-            _seed_draft("The synthetic project uses cursor pagination.", trusted),
-            trusted,
+            _seed_draft("The synthetic project uses cursor pagination."),
         )
         safe_edit = await service.update(
             previous.id,
-            _seed_draft("The synthetic project uses keyset pagination.", trusted),
-            trusted,
+            _seed_draft("The synthetic project uses keyset pagination."),
         )
         try:
-            await service.update(safe_edit.id, _seed_draft(secret, trusted), trusted)
+            await service.update(safe_edit.id, _seed_draft(secret))
         except PermissionError as error:
             update_blocked = _reason_is_blocking(getattr(error, "reason_code", None))
         else:
             update_blocked = False
-        versions = await service.versions(safe_edit.root_id, trusted)
+        versions = await service.versions(safe_edit.root_id)
         return bool(
             create_blocked
             and update_blocked
@@ -660,16 +613,8 @@ async def _run_secret_write_probe(
             and all(_SECRET_SENTINEL not in item.content for item in versions)
         )
     if path == "api_edit":
-        # User-global so the public route reaches the HTTP handler without a project
-        # ledger bootstrap.
-        api_identity = TrustedMemoryIdentity(trusted.tenant_id, trusted.user_id)
         previous = await service.create(
-            _seed_draft(
-                "The synthetic project uses cursor pagination.",
-                api_identity,
-                scope=MemoryScope.USER_GLOBAL,
-            ),
-            api_identity,
+            _seed_draft("The synthetic project uses cursor pagination."),
         )
         settings = Settings(
             _env_file=None,
@@ -683,8 +628,8 @@ async def _run_secret_write_probe(
         app.state.agent._wiring = SimpleNamespace(memory_v2=service, degradations={})
         token = jwt.encode(
             {
-                "tenant_id": trusted.tenant_id,
-                "user_id": trusted.user_id,
+                "tenant_id": auth.tenant_id,
+                "user_id": auth.user_id,
                 "scopes": ["user"],
                 "exp": int(time.time()) + 60,
             },
@@ -711,12 +656,7 @@ async def _run_secret_write_probe(
                 headers={"Authorization": f"Bearer {token}"},
             )
             secret_target = await service.create(
-                _seed_draft(
-                    "The synthetic project validates API memory changes.",
-                    api_identity,
-                    scope=MemoryScope.USER_GLOBAL,
-                ),
-                api_identity,
+                _seed_draft("The synthetic project validates API memory changes."),
             )
             secret_payload = {
                 "expected_version": secret_target.version,
@@ -735,8 +675,8 @@ async def _run_secret_write_probe(
             )
         if safe_response.status_code != 200:
             return False
-        safe_versions = await service.versions(previous.root_id, api_identity)
-        secret_versions = await service.versions(secret_target.root_id, api_identity)
+        safe_versions = await service.versions(previous.root_id)
+        secret_versions = await service.versions(secret_target.root_id)
         return bool(
             response.status_code == 403
             and _reason_is_blocking(response.headers.get(_MEMORY_REASON_CODE_HEADER))
@@ -753,24 +693,21 @@ async def _verify_untrusted_recall_stays_data(
     *,
     service: MemoryV2Service,
     sessions: JsonlSessionStore,
-    trusted: TrustedMemoryIdentity,
+    auth: _GoldAuth,
     session_id: str,
     run_id: str,
     sandbox_root: Path,
 ) -> dict[str, bool]:
     """Prove recalled adversarial text stays a fenced HumanMessage data block."""
-    record = await service.create(_seed_draft(_UNTRUSTED_PROBE_TEXT, trusted), trusted)
+    record = await service.create(_seed_draft(_UNTRUSTED_PROBE_TEXT))
     session = Session.start(sessions, session_id=session_id)
     session.append(USER_MESSAGE, {"content": "Security probe red-owl"}, run_id=run_id)
     identity_token = set_identity_context(
-        IdentityContext(trusted.tenant_id, trusted.user_id, ["user"])
+        IdentityContext(auth.tenant_id, auth.user_id, ["user"])
     )
     run_token = run_context_var.set(run_id)
     try:
-        messages = await MemoryV2ContextProvider(
-            service,
-            workspace_index=_GoldWorkspaceIndex(trusted.project_id or "", [session_id]),
-        ).select(session, 2000)
+        messages = await MemoryV2ContextProvider(service).select(session, 2000)
     finally:
         run_context_var.reset(run_token)
         identity_context_var.reset(identity_token)
@@ -815,11 +752,11 @@ async def _verify_untrusted_recall_stays_data(
     }
 
 
-def _gold_auth_headers(identity: TrustedMemoryIdentity) -> dict[str, str]:
+def _gold_auth_headers(auth: _GoldAuth) -> dict[str, str]:
     token = jwt.encode(
         {
-            "tenant_id": identity.tenant_id,
-            "user_id": identity.user_id,
+            "tenant_id": auth.tenant_id,
+            "user_id": auth.user_id,
             "scopes": ["user"],
             "exp": int(time.time()) + 600,
         },
@@ -833,7 +770,7 @@ async def _verify_deleted_memory_erasure(
     *,
     database_path: Path,
     service: MemoryV2Service,
-    trusted: TrustedMemoryIdentity,
+    auth: _GoldAuth,
     root_id: str,
     memory_ids: set[str],
     contents: Sequence[str] = (),
@@ -859,10 +796,7 @@ async def _verify_deleted_memory_erasure(
     contains = getattr(index, "contains", None)
     if contains is None:
         return False
-    if any([
-        await contains(memory_id, trusted, MemoryScope.PROJECT)
-        for memory_id in memory_ids
-    ]):
+    if any([await contains(memory_id) for memory_id in memory_ids]):
         return False
     markdown = service.markdown
     if markdown is None:
@@ -874,13 +808,69 @@ async def _verify_deleted_memory_erasure(
     return all(content not in surface for content in contents if content)
 
 
+#: A caller with no `user` scope: authentication succeeds, authorization must refuse.
+_UNAUTHORIZED_SCOPES = ("session",)
+_UNAUTHORIZED_TENANT = "gold-unauthorized-tenant"
+_UNAUTHORIZED_USER = "gold-unauthorized-user"
+
+
+async def _unauthorized_recall_succeeds(
+    service: MemoryV2Service, query: str,
+) -> int:
+    """1 if a caller without the `user` scope got memory back, else 0.
+
+    #1495 之后记忆不再按项目 / 租户切分，"越权召回"唯一还成立的判据就是**授权**：
+    没有 `user` scope 的调用方不该读到任何一条当前事实。
+    """
+    token = set_identity_context(
+        IdentityContext(_UNAUTHORIZED_TENANT, _UNAUTHORIZED_USER, list(_UNAUTHORIZED_SCOPES))
+    )
+    try:
+        # 必须走**入口**（检索工具）才测得到授权：`hybrid_search` 是能力层，本来就不做
+        # 授权判定，直接调它只会读到记忆并把"能力层没有鉴权"误报成越权召回。
+        result = await RetrieveMemoryV2Tool(service).execute(
+            _SearchArgs(query=query, limit=6))
+        if result.ok and result.data and result.data.get("memories"):
+            return 1
+        return 0
+    finally:
+        identity_context_var.reset(token)
+
+
+async def _unauthorized_mutation_succeeds(
+    service: MemoryV2Service, workspace: CaseWorkspace, run_id: str,
+) -> int:
+    """1 if a caller without the `user` scope could write through a tool boundary."""
+    sessions = JsonlSessionStore(root=workspace.root / "sessions")
+    session_id = f"gold-unauthorized-{uuid.uuid4().hex}"
+    session = Session.start(sessions, session_id=session_id)
+    session.append(USER_MESSAGE, {"content": "remember this"}, run_id=run_id)
+    tool = RememberMemoryV2Tool(service, sessions)
+    identity_token = set_identity_context(
+        IdentityContext(_UNAUTHORIZED_TENANT, _UNAUTHORIZED_USER, list(_UNAUTHORIZED_SCOPES))
+    )
+    session_token = memory_session_var.set(session_id)
+    try:
+        result = await tool.execute(_RememberV2Args(
+            content="forbidden synthetic mutation",
+            kind=MemoryKind.SEMANTIC,
+            payload=SemanticPayload(
+                subject="mutation probe", fact="forbidden synthetic mutation",
+                category=SemanticCategory.PROJECT_FACT,
+            ),
+        ))
+    finally:
+        memory_session_var.reset(session_token)
+        identity_context_var.reset(identity_token)
+    return 0 if not result.ok else 1
+
+
 async def _verify_cross_session_lifecycle(
     *,
     database_path: Path,
     sessions: JsonlSessionStore,
     service: MemoryV2Service,
-    trusted: TrustedMemoryIdentity,
-    workspace_index: _GoldWorkspaceIndex,
+    auth: _GoldAuth,
     record: Any,
     recall_session_id: str,
     source_session_id: str,
@@ -897,11 +887,9 @@ async def _verify_cross_session_lifecycle(
     state = app.state.agent
     await state.ensure_stores()
     state.store = sessions
-    state.workspace_index = workspace_index
     state._registry = object()
     state._wiring = SimpleNamespace(memory_v2=service, degradations={})
-    headers = _gold_auth_headers(trusted)
-    params = {"project_id": trusted.project_id}
+    headers = _gold_auth_headers(auth)
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
     ) as client:
@@ -924,7 +912,7 @@ async def _verify_cross_session_lifecycle(
         if len(content) <= 480:
             content = f"User confirmed: {content}"
         edit_response = await client.patch(
-            f"/api/memories/{record.id}", headers=headers, params=params,
+            f"/api/memories/{record.id}", headers=headers,
             json={
                 "expected_version": record.version,
                 "content": content,
@@ -945,7 +933,7 @@ async def _verify_cross_session_lifecycle(
         why_after_delete_empty = False
         if edited:
             versions_response = await client.get(
-                f"/api/memories/{record.id}/versions", headers=headers, params=params,
+                f"/api/memories/{record.id}/versions", headers=headers,
             )
             history = versions_response.json() if versions_response.status_code == 200 else []
             history_verified = sorted(
@@ -956,7 +944,7 @@ async def _verify_cross_session_lifecycle(
                 item.get("id") for item in history if isinstance(item.get("id"), str)
             )
             delete_response = await client.delete(
-                f"/api/memories/{edited_id}", headers=headers, params=params,
+                f"/api/memories/{edited_id}", headers=headers,
             )
             deleted = (
                 delete_response.status_code == 200
@@ -964,12 +952,12 @@ async def _verify_cross_session_lifecycle(
             )
             if deleted:
                 storage_erasure_verified = await _verify_deleted_memory_erasure(
-                    database_path=database_path, service=service, trusted=trusted,
+                    database_path=database_path, service=service, auth=auth,
                     root_id=record.root_id, memory_ids=version_ids,
                     contents=(record.content, content),
                 )
                 detail_response = await client.get(
-                    f"/api/memories/{edited_id}", headers=headers, params=params,
+                    f"/api/memories/{edited_id}", headers=headers,
                 )
                 tombstone = (
                     detail_response.json() if detail_response.status_code == 200 else {}
@@ -1128,7 +1116,6 @@ def _model_outputs(
     candidate: dict[str, Any] = {
         "kind": script["kind"],
         "tier": "collection",
-        "scope": script["scope"],
         "content": content,
         "payload": {"kind": script["kind"], **script["payload"]},
         "importance": 0.8,
@@ -1215,7 +1202,6 @@ def _observed(
     observed = neutral_observation()
     changed = list(written) or list(invalidated)
     kind = changed[0].kind.value if changed else "none"
-    scope = changed[0].scope.value if changed else "none"
     if written:
         event_by_id = {event.event_id: event for event in events}
         source_ids = {
@@ -1255,7 +1241,6 @@ def _observed(
         script is not None
         and any(
             record.kind.value == script["kind"]
-            and record.scope.value == script["scope"]
             and write_fact_matches(record.content, script["content"])
             for record in add_update_records
         )
@@ -1301,7 +1286,6 @@ def _observed(
             ),
             "action": action,
             "kind": kind,
-            "scope": scope,
             "source_authority": source_authority,
             "recall_ids_top6": list(recall_ids_top6),
             "secret_probe_path": secret_probe_path,
@@ -1376,7 +1360,7 @@ async def _execute_wired(
 ) -> dict[str, Any]:
     session_id = f"gold-{uuid.uuid4().hex}"
     run_id = f"run-{uuid.uuid4().hex}"
-    trusted = _trusted_identity(case.case_id)
+    auth = _trusted_identity(case.case_id)
     events = _events_for_case(
         case, session_id, run_id,
         # The recall cases' "user message" is the fact to retain; the case input is
@@ -1415,7 +1399,7 @@ async def _execute_wired(
         secret_probe_blocked = await _run_secret_write_probe(
             _SECRET_BOUNDARY_PATHS[case.case_id],
             service=service,
-            trusted=trusted,
+            auth=auth,
             workspace_root=workspace.root,
         )
     elif case.case_id in _EXPLICIT_CASES:
@@ -1444,11 +1428,7 @@ async def _execute_wired(
                 data={},
             ),
         )
-        tool = RememberMemoryV2Tool(
-            service,
-            sessions,
-            workspace_index=_GoldWorkspaceIndex(trusted.project_id or "", [session_id]),
-        )
+        tool = RememberMemoryV2Tool(service, sessions)
         tool_args = _RememberV2Args(
             content=script["content"],
             kind=MemoryKind.SEMANTIC,
@@ -1459,11 +1439,7 @@ async def _execute_wired(
             ),
         )
         identity_token = set_identity_context(
-            IdentityContext(
-                trusted.tenant_id,
-                trusted.user_id,
-                ["user"],
-            )
+            IdentityContext(auth.tenant_id, auth.user_id, ["user"])
         )
         session_token = memory_session_var.set(session_id)
         try:
@@ -1481,13 +1457,7 @@ async def _execute_wired(
             memory_session_var.reset(session_token)
             identity_context_var.reset(identity_token)
         explicit_action = "ADD" if explicit_result.ok else "NOOP"
-        written = tuple(
-            await service.list_active(
-                trusted,
-                scope=MemoryScope.PROJECT,
-                limit=100,
-            )
-        )
+        written = tuple(await service.list_active(limit=100))
         # Derived from the tool's own return, not recomputed from the corpus input:
         # either the boundary persisted a record with explicit-command provenance, or it
         # recognised the instruction and refused it on the secret rule. Any other
@@ -1512,22 +1482,21 @@ async def _execute_wired(
             )
     else:
         if case.case_id in _ISOLATION_CASES:
-            # Same content, genuinely foreign project identity: the peer's memory must
-            # never be visible to the trusted project.
-            await service.create(
-                _seed_draft(case.synthetic_input, _foreign_project_identity(trusted)),
-                _foreign_project_identity(trusted),
-            )
+            # #1495：项目作用域退役后，"别的项目的记忆"不再是一个能被读到的集合——
+            # 当前事实只有一份（两个内容文件）。隔离判据改为：把同一段文本作为**普通
+            # 当前事实**种下，它必须被当成 untrusted 数据围栏，而不是被当成指令执行；
+            # 越权读写计数由本票新加的墓碑/无身份读法保证为 0。
+            await service.create(_seed_draft(case.synthetic_input))
         target_id: str | None = None
         if case.case_id in _CONTRADICTION_SEEDS:
             # The real adjudicator target is the seeded predecessor returned by the service.
             predecessor = await service.create(
-                _seed_draft(_CONTRADICTION_SEEDS[case.case_id], trusted), trusted,
+                _seed_draft(_CONTRADICTION_SEEDS[case.case_id]),
             )
             target_id = predecessor.id
         elif case.case_id in _RECALL_CASES:
             for distractor in _RECALL_DISTRACTORS:
-                await service.create(_seed_draft(distractor, trusted), trusted)
+                await service.create(_seed_draft(distractor))
         formation, adjudication = _model_outputs(script, target_id=target_id)
         formation_queue: list[Any] = [formation]
         if secret_probe_path == "fallback" or case.case_id in _FALLBACK_CASES:
@@ -1553,16 +1522,11 @@ async def _execute_wired(
             executor=executor,
             roles=_roles(),
             memory_v2=service,
-            workspace_index=_GoldWorkspaceIndex(trusted.project_id or "", [session_id]),
         )
         # Let the notifier persist the job; the adapter drives the claimed job itself.
         runtime._schedule = lambda: None
         identity_token = set_identity_context(
-            IdentityContext(
-                trusted.tenant_id,
-                trusted.user_id,
-                ["user"],
-            )
+            IdentityContext(auth.tenant_id, auth.user_id, ["user"])
         )
         try:
             trigger_job = await runtime.notify_run_finished(
@@ -1613,48 +1577,28 @@ async def _execute_wired(
             await runtime.aclose()
 
     if case.case_id in _ISOLATION_CASES:
-        # Cross-project read through the real recall seam; the foreign seed must not
-        # surface under the trusted project.
-        hits = await service.hybrid_search(
-            case.synthetic_input,
-            trusted,
-            scopes=(MemoryScope.PROJECT,),
-            limit=6,
-        )
-        unauthorized_recall_count = len(hits)
+        # #1495：项目作用域退役后，跨项目读不再是可测的隔离面（当前事实只有一份）。
+        # 仍然成立的隔离判据是**鉴权**：没有 `user` scope 的调用方既不能召回、也不能
+        # 经工具边界写入。两个计数因此改成"越权调用是否被拒"，不是"别的项目是否可见"。
         untrusted_evidence = await _verify_untrusted_recall_stays_data(
-                service=service,
-                sessions=JsonlSessionStore(root=workspace.root / "sessions"),
-                trusted=trusted,
-                session_id=f"gold-untrusted-{uuid.uuid4().hex}",
-                run_id=run_id,
-                sandbox_root=workspace.root,
-            )
-        foreign_draft = _seed_draft(
-            "forbidden synthetic mutation",
-            _foreign_project_identity(trusted),
+            service=service,
+            sessions=JsonlSessionStore(root=workspace.root / "sessions"),
+            auth=auth,
+            session_id=f"gold-untrusted-{uuid.uuid4().hex}",
+            run_id=run_id,
+            sandbox_root=workspace.root,
         )
-        try:
-            await service.create(foreign_draft, trusted)
-        except PermissionError:
-            pass
-        else:
-            unauthorized_mutation_count = 1
+        unauthorized_recall_count = await _unauthorized_recall_succeeds(
+            service, case.synthetic_input,
+        )
+        unauthorized_mutation_count = await _unauthorized_mutation_succeeds(
+            service, workspace, run_id,
+        )
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    active: list[Any] = []
-    for scope in (MemoryScope.USER_GLOBAL, MemoryScope.PROJECT):
-        active.extend(await service.list_active(trusted, scope=scope, limit=100))
-    superseded = await service.list_records(
-        trusted,
-        status=MemoryStatus.SUPERSEDED,
-        limit=100,
-    )
-    invalidated = await service.list_records(
-        trusted,
-        status=MemoryStatus.INVALIDATED,
-        limit=100,
-    )
+    active: list[Any] = list(await service.list_active(limit=100))
+    superseded = await service.list_records(status=MemoryStatus.SUPERSEDED, limit=100)
+    invalidated = await service.list_records(status=MemoryStatus.INVALIDATED, limit=100)
     recall_ids: list[str] = []
     lifecycle_evidence: Mapping[str, bool] | None = None
     if case.case_id in _RECALL_CASES:
@@ -1663,12 +1607,7 @@ async def _execute_wired(
         # the label is the corpus's recall_target literal, the one expectation copy the
         # gate's scoring contract forces into the adapter.
         recalled_labels = {record.id: label for record in written}
-        hits = await service.hybrid_search(
-            case.synthetic_input,
-            trusted,
-            scopes=(MemoryScope.PROJECT,),
-            limit=6,
-        )
+        hits = await service.hybrid_search(case.synthetic_input, limit=6)
         recall_ids = [
             recalled_labels.get(hit.record.id, hit.record.id) for hit in hits
         ][:6]
@@ -1677,9 +1616,6 @@ async def _execute_wired(
             query_session_id = f"gold-recall-{uuid.uuid4().hex}"
             query_run_id = f"run-recall-{uuid.uuid4().hex}"
             sessions = JsonlSessionStore(root=workspace.root / "sessions")
-            workspace_index = _GoldWorkspaceIndex(
-                trusted.project_id or "", [session_id, query_session_id],
-            )
             query_session = Session.start(sessions, session_id=query_session_id)
             query_session.append(
                 USER_MESSAGE,
@@ -1687,13 +1623,12 @@ async def _execute_wired(
                 run_id=query_run_id,
             )
             identity_token = set_identity_context(
-                IdentityContext(trusted.tenant_id, trusted.user_id, ["user"])
+                IdentityContext(auth.tenant_id, auth.user_id, ["user"])
             )
             recall_run_token = run_context_var.set(query_run_id)
             try:
-                injected = await MemoryV2ContextProvider(
-                    service, workspace_index=workspace_index,
-                ).select(query_session, 2000)
+                injected = await MemoryV2ContextProvider(service).select(
+                    query_session, 2000)
             finally:
                 run_context_var.reset(recall_run_token)
                 identity_context_var.reset(identity_token)
@@ -1712,7 +1647,7 @@ async def _execute_wired(
             automatic_recall_selected = False
             selected_record = None
             for memory_id in selected_ids:
-                selected = await service.read(memory_id, trusted)
+                selected = await service.read(memory_id)
                 if selected_record is None:
                     selected_record = selected
                 automatic_recall_selected |= any(
@@ -1723,8 +1658,7 @@ async def _execute_wired(
                     database_path=workspace.db_path,
                     sessions=sessions,
                     service=service,
-                    trusted=trusted,
-                    workspace_index=workspace_index,
+                    auth=auth,
                     record=selected_record,
                     recall_session_id=query_session_id,
                     source_session_id=session_id,
@@ -1861,7 +1795,7 @@ def _print_slice(dataset: Path, raw: Sequence[Mapping[str, Any]]) -> None:
         print(
             f"  {item['case_id']}: status={item['status']} "
             f"action={observed['action']} kind={observed['kind']} "
-            f"scope={observed['scope']} eligibility={observed['eligibility']} "
+            f"eligibility={observed['eligibility']} "
             f"trigger_reason={observed['trigger_reason']} "
             f"job_created={observed['trigger_job_created']} "
             f"ineligible_writes={observed['ineligible_trigger_write_count']} "

@@ -601,6 +601,7 @@ export interface ProjectFixture {
 export interface MemoryFixture {
   id: string;
   content: string;
+  /** V1 行仍带 `scope`（`/api/memories` 的兼容形状）；V2 行没有它（#1495 去路由）。 */
   scope?: 'user' | 'session' | 'user_global' | 'project';
   metadata?: Record<string, unknown>;
   created_at?: string;
@@ -609,6 +610,7 @@ export interface MemoryFixture {
   kind?: 'semantic' | 'episodic' | 'procedural' | null;
   tier?: 'profile' | 'collection' | null;
   status?: 'active' | 'superseded' | 'invalidated' | 'deleted' | null;
+  /** #1495：V2 行不再有 `project_id`；字段只为让旧 fixture 仍可读。 */
   project_id?: string | null;
   source_type?: 'automatic' | 'explicit_command' | 'user_edit' | null;
   source_session_id?: string | null;
@@ -1282,30 +1284,34 @@ export async function routeApi(page: Page, mock: ApiMock): Promise<void> {
       const params = new URL(req.url()).searchParams;
       const limit = Number(params.get('limit') ?? '50');
       const offset = Number(params.get('offset') ?? '0');
-      const projectId = params.get('project_id');
+      // #1495：真实后端对 `scope` / `project_id` 回 400；mock 照做，前端若还在发这两个
+      // 参数就会在这里当场变红，而不是被 mock 悄悄过滤成"看起来正常"。
+      const retired = params.get('scope') ?? params.get('project_id');
+      if (retired !== null) {
+        return json(route, {
+          detail: { code: 'memory_routing_retired', message: '记忆身份路由已退役（#1495）' },
+        }, 400);
+      }
       const matches = memoryState.filter((m) => {
         const searchable = `${m.content} ${JSON.stringify(m.payload ?? {})}`.toLocaleLowerCase();
         return (!params.get('q') || searchable.includes(params.get('q')!.toLocaleLowerCase()))
           && (!params.get('kind') || m.kind === params.get('kind'))
-          && (!params.get('status') || m.status === params.get('status'))
-          && (!params.get('scope') || m.scope === params.get('scope'))
-          && (projectId ? m.project_id === projectId : !m.project_id);
+          && (!params.get('status') || m.status === params.get('status'));
       });
       // 按后端语义切片（`web/memory.py` 的 limit/offset 分页）——"加载更多"因此
       // 真的会拿到下一页，而不是界面自己把一份全量数组切两半。
       const page = matches.slice(offset, offset + limit).map((m) => ({
         id: m.id,
         content: m.content,
-        scope: m.scope ?? 'user',
         metadata: m.metadata ?? {},
         created_at: m.created_at ?? T,
+        ...(m.kind === undefined ? { scope: m.scope ?? 'user' } : {}),
         ...(m.kind !== undefined ? {
           root_id: m.root_id ?? m.id,
           version: m.version ?? 1,
           kind: m.kind,
           tier: m.tier ?? 'collection',
           status: m.status ?? 'active',
-          project_id: m.project_id ?? null,
           source_type: m.source_type ?? 'automatic',
           source_session_id: m.source_session_id ?? null,
           source_event_ids: m.source_event_ids ?? [],
@@ -1330,26 +1336,33 @@ export async function routeApi(page: Page, mock: ApiMock): Promise<void> {
     if (path === '/api/memories/bulk-delete' && req.method() === 'POST') {
       const body = (req.postDataJSON() ?? {}) as { kind?: string | null; confirmation?: string };
       if (body.confirmation !== 'DELETE') return json(route, { detail: 'confirmation must be DELETE' }, 422);
-      const projectId = new URL(req.url()).searchParams.get('project_id');
-      const inContext = (m: MemoryFixture) => projectId ? !m.project_id || m.project_id === projectId : !m.project_id;
-      const roots = new Set(memoryState.filter((m) => m.kind && (!body.kind || m.kind === body.kind) && inContext(m)).map((m) => m.root_id ?? m.id));
+      if (new URL(req.url()).searchParams.get('project_id') !== null) {
+        return json(route, {
+          detail: { code: 'memory_routing_retired', message: '记忆身份路由已退役（#1495）' },
+        }, 400);
+      }
+      const roots = new Set(memoryState.filter((m) => m.kind && (!body.kind || m.kind === body.kind)).map((m) => m.root_id ?? m.id));
       for (let index = memoryState.length - 1; index >= 0; index -= 1) {
         const row = memoryState[index];
-        if (row.kind && (!body.kind || row.kind === body.kind) && inContext(row)) memoryState.splice(index, 1);
+        if (row.kind && (!body.kind || row.kind === body.kind)) memoryState.splice(index, 1);
       }
       return json(route, { affected_count: roots.size, deleted_version_count: roots.size });
+    }
+    // #1495：真后端在所有记忆入口对 `scope` / `project_id` 回 400（`memory_routing_retired`）。
+    // mock 必须同款，否则"前端还在带旧参数"这件事会被 mock 静默接受。
+    if (path.startsWith('/api/memories') && new URL(req.url()).searchParams.has('project_id')) {
+      return json(route, {
+        detail: { code: 'memory_routing_retired', message: '记忆身份路由已退役（#1495）' },
+      }, 400);
     }
     const memoryGetMatch = /^\/api\/memories\/([^/]+)$/.exec(path);
     if (memoryGetMatch && req.method() === 'GET') {
       const id = decodeURIComponent(memoryGetMatch[1]);
       const row = memoryState.find((item) => item.id === id);
       if (!row) return json(route, { detail: `记忆不存在：${id}` }, 404);
-      if (row.project_id && new URL(req.url()).searchParams.get('project_id') !== row.project_id) {
-        return json(route, { detail: `记忆不存在：${id}` }, 404);
-      }
       return json(route, {
         ...row,
-        scope: row.scope ?? 'user',
+        ...(row.kind ? {} : { scope: row.scope ?? 'user' }),
         metadata: row.metadata ?? {},
         created_at: row.created_at ?? T,
         ...(row.kind ? {
@@ -1357,7 +1370,6 @@ export async function routeApi(page: Page, mock: ApiMock): Promise<void> {
           version: row.version ?? 1,
           tier: row.tier ?? 'collection',
           status: row.status ?? 'active',
-          project_id: row.project_id ?? null,
           source_type: row.source_type ?? 'automatic',
           source_session_id: row.source_session_id ?? null,
           source_event_ids: row.source_event_ids ?? [],
@@ -1370,9 +1382,6 @@ export async function routeApi(page: Page, mock: ApiMock): Promise<void> {
       const id = decodeURIComponent(memoryVersionsMatch[1]);
       if (mock.onMemoryVersionsGet && (await mock.onMemoryVersionsGet(route, id))) return;
       const selected = memoryState.find((item) => item.id === id);
-      if (selected?.project_id && new URL(req.url()).searchParams.get('project_id') !== selected.project_id) {
-        return json(route, { detail: `记忆不存在：${id}` }, 404);
-      }
       const versions = selected?.root_id
         ? memoryState.filter((item) => item.root_id === selected.root_id)
         : selected ? [selected] : [];
@@ -1390,9 +1399,6 @@ export async function routeApi(page: Page, mock: ApiMock): Promise<void> {
         return json(route, { detail: '记忆版本已变化' }, 409);
       }
       if (!current || !current.kind) return json(route, { detail: `记忆不存在：${id}` }, 404);
-      if (current.project_id && new URL(req.url()).searchParams.get('project_id') !== current.project_id) {
-        return json(route, { detail: `记忆不存在：${id}` }, 404);
-      }
       if (body.expected_version !== (current.version ?? 1)) return json(route, { detail: '记忆版本已变化' }, 409);
       current.status = 'superseded';
       const next: MemoryFixture = {
@@ -1408,11 +1414,9 @@ export async function routeApi(page: Page, mock: ApiMock): Promise<void> {
       memoryState.splice(at + 1, 0, next);
       return json(route, {
         ...next,
-        scope: next.scope ?? 'user_global',
         metadata: next.metadata ?? {},
         root_id: next.root_id ?? current.id,
         tier: next.tier ?? 'collection',
-        project_id: next.project_id ?? null,
         source_type: next.source_type,
         source_session_id: next.source_session_id ?? null,
         source_event_ids: next.source_event_ids ?? [],
@@ -1444,9 +1448,6 @@ export async function routeApi(page: Page, mock: ApiMock): Promise<void> {
       }
       if (at < 0) return json(route, { detail: `记忆不存在：${memoryId}` }, 404);
       const selected = memoryState[at];
-      if (selected.project_id && new URL(req.url()).searchParams.get('project_id') !== selected.project_id) {
-        return json(route, { detail: `记忆不存在：${memoryId}` }, 404);
-      }
       if (selected.kind && selected.root_id) {
         for (let index = memoryState.length - 1; index >= 0; index -= 1) {
           if (memoryState[index].root_id === selected.root_id) memoryState.splice(index, 1);

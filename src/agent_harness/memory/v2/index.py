@@ -35,12 +35,7 @@ from agent_harness.memory.v2.store import (
     PendingMemoryChangeV2,
     SqliteMemoryV2Store,
 )
-from agent_harness.memory.v2.types import (
-    MemoryRecordV2,
-    MemoryScope,
-    MemoryStatus,
-    TrustedMemoryIdentity,
-)
+from agent_harness.memory.v2.types import MemoryRecordV2, MemoryStatus
 
 logger = logging.getLogger(__name__)
 
@@ -48,17 +43,16 @@ logger = logging.getLogger(__name__)
 class MemoryV2VectorIndex(Protocol):
     """派生索引端口：只认 record id 与查询分数，不持有权威事实。
 
-    `delete` 携带完整路由事实（而不是只给 memory_id）：真实后端按 namespace
-    过滤删除，而删除发生时记录行可能已经不在——路由事实只能来自 outbox。
+    #1495：`delete` 只剩 memory_id。旧签名带着 (tenant, user, scope, project) 让真实
+    后端按 namespace 删；记忆归属回到本机唯一内容文件之后，namespace 已无对应维度，
+    留着它只会让每个实现都抄一份不再被读的身份。
     """
 
     async def upsert(self, record: MemoryRecordV2) -> None: ...
 
-    async def delete(self, memory_id: str, *, tenant_id: str, user_id: str,
-                     scope: MemoryScope, project_id: str | None) -> None: ...
+    async def delete(self, memory_id: str) -> None: ...
 
-    async def search(self, query: str, trusted: TrustedMemoryIdentity,
-                     scope: MemoryScope, limit: int) -> list[tuple[str, float]]: ...
+    async def search(self, query: str, limit: int) -> list[tuple[str, float]]: ...
 
 
 class InMemoryMemoryV2Index:
@@ -71,7 +65,7 @@ class InMemoryMemoryV2Index:
     """
 
     def __init__(self) -> None:
-        self._rows: dict[str, tuple[str, tuple[str, str, str, str | None]]] = {}
+        self._rows: dict[str, str] = {}
         self.fail_upsert: Exception | None = None
         self.fail_delete: Exception | None = None
         self.upsert_calls: list[str] = []
@@ -81,42 +75,24 @@ class InMemoryMemoryV2Index:
         if self.fail_upsert is not None:
             raise self.fail_upsert
         self.upsert_calls.append(record.id)
-        self._rows[record.id] = (
-            record.content,
-            (record.tenant_id, record.user_id, record.scope.value, record.project_id),
-        )
+        self._rows[record.id] = record.content
 
-    async def delete(self, memory_id: str, *, tenant_id: str, user_id: str,
-                     scope: MemoryScope, project_id: str | None) -> None:
+    async def delete(self, memory_id: str) -> None:
         if self.fail_delete is not None:
             raise self.fail_delete
         self.delete_calls.append(memory_id)
         self._rows.pop(memory_id, None)
 
-    async def search(self, query: str, trusted: TrustedMemoryIdentity,
-                     scope: MemoryScope, limit: int) -> list[tuple[str, float]]:
+    async def search(self, query: str, limit: int) -> list[tuple[str, float]]:
         if not query or limit <= 0:
             return []
-        hits = [
-            (memory_id, 1.0) for memory_id, (content, route) in self._rows.items()
-            if query in content and self._route_matches(route, trusted, scope)
-        ]
-        return hits[:limit]
+        return [
+            (memory_id, 1.0) for memory_id, content in self._rows.items()
+            if query in content
+        ][:limit]
 
-    async def contains(self, memory_id: str, trusted: TrustedMemoryIdentity,
-                       scope: MemoryScope) -> bool:
-        row = self._rows.get(memory_id)
-        return row is not None and self._route_matches(row[1], trusted, scope)
-
-    @staticmethod
-    def _route_matches(route: tuple[str, str, str, str | None],
-                       trusted: TrustedMemoryIdentity, scope: MemoryScope) -> bool:
-        tenant_id, user_id, row_scope, project_id = route
-        if (tenant_id, user_id, row_scope) != (trusted.tenant_id, trusted.user_id, scope.value):
-            return False
-        if scope is MemoryScope.PROJECT:
-            return project_id is not None and project_id == trusted.project_id
-        return True
+    async def contains(self, memory_id: str) -> bool:
+        return memory_id in self._rows
 
 
 class MemoryV2IndexRelay:
@@ -172,10 +148,7 @@ class MemoryV2IndexRelay:
         """Remove vectors after authoritative tombstones commit, under the relay lock."""
         async with self._lock:
             for memory in memories:
-                await self._index.delete(
-                    memory.memory_id, tenant_id=memory.tenant_id, user_id=memory.user_id,
-                    scope=memory.scope, project_id=memory.project_id,
-                )
+                await self._index.delete(memory.memory_id)
 
     async def _flush(self) -> int:
         count = 0
@@ -216,9 +189,7 @@ class MemoryV2IndexRelay:
 
     async def _apply(self, change: PendingMemoryChangeV2) -> None:
         if change.operation is MemoryOperationV2.DELETE:
-            await self._index.delete(
-                change.memory_id, tenant_id=change.tenant_id, user_id=change.user_id,
-                scope=change.scope, project_id=change.project_id)
+            await self._index.delete(change.memory_id)
             return
         record = change.record
         assert record is not None  # PendingMemoryChangeV2 不变量：upsert ⟹ 携带 record
@@ -256,22 +227,22 @@ class MemoryV2IndexRelay:
 
 async def resolve_active_hits(
     store: SqliteMemoryV2Store, hits: list[tuple[str, float]],
-    trusted: TrustedMemoryIdentity, scope: MemoryScope,
 ) -> list[MemoryRecordV2]:
     """把索引命中收敛成"可以进模型的记录"，顺序按传入的排名保留。
 
-    三重过滤缺一不可：
+    两重过滤缺一不可：
     - 记录在 SQLite 里必须存在（伪造/过期命中）；
-    - 状态必须是 `active`（superseded / invalidated 不得被检索到 → AC5）；
-    - 归属必须落在调用方的可信身份内（`store.get` 的授权语义 → AC7 的跨用户/跨项目/跨租户）。
+    - 状态必须是 `active`（superseded / invalidated 不得被检索到 → AC5）。
+
+    #1495：第三重（归属落在调用方可信身份内）随身份路由一起退役。索引已经成为纯粹的
+    派生检索腿，**当前事实**由 service 对文件条目求交判定；归属判定不再有意义。
     """
     resolved: list[MemoryRecordV2] = []
     for memory_id, _score in hits:
         try:
-            record = await store.get(memory_id, trusted)
+            record = await store.get(memory_id)
         except KeyError:
             continue
-        if record.status is not MemoryStatus.ACTIVE or record.scope is not scope:
-            continue
-        resolved.append(record)
+        if record.status is MemoryStatus.ACTIVE:
+            resolved.append(record)
     return resolved

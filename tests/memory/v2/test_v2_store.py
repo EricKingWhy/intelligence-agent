@@ -19,24 +19,13 @@ import pytest_asyncio
 from agent_harness.memory.v2 import (
     MemoryKind,
     MemoryRecordV2,
-    MemoryScope,
     MemoryStatus,
     MemoryTier,
-    TrustedMemoryIdentity,
+    SemanticCategory,
+    SourceType,
 )
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
-from tests.memory.v2._records import make_draft
-
-USER_A = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a")
-USER_B = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-b")
-OTHER_TENANT = TrustedMemoryIdentity(tenant_id="tenant-b", user_id="user-a")
-PROJECT_X = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a", project_id="project-x")
-PROJECT_Y = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a", project_id="project-y")
-# 同一个项目 id，但换了用户 / 换了租户——两条"看着像同一个项目"的越权方向。
-USER_B_PROJECT_X = TrustedMemoryIdentity(
-    tenant_id="tenant-a", user_id="user-b", project_id="project-x")
-OTHER_TENANT_PROJECT_X = TrustedMemoryIdentity(
-    tenant_id="tenant-b", user_id="user-a", project_id="project-x")
+from tests.memory.v2._records import make_draft, semantic_payload
 
 
 @pytest_asyncio.fixture
@@ -58,92 +47,80 @@ async def store(tmp_path) -> SqliteMemoryV2Store:
 async def test_create_then_get_roundtrips_every_field(
     store: SqliteMemoryV2Store, kind: MemoryKind,
 ) -> None:
-    created = await store.create(make_draft(kind=kind), USER_A)
+    created = await store.create(make_draft(kind=kind))
 
-    fetched = await store.get(created.id, USER_A)
+    fetched = await store.get(created.id)
 
     assert fetched == created
     assert fetched.kind is kind
     assert fetched.status is MemoryStatus.ACTIVE
     assert fetched.version == 1
     assert fetched.root_id == created.id
-    assert fetched.tenant_id == "tenant-a" and fetched.user_id == "user-a"
     assert fetched.created_at == fetched.updated_at
+    for retired in ("tenant_id", "user_id", "project_id", "scope"):
+        assert not hasattr(fetched, retired)
 
 
 @pytest.mark.asyncio
-async def test_create_ignores_caller_supplied_identity_and_timestamps(
+async def test_create_stamps_identity_free_record_fields(
     store: SqliteMemoryV2Store,
 ) -> None:
-    """身份与时间戳由可信上下文/存储层拥有：draft 里根本没有这些字段可传。"""
-    created = await store.create(make_draft(), USER_A)
-    assert created.tenant_id == "tenant-a" and created.user_id == "user-a"
+    """id / root_id / version / 时间戳由存储层拥有：draft 里根本没有这些字段可传。"""
+    created = await store.create(make_draft())
+    assert created.id and created.root_id == created.id
+    assert created.version == 1
 
 
 @pytest.mark.asyncio
 async def test_get_unknown_id_raises_key_error(store: SqliteMemoryV2Store) -> None:
     with pytest.raises(KeyError):
-        await store.get("does-not-exist", USER_A)
+        await store.get("does-not-exist")
 
 
 # --------------------------------------------------------------------------------------
-# 切片 2：身份与作用域隔离（AC3 / R5）
+# 切片 2：归属路由退役后的读取面（#1495 AC3）
 # --------------------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("intruder", [USER_B, OTHER_TENANT])
-async def test_user_global_record_is_invisible_to_other_identity(
-    store: SqliteMemoryV2Store, intruder: TrustedMemoryIdentity,
+async def test_get_takes_no_identity_so_ownership_cannot_filter_a_read(
+    store: SqliteMemoryV2Store,
 ) -> None:
-    created = await store.create(make_draft(), USER_A)
-    with pytest.raises(KeyError):
-        await store.get(created.id, intruder)
+    """#1495：`get` 只回答"这条记录存在吗"，不再接收身份。
+
+    判别性：若 `get` 还留着身份参数，传进去的身份会静默生效、或静默忽略——两种都是
+    路由残留。这里要求它干脆不接受第三个参数。
+    """
+    created = await store.create(make_draft())
+
+    with pytest.raises(TypeError):
+        await store.get(created.id, object())  # type: ignore[call-arg]
+
+    assert (await store.get(created.id)).id == created.id
 
 
 @pytest.mark.asyncio
-async def test_project_record_is_readable_across_sessions_of_same_project(
+async def test_project_record_is_readable_across_sessions(
     store: SqliteMemoryV2Store,
 ) -> None:
-    """AC3：在 project-x 的会话 A 写入，会话 B 仍读得到——store 不把 session 当作用域。"""
+    """AC3：在会话 A 写入，会话 B 仍读得到——store 不把 session 当作用域。"""
     created = await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x", source_session_id="session-a"),
-        PROJECT_X,
-    )
+        make_draft(source_session_id="session-a"))
 
-    assert (await store.get(created.id, PROJECT_X)).content == created.content
+    assert (await store.get(created.id)).content == created.content
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("intruder", [PROJECT_Y, USER_B, OTHER_TENANT])
-async def test_project_record_is_invisible_outside_its_project(
-    store: SqliteMemoryV2Store, intruder: TrustedMemoryIdentity,
-) -> None:
-    created = await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x"), PROJECT_X,
-    )
-    with pytest.raises(KeyError):
-        await store.get(created.id, intruder)
-
-
-@pytest.mark.asyncio
-async def test_project_draft_cannot_be_written_into_another_project(
+async def test_a_project_category_fact_writes_without_any_routing_context(
     store: SqliteMemoryV2Store,
 ) -> None:
-    """请求里写别的项目 id 只能被拒绝，不能落盘（§6.1 untrusted identity fields）。"""
-    with pytest.raises(PermissionError):
-        await store.create(
-            make_draft(scope=MemoryScope.PROJECT, project_id="project-z"), PROJECT_X)
+    """"项目事实"是内容分类，不是落点：写入不需要、也不接受项目 id。"""
+    created = await store.create(make_draft(
+        payload=semantic_payload(category=SemanticCategory.PROJECT_FACT),
+        content="项目用游标分页",
+    ))
 
-
-@pytest.mark.asyncio
-async def test_user_global_record_is_readable_without_project_context(
-    store: SqliteMemoryV2Store,
-) -> None:
-    """user_global 的可见性不依赖项目上下文（PRD §4.3：跨所有会话与项目复用）。"""
-    created = await store.create(make_draft(), USER_A)
-    assert (await store.get(created.id, TrustedMemoryIdentity("tenant-a", "user-a"))).id == created.id
-    assert (await store.get(created.id, PROJECT_X)).id == created.id
+    assert (await store.get(created.id)).content == "项目用游标分页"
 
 
 # --------------------------------------------------------------------------------------
@@ -155,16 +132,16 @@ async def test_user_global_record_is_readable_without_project_context(
 async def test_update_creates_next_version_and_supersedes_previous(
     store: SqliteMemoryV2Store,
 ) -> None:
-    first = await store.create(make_draft(content="初版事实"), USER_A)
+    first = await store.create(make_draft(content="初版事实"))
 
-    second = await store.update(first.id, make_draft(content="修订后的事实"), USER_A)
+    second = await store.update(first.id, make_draft(content="修订后的事实"))
 
     assert second.root_id == first.root_id
     assert second.version == 2
     assert second.status is MemoryStatus.ACTIVE
     assert second.id != first.id
 
-    superseded = await store.get(first.id, USER_A)
+    superseded = await store.get(first.id)
     assert superseded.status is MemoryStatus.SUPERSEDED
     assert superseded.superseded_by == second.id
     assert superseded.content == "初版事实"  # 历史内容保留（§5.4.1）
@@ -174,11 +151,11 @@ async def test_update_creates_next_version_and_supersedes_previous(
 async def test_version_history_lists_all_versions_newest_first(
     store: SqliteMemoryV2Store,
 ) -> None:
-    first = await store.create(make_draft(content="v1"), USER_A)
-    second = await store.update(first.id, make_draft(content="v2"), USER_A)
-    third = await store.update(second.id, make_draft(content="v3"), USER_A)
+    first = await store.create(make_draft(content="v1"))
+    second = await store.update(first.id, make_draft(content="v2"))
+    third = await store.update(second.id, make_draft(content="v3"))
 
-    history = await store.list_versions(first.root_id, USER_A)
+    history = await store.list_versions(first.root_id)
 
     assert [record.version for record in history] == [3, 2, 1]
     assert [record.id for record in history] == [third.id, second.id, first.id]
@@ -190,11 +167,11 @@ async def test_version_history_lists_all_versions_newest_first(
 async def test_at_most_one_active_version_per_logical_memory(
     store: SqliteMemoryV2Store,
 ) -> None:
-    first = await store.create(make_draft(content="v1"), USER_A)
-    second = await store.update(first.id, make_draft(content="v2"), USER_A)
-    third = await store.update(second.id, make_draft(content="v3"), USER_A)
+    first = await store.create(make_draft(content="v1"))
+    second = await store.update(first.id, make_draft(content="v2"))
+    third = await store.update(second.id, make_draft(content="v3"))
 
-    actives = await store.list_active(USER_A, limit=50)
+    actives = await store.list_active(limit=50)
 
     assert [record.id for record in actives] == [third.id]
 
@@ -212,7 +189,7 @@ async def test_at_most_one_active_is_enforced_by_the_partial_index_itself(
     「同 `root_id`、**版本不同**、两条都 `active`」这种行：本用例走原始 SQL 造它，
     变异验证里把索引改成非唯一（`DROP INDEX` 等价）时该插入会**成功** ⇒ 该用例变红。
     """
-    created = await store.create(make_draft(), USER_A)
+    created = await store.create(make_draft())
     async with aiosqlite.connect(store.database_path) as connection:
         cursor = await connection.execute(
             "SELECT * FROM memory_v2_records WHERE memory_id=?", (created.id,))
@@ -231,43 +208,33 @@ async def test_at_most_one_active_is_enforced_by_the_partial_index_itself(
 
 
 @pytest.mark.asyncio
-async def test_update_rejects_record_owned_by_another_identity(
+async def test_automatic_evidence_cannot_supersede_a_user_edited_memory(
     store: SqliteMemoryV2Store,
 ) -> None:
-    first = await store.create(make_draft(), USER_A)
+    """#1495 后 `update` 不再有归属判定；留下的写保护是**来源权威**，不是身份。"""
+    first = await store.create(make_draft(source_type=SourceType.USER_EDIT))
     with pytest.raises(PermissionError):
-        await store.update(first.id, make_draft(content="越权改写"), USER_B)
+        await store.update(first.id, make_draft(content="自动证据想改写"))
 
 
 @pytest.mark.asyncio
 async def test_update_rejects_record_that_is_not_active(
     store: SqliteMemoryV2Store,
 ) -> None:
-    first = await store.create(make_draft(content="v1"), USER_A)
-    second = await store.update(first.id, make_draft(content="v2"), USER_A)
+    first = await store.create(make_draft(content="v1"))
+    second = await store.update(first.id, make_draft(content="v2"))
     with pytest.raises(ValueError):
-        await store.update(first.id, make_draft(content="基于过期版本的分支"), USER_A)
-    assert (await store.get(second.id, USER_A)).version == 2
+        await store.update(first.id, make_draft(content="基于过期版本的分支"))
+    assert (await store.get(second.id)).version == 2
 
 
 @pytest.mark.asyncio
-async def test_update_cannot_move_a_memory_into_another_scope(
+async def test_version_history_of_an_unknown_root_raises_key_error(
     store: SqliteMemoryV2Store,
 ) -> None:
-    first = await store.create(make_draft(), USER_A)
-    with pytest.raises(ValueError):
-        await store.update(
-            first.id, make_draft(scope=MemoryScope.PROJECT, project_id="project-x"), PROJECT_X)
-    assert (await store.get(first.id, USER_A)).status is MemoryStatus.ACTIVE
-
-
-@pytest.mark.asyncio
-async def test_version_history_of_another_identity_raises_key_error(
-    store: SqliteMemoryV2Store,
-) -> None:
-    first = await store.create(make_draft(), USER_A)
+    await store.create(make_draft())
     with pytest.raises(KeyError):
-        await store.list_versions(first.root_id, USER_B)
+        await store.list_versions("no-such-root")
 
 
 # --------------------------------------------------------------------------------------
@@ -279,135 +246,73 @@ async def test_version_history_of_another_identity_raises_key_error(
 async def test_invalidate_removes_from_active_but_keeps_history(
     store: SqliteMemoryV2Store,
 ) -> None:
-    created = await store.create(make_draft(content="后来不再成立"), USER_A)
+    created = await store.create(make_draft(content="后来不再成立"))
 
-    invalidated = await store.invalidate(created.id, USER_A)
+    invalidated = await store.invalidate(created.id)
 
     assert invalidated.status is MemoryStatus.INVALIDATED
     assert invalidated.invalidated_at is not None
-    assert await store.list_active(USER_A, limit=50) == []
-    assert (await store.get(created.id, USER_A)).content == "后来不再成立"
+    assert await store.list_active(limit=50) == []
+    assert (await store.get(created.id)).content == "后来不再成立"
 
 
 @pytest.mark.asyncio
 async def test_invalidate_is_rejected_for_non_active_record(
     store: SqliteMemoryV2Store,
 ) -> None:
-    first = await store.create(make_draft(content="v1"), USER_A)
-    second = await store.update(first.id, make_draft(content="v2"), USER_A)
+    first = await store.create(make_draft(content="v1"))
+    second = await store.update(first.id, make_draft(content="v2"))
     with pytest.raises(ValueError):
-        await store.invalidate(first.id, USER_A)
-    assert (await store.get(second.id, USER_A)).status is MemoryStatus.ACTIVE
+        await store.invalidate(first.id)
+    assert (await store.get(second.id)).status is MemoryStatus.ACTIVE
 
 
 @pytest.mark.asyncio
-async def test_invalidate_rejects_record_owned_by_another_identity(
+async def test_automatic_evidence_cannot_invalidate_a_user_edited_memory(
     store: SqliteMemoryV2Store,
 ) -> None:
-    created = await store.create(make_draft(), USER_A)
+    created = await store.create(make_draft(source_type=SourceType.USER_EDIT))
     with pytest.raises(PermissionError):
-        await store.invalidate(created.id, USER_B)
+        await store.invalidate(created.id)
 
 
 @pytest.mark.asyncio
-async def test_list_active_filters_by_scope_and_identity(
+async def test_list_active_returns_every_active_record_without_routing_filters(
     store: SqliteMemoryV2Store,
 ) -> None:
-    await store.create(make_draft(content="全局偏好"), USER_A)
-    await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x", content="项目事实"), PROJECT_X)
-    await store.create(make_draft(content="他人的偏好"), USER_B)
+    """#1495：`list_active` 是纯派生态投影，不再按归属过滤。
 
-    global_only = await store.list_active(USER_A, scope=MemoryScope.USER_GLOBAL, limit=50)
-    project_only = await store.list_active(PROJECT_X, scope=MemoryScope.PROJECT, limit=50)
-
-    assert [record.content for record in global_only] == ["全局偏好"]
-    assert [record.content for record in project_only] == ["项目事实"]
-
-
-@pytest.mark.asyncio
-async def test_list_active_project_scope_is_empty_without_project_context(
-    store: SqliteMemoryV2Store,
-) -> None:
-    await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x"), PROJECT_X)
-    assert await store.list_active(USER_A, scope=MemoryScope.PROJECT, limit=50) == []
-
-
-@pytest.mark.asyncio
-async def test_list_active_user_global_is_visible_with_a_project_context(
-    store: SqliteMemoryV2Store,
-) -> None:
-    """带项目上下文的调用方照样看得见自己的 user_global 记忆（§4.3 / R5）。
-
-    判别性：`user_global` 行的 `project_id` 是 `NULL`。若把项目过滤写成"调用方有
-    project_id 就按 project_id 比较"，`NULL = 'project-x'` 求值为 NULL ⇒ 这一行被
-    **静默**筛掉（返回空列表而不是报错）。`get` 路径走的是 `_visible`，不受影响
-    ⇒ 只有 `list_active` 会漏，所以只有这条用例能钉住它。
+    是不是**当前事实**由 `MemoryV2Service.current_records` 对着两个内容文件判定；
+    把归属过滤留在 store 会让"库里有、文件里没有"的旧行继续冒充当前。
     """
-    global_memory = await store.create(make_draft(content="全局偏好"), USER_A)
-    await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x", content="项目事实"), PROJECT_X)
+    first = await store.create(make_draft(content="全局偏好"))
+    second = await store.create(make_draft(content="项目事实"))
 
-    visible = await store.list_active(PROJECT_X, scope=MemoryScope.USER_GLOBAL, limit=50)
+    visible = await store.list_active(limit=50)
 
-    assert [record.id for record in visible] == [global_memory.id]
-
-
-@pytest.mark.asyncio
-async def test_list_active_project_scope_never_leaks_across_projects_or_identities(
-    store: SqliteMemoryV2Store,
-) -> None:
-    """`project` 作用域的 `list_active` 只返回**本**项目、**本**身份的行。
-
-    判别性：把项目谓词退化成 `1=1`（只留 tenant/user/scope/status 四个条件）时，本文件
-    原有用例**全绿**——它们只造了一个项目的记录。要钉住"项目过滤真的生效"，必须同时存在
-    三个方向的邻居：同租户同用户的另一个项目、同租户另一个用户的同名项目、另一个租户的
-    同名项目。少任何一条，对应方向的越权就测不出来。
-    """
-    mine = await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x", content="我的项目事实"),
-        PROJECT_X)
-    await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-y", content="别的项目"), PROJECT_Y)
-    await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x", content="同事的项目"), USER_B_PROJECT_X)
-    await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x", content="外租户的项目"),
-        OTHER_TENANT_PROJECT_X)
-
-    visible = await store.list_active(PROJECT_X, scope=MemoryScope.PROJECT, limit=50)
-
-    assert [record.id for record in visible] == [mine.id]
+    assert [record.id for record in visible] == [second.id, first.id]
 
 
 @pytest.mark.asyncio
-async def test_get_of_a_project_record_is_denied_without_a_project_context(
+async def test_list_active_does_not_accept_identity_or_scope_arguments(
     store: SqliteMemoryV2Store,
 ) -> None:
-    """`get` 也必须做项目归属判断：同一个用户、没有项目上下文 ⇒ 读不到项目记忆。
+    """旧调用点必须得到 `TypeError`，而不是被静默降级成全局查询。"""
+    await store.create(make_draft())
 
-    判别性：`_visible` 对 `project` 作用域要求 `row.project_id == trusted.project_id`，
-    而 `USER_A` 的 `project_id` 是 `None` ⇒ `'project-x' == None` 为假。若项目判断只在
-    `list_active` 里做、`get` 只看 tenant/user（很自然的漏写），这条会红而其他用例全绿。
-    """
-    created = await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x"), PROJECT_X)
-
-    assert (await store.get(created.id, PROJECT_X)).id == created.id
-    with pytest.raises(KeyError):
-        await store.get(created.id, USER_A)
+    with pytest.raises(TypeError):
+        await store.list_active(limit=50, identity=object())  # type: ignore[call-arg]
 
 
 @pytest.mark.asyncio
 async def test_profile_tier_roundtrips_through_the_store(store: SqliteMemoryV2Store) -> None:
     """`profile` 是 user_global 的 semantic 专属档位（§4.2）——经存储往返必须原样保留。"""
     created = await store.create(
-        make_draft(tier=MemoryTier.PROFILE, content="用户偏好简洁回答"), USER_A)
+        make_draft(tier=MemoryTier.PROFILE, content="用户偏好简洁回答"))
 
     assert created.tier is MemoryTier.PROFILE
-    assert (await store.get(created.id, USER_A)).tier is MemoryTier.PROFILE
-    assert [record.tier for record in await store.list_active(USER_A, limit=50)] == [
+    assert (await store.get(created.id)).tier is MemoryTier.PROFILE
+    assert [record.tier for record in await store.list_active(limit=50)] == [
         MemoryTier.PROFILE,
     ]
 
@@ -419,7 +324,7 @@ async def test_profile_tier_roundtrips_through_the_store(store: SqliteMemoryV2St
 
 @pytest.mark.asyncio
 async def test_create_enqueues_one_upsert(store: SqliteMemoryV2Store) -> None:
-    created = await store.create(make_draft(), USER_A)
+    created = await store.create(make_draft())
     pending = await store.pending()
     assert [(change.operation, change.memory_id) for change in pending] == [("upsert", created.id)]
     assert pending[0].record == created
@@ -429,10 +334,10 @@ async def test_create_enqueues_one_upsert(store: SqliteMemoryV2Store) -> None:
 async def test_update_enqueues_upsert_for_new_version_and_delete_for_old(
     store: SqliteMemoryV2Store,
 ) -> None:
-    first = await store.create(make_draft(content="v1"), USER_A)
+    first = await store.create(make_draft(content="v1"))
     await store.acknowledge((await store.pending())[0])  # 清掉 create 的那条
 
-    second = await store.update(first.id, make_draft(content="v2"), USER_A)
+    second = await store.update(first.id, make_draft(content="v2"))
 
     pending = await store.pending()
     assert {(change.operation, change.memory_id) for change in pending} == {
@@ -442,10 +347,10 @@ async def test_update_enqueues_upsert_for_new_version_and_delete_for_old(
 
 @pytest.mark.asyncio
 async def test_invalidate_enqueues_delete(store: SqliteMemoryV2Store) -> None:
-    created = await store.create(make_draft(), USER_A)
+    created = await store.create(make_draft())
     await store.acknowledge((await store.pending())[0])
 
-    await store.invalidate(created.id, USER_A)
+    await store.invalidate(created.id)
 
     pending = await store.pending()
     assert [(change.operation, change.memory_id) for change in pending] == [("delete", created.id)]
@@ -456,7 +361,7 @@ async def test_invalidate_enqueues_delete(store: SqliteMemoryV2Store) -> None:
 async def test_acknowledge_matches_revision_and_is_idempotent(
     store: SqliteMemoryV2Store,
 ) -> None:
-    await store.create(make_draft(), USER_A)
+    await store.create(make_draft())
     change = (await store.pending())[0]
 
     assert await store.acknowledge(change) is True
@@ -465,20 +370,22 @@ async def test_acknowledge_matches_revision_and_is_idempotent(
 
 
 @pytest.mark.asyncio
-async def test_pending_carries_the_routing_facts_the_relay_needs(
+async def test_pending_carries_no_routing_facts_just_memory_id_and_revision(
     store: SqliteMemoryV2Store,
 ) -> None:
-    """relay 只有 outbox 行可用（记录行可能已不在），路由事实必须自足。"""
-    created = await store.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x"), PROJECT_X)
+    """#1495：outbox 不再携带身份/作用域列。
+
+    判别性：`PendingMemoryChangeV2` 是 frozen slots dataclass——旧字段还在的话
+    `hasattr` 会为真；去掉了就是 AttributeError。
+    """
+    created = await store.create(make_draft())
     change = (await store.pending())[0]
 
-    assert change.tenant_id == "tenant-a"
-    assert change.user_id == "user-a"
-    assert change.scope is MemoryScope.PROJECT
-    assert change.project_id == "project-x"
     assert change.memory_id == created.id
     assert change.revision
+    assert change.record == created
+    for retired in ("tenant_id", "user_id", "scope", "project_id"):
+        assert not hasattr(change, retired)
 
 
 # --------------------------------------------------------------------------------------
@@ -497,11 +404,11 @@ async def test_concurrent_updates_leave_exactly_one_active_version(
     （转成 ValueError）。两条路径都是 ValueError，所以断言不依赖调度顺序；
     败者事务整体回滚，因此胜者写下的 `superseded_by` 不会被改脏。
     """
-    first = await store.create(make_draft(content="v1"), USER_A)
+    first = await store.create(make_draft(content="v1"))
 
     results = await asyncio.gather(
-        store.update(first.id, make_draft(content="写者 A 的修订"), USER_A),
-        store.update(first.id, make_draft(content="写者 B 的修订"), USER_A),
+        store.update(first.id, make_draft(content="写者 A 的修订")),
+        store.update(first.id, make_draft(content="写者 B 的修订")),
         return_exceptions=True,
     )
 
@@ -512,10 +419,109 @@ async def test_concurrent_updates_leave_exactly_one_active_version(
 
     winner = winners[0]
     assert winner.version == 2
-    assert [record.id for record in await store.list_active(USER_A, limit=50)] == [winner.id]
+    assert [record.id for record in await store.list_active(limit=50)] == [winner.id]
 
-    history = await store.list_versions(first.root_id, USER_A)
+    history = await store.list_versions(first.root_id)
     assert [(record.version, record.status) for record in history] == [
         (2, MemoryStatus.ACTIVE), (1, MemoryStatus.SUPERSEDED),
     ]
     assert history[1].superseded_by == winner.id
+
+
+# --------------------------------------------------------------------------------------
+# 切片 7：#1495 旧库升级——派生态表从三元路由形状搬成无路由形状（AC3）
+# --------------------------------------------------------------------------------------
+
+#: #1495 之前的派生态 DDL 原文**抄自那个版本**（`git show 9f00ec9ad:...store.py` 的 `_SCHEMA`），
+#: 不是按今天的形状反推。升级迁移的输入就是这份真实旧形状。
+_LEGACY_ROUTED_DDL = """
+CREATE TABLE memory_v2_records (
+    memory_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
+    root_id TEXT NOT NULL, version INTEGER NOT NULL,
+    kind TEXT NOT NULL, tier TEXT NOT NULL, scope TEXT NOT NULL,
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, project_id TEXT,
+    content TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
+    importance REAL NOT NULL, strength REAL NOT NULL,
+    source_type TEXT NOT NULL, source_session_id TEXT,
+    source_event_ids TEXT NOT NULL, evidence TEXT NOT NULL,
+    valid_at TEXT, invalidated_at TEXT, superseded_by TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(root_id, version)
+);
+-- 两行都插进来再删掉第一行：m-1 因此落在 rowid=2，表里留下 rowid=1 的空洞。
+-- FTS 的 rowid 映射带着这个空洞，重建记录表时若重新紧密编号就会与 FTS 错位，
+-- 而行数比对（initialize 唯一的自检）看不出来。
+INSERT INTO memory_v2_records VALUES
+    ('m-0', 2, 'r-0', 1, 'semantic', 'collection', 'user_global',
+     'tenant-a', 'user-a', 'proj-1', '待删除的占位',
+     '{"kind":"semantic","subject":"占位","fact":"待删除的占位","category":"constraint"}',
+     'active', 0.5, 0.5, 'automatic', 'sess-1', '["evt-1"]',
+     '[{"role":"user","excerpt":"占位","hash":"h-1"}]', NULL, NULL, NULL,
+     '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00');
+INSERT INTO memory_v2_records VALUES
+    ('m-1', 2, 'r-1', 1, 'semantic', 'collection', 'user_global',
+     'tenant-a', 'user-a', 'proj-1', '部署环境是 Ubuntu 24.04',
+     '{"kind":"semantic","subject":"环境","fact":"部署环境是 Ubuntu 24.04","category":"constraint"}',
+     'active',
+     0.5, 0.5, 'automatic', 'sess-1', '["evt-1"]',
+     '[{"role":"user","excerpt":"部署环境","hash":"h-1"}]', NULL, NULL, NULL,
+     '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00');
+DELETE FROM memory_v2_records WHERE memory_id = 'm-0';
+CREATE TABLE memory_v2_outbox (
+    memory_id TEXT PRIMARY KEY, revision TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    scope TEXT NOT NULL, project_id TEXT
+);
+INSERT INTO memory_v2_outbox VALUES ('m-1', 'rev-1', 'upsert', 'tenant-a', 'user-a', 'user_global', NULL);
+CREATE TABLE memory_v2_projection_pending (
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    target TEXT NOT NULL CHECK (target IN ('memory','user')),
+    content_digest TEXT NOT NULL, content TEXT NOT NULL,
+    session_id TEXT, event_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, user_id, target, content_digest)
+);
+INSERT INTO memory_v2_projection_pending VALUES
+    ('tenant-a', 'user-a', 'memory', 'digest-1', '待投影的正文', 'sess-1', 'evt-1', 2, NULL,
+     '2026-10-01T00:00:00+00:00');
+"""
+
+
+@pytest.mark.asyncio
+async def test_initialize_upgrades_a_pre_1495_database_off_identity_routing(
+    tmp_path,
+) -> None:
+    """旧库启动即升级：路由列消失、行的内容/版本/待收敛账本一条不丢。
+
+    `CREATE TABLE IF NOT EXISTS` 见到旧表会直接跳过，所以迁移**必须**在建 `_SCHEMA`
+    之前把表换掉；否则路由列会永远留在库里（正是本票 AC3 要消灭的东西）。
+    """
+    database = tmp_path / "legacy.db"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(_LEGACY_ROUTED_DDL)
+
+    upgraded = SqliteMemoryV2Store(database)
+    await upgraded.initialize()
+
+    with sqlite3.connect(database) as connection:
+        for table in ("memory_v2_records", "memory_v2_outbox", "memory_v2_projection_pending"):
+            columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+            assert not columns & {"tenant_id", "user_id", "scope", "project_id"}, (table, columns)
+
+    [record] = await upgraded.list_active(limit=10)
+    assert (record.id, record.content, record.version) == ("m-1", "部署环境是 Ubuntu 24.04", 1)
+
+    # FTS 仍按 rowid 指向**同一行**：遗留 rowid 空洞在新表里必须原样保留，
+    # 否则检索会命中别人的记录（条数一样，行数比对发现不了）。
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT rowid FROM memory_v2_records WHERE memory_id='m-1'").fetchone()[0] == 2
+    assert [record.id for record in await upgraded.keyword_search(
+        ["部署环境"], limit=10)] == ["m-1"]
+
+    # 两张待收敛账本按内容保留：升级不能把"还没投影出去"这件事吞掉。
+    assert [(change.memory_id, change.operation.value)
+            for change in await upgraded.pending(limit=10)] == [("m-1", "upsert")]
+    assert [(row["target"], row["content"], row["attempts"])
+            for row in await upgraded.pending_projections()] == [("memory", "待投影的正文", 2)]

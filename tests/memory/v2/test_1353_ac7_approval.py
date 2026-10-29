@@ -26,7 +26,6 @@ from agent_harness.memory.v2._sqlite import stamp
 from agent_harness.memory.v2.commit import build_markdown_commit
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
 from agent_harness.memory.v2.store import MemorySettingsV2
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.memory.v2.write_approval import (
     APPROVED,
     APPROVING_LEASE,
@@ -38,12 +37,10 @@ from agent_harness.memory.v2.write_approval import (
 )
 
 #: 文件 owner 的最小键集（旧表列集在 ADR-0058 D5 对读时逐列保留）。
+#: #1495：`identity` 已从待审文件的键集里退役（归属维度不存在了）。
 STAGED_KEYS = {
-    "id", "identity", "payload", "pinned_entry", "status", "created_at", "claimed_at",
+    "schema", "id", "payload", "pinned_entry", "status", "created_at", "claimed_at",
 }
-
-#: 单用户部署的固定身份（issue §0 架构前提：tenant/user 固定透传）。
-LOCAL = TrustedMemoryIdentity(tenant_id="local", user_id="local")
 
 
 @pytest_asyncio.fixture()
@@ -82,7 +79,7 @@ async def test_staged_record_is_a_state_file_with_fixed_keys(approval) -> None:
     """一条待审写入落成 `staged/<id>.json`，键集与旧表列集一一对应。"""
     staged, _markdown, commit = approval
     await _seed(commit)
-    record = await staged.stage(_replace_payload(), ["alpha preference"], LOCAL)
+    record = await staged.stage(_replace_payload(), ["alpha preference"])
 
     path = staged.root.staged_dir / f"{record.id}.json"
     assert path.exists()
@@ -90,7 +87,7 @@ async def test_staged_record_is_a_state_file_with_fixed_keys(approval) -> None:
     assert STAGED_KEYS <= set(document)
     assert document["status"] == PENDING
     assert document["pinned_entry"] == ["alpha preference"]
-    assert document["project_id"] is None
+    assert "identity" not in document and "project_id" not in document
 
 
 def test_staged_surface_exists() -> None:
@@ -124,15 +121,15 @@ async def test_approve_applies_pinned_replacement_when_file_is_unchanged(approva
     assert error is None, error
     assert pins == ["alpha preference"], pins
 
-    record = await staged.stage(payload, pins, LOCAL)
-    decision, response = await staged.approve(record.id, LOCAL)
+    record = await staged.stage(payload, pins)
+    decision, response = await staged.approve(record.id)
 
     assert decision.allow, decision
     assert response is not None and response["success"], response
     text = markdown.path_for("memory").read_text(encoding="utf-8")
     assert "beta preference" in text
     assert "alpha preference" not in text
-    assert (await staged.get(record.id, LOCAL)).status == APPROVED
+    assert (await staged.get(record.id)).status == APPROVED
 
 
 @pytest.mark.asyncio
@@ -152,8 +149,8 @@ async def test_batch_approve_replays_pinned_ops(approval) -> None:
 
     pins, error = await staged.resolve_pins(payload)
     assert error is None, error
-    record = await staged.stage(payload, pins, LOCAL)
-    decision, response = await staged.approve(record.id, LOCAL)
+    record = await staged.stage(payload, pins)
+    decision, response = await staged.approve(record.id)
 
     assert decision.allow, decision
     assert response is not None and response["success"], response
@@ -161,7 +158,7 @@ async def test_batch_approve_replays_pinned_ops(approval) -> None:
     assert "beta preference" in text
     assert "alpha preference" not in text
     assert "gamma obsolete" not in text
-    assert (await staged.get(record.id, LOCAL)).status == APPROVED
+    assert (await staged.get(record.id)).status == APPROVED
 
 
 @pytest.mark.asyncio
@@ -178,18 +175,18 @@ async def test_batch_approve_rejects_after_external_edit_and_keeps_pending_recor
     }
     pins, error = await staged.resolve_pins(payload)
     assert error is None, error
-    record = await staged.stage(payload, pins, LOCAL)
+    record = await staged.stage(payload, pins)
 
     path = markdown.path_for("memory")
     path.write_text("alpha preference, hand edited", encoding="utf-8")
     before = path.read_bytes()
 
-    decision, response = await staged.approve(record.id, LOCAL)
+    decision, response = await staged.approve(record.id)
 
     assert decision.blocked, decision
     assert response is None
     assert path.read_bytes() == before
-    assert (await staged.get(record.id, LOCAL)).status == PENDING
+    assert (await staged.get(record.id)).status == PENDING
 
 
 @pytest.mark.asyncio
@@ -201,7 +198,7 @@ async def test_approve_rejects_after_external_edit_and_keeps_pending_record(appr
 
     pins, error = await staged.resolve_pins(payload)
     assert error is None, error
-    record = await staged.stage(payload, pins, LOCAL)
+    record = await staged.stage(payload, pins)
 
     path = markdown.path_for("memory")
     path.write_text(
@@ -211,21 +208,21 @@ async def test_approve_rejects_after_external_edit_and_keeps_pending_record(appr
         encoding="utf-8",
     )
 
-    decision, response = await staged.approve(record.id, LOCAL)
+    decision, response = await staged.approve(record.id)
 
     assert decision.blocked, decision
     assert response is None
-    kept = await staged.get(record.id, LOCAL)
+    kept = await staged.get(record.id)
     assert kept is not None, "pin 失效时 record 必须保留，供用户 reject 或重建"
     assert kept.status == PENDING
-    assert record.id in {item.id for item in await staged.pending(LOCAL)}
+    assert record.id in {item.id for item in await staged.pending()}
     text = path.read_text(encoding="utf-8")
     assert "alpha preference (edited by user)" in text
     assert "beta preference" not in text
 
-    rejected = await staged.reject(record.id, LOCAL)
+    rejected = await staged.reject(record.id)
     assert rejected.allow, rejected
-    assert (await staged.get(record.id, LOCAL)).status == REJECTED
+    assert (await staged.get(record.id)).status == REJECTED
 
 
 @pytest.mark.asyncio
@@ -235,13 +232,13 @@ async def test_legacy_record_without_pin_is_refused_not_reresolved(approval) -> 
     await _seed(commit)
     payload = _replace_payload()
 
-    record = await staged.stage(payload, None, LOCAL)
-    decision, response = await staged.approve(record.id, LOCAL)
+    record = await staged.stage(payload, None)
+    decision, response = await staged.approve(record.id)
 
     assert decision.blocked, decision
     assert "pinned entry" in decision.message
     assert response is None
-    assert (await staged.get(record.id, LOCAL)).status == PENDING
+    assert (await staged.get(record.id)).status == PENDING
     text = markdown.path_for("memory").read_text(encoding="utf-8")
     assert "alpha preference" in text
     assert "beta preference" not in text
@@ -256,13 +253,13 @@ async def test_stale_approving_row_is_reclaimed_by_pending(approval) -> None:
     """
     staged, _markdown, commit = approval
     await _seed(commit)
-    record = await staged.stage(_replace_payload(), ["alpha preference"], LOCAL)
+    record = await staged.stage(_replace_payload(), ["alpha preference"])
     stale = stamp(datetime.now(UTC) - APPROVING_LEASE - timedelta(seconds=1))
     _rewrite(staged, record.id, status=AWAITING, claimed_at=stale)
 
-    assert record.id in {item.id for item in await staged.pending(LOCAL)}, (
+    assert record.id in {item.id for item in await staged.pending()}, (
         "租约过期的 approving 行必须被 pending() 收回，否则这条待审写入静默消失")
-    assert (await staged.get(record.id, LOCAL)).status == PENDING
+    assert (await staged.get(record.id)).status == PENDING
 
 
 @pytest.mark.asyncio
@@ -270,11 +267,11 @@ async def test_live_approving_row_is_not_reclaimed(approval) -> None:
     """租约内的 approving 行**不能**被回收——那会踩掉一个正在重放的 approve。"""
     staged, _markdown, commit = approval
     await _seed(commit)
-    record = await staged.stage(_replace_payload(), ["alpha preference"], LOCAL)
+    record = await staged.stage(_replace_payload(), ["alpha preference"])
     _rewrite(staged, record.id, status=AWAITING, claimed_at=stamp())
 
-    assert record.id not in {item.id for item in await staged.pending(LOCAL)}
-    assert (await staged.get(record.id, LOCAL)).status == AWAITING
+    assert record.id not in {item.id for item in await staged.pending()}
+    assert (await staged.get(record.id)).status == AWAITING
 
 
 def test_evaluate_gate_allows_when_off_and_stages_when_on() -> None:

@@ -4,7 +4,7 @@
 
 V1（`memory_records` / `memory_outbox`）由 #156/#158/#159 冻结，且 PRD §6.1 的
 信封形状与 V1 的 `MemoryEntry`（generic content+metadata）不兼容：V1 没有
-kind / payload / tier / scope / version / status / provenance。就地改造会让
+kind / payload / tier / version / status / provenance。就地改造会让
 "V2 写入"和"V1 读取"在同一列上语义分叉，而 #297 的 Must Not Do 明确要求
 V1 继续可运行。新表让两条路径各自完整，cutover（MEM-V2-7）才是一次干净的替换。
 
@@ -55,69 +55,26 @@ from agent_harness.memory.v2.types import (
     MemoryDraftV2,
     MemoryKind,
     MemoryRecordV2,
-    MemoryScope,
     MemorySettingsV2,
     MemoryStatus,
     MemoryTier,
     MemoryTombstoneV2,
     SourceType,
-    TrustedMemoryIdentity,
-    assert_trusted_identity,
 )
 from agent_harness.storage.sqlite import retry_on_busy
 
 logger = logging.getLogger(__name__)
 
-#: #1353 M6 审批态表。`identity` 是可信身份（tenant/user/project）的规范化 JSON——
-#: 审批重放时必须按**同一个**身份取回记录。独立成常量是因为
-#: `write_approval.StagedWriteStore.initialize()` 单独使用时也要建它（不必先建 store）。
-STAGED_SCHEMA = """
-CREATE TABLE IF NOT EXISTS memory_v2_staged (
-    id TEXT PRIMARY KEY,
-    identity TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    pinned_entry TEXT,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    claimed_at TEXT
-);
-CREATE INDEX IF NOT EXISTS memory_v2_staged_identity
-    ON memory_v2_staged(identity, status, created_at);
-"""
-
-#: #1461 后台 formation 被审批门拦下的写入（`BLOCKED` 两段式处置的第一段）。
-#: 每行 = 一组**同 identity** 的存活动作，`payload` 存的是已经解析好的写入意图
-#: （refs 已翻成真实 event_id、pin 已钉住），所以 promote 不需要 job 与 refs 即可重放。
-#: 与 `STAGED_SCHEMA` 同法建在 store 里：同库同生命周期，且 store 反向 import 审批
-#: 模块会成环。
-BLOCKED_SCHEMA = """
-CREATE TABLE IF NOT EXISTS memory_v2_blocked (
-    id TEXT PRIMARY KEY,
-    job_id TEXT NOT NULL,
-    identity TEXT NOT NULL,
-    project_id TEXT,
-    origin TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'blocked',
-    disposition_note TEXT,
-    created_at TEXT NOT NULL,
-    disposed_at TEXT,
-    UNIQUE (job_id, identity, content_hash)
-);
-CREATE INDEX IF NOT EXISTS memory_v2_blocked_scope
-    ON memory_v2_blocked(identity, status, created_at);
-CREATE INDEX IF NOT EXISTS memory_v2_blocked_dedupe
-    ON memory_v2_blocked(identity, content_hash);
-"""
+#: 旧库（#1495 之前）的派生态表带 (tenant_id, user_id, scope, project_id)。切换后
+#: 它们不再是任何读写的入口，但存量行必须能升级：`initialize()` 用
+#: `_migrate_derived_schema` 原地重建这三张表（保留版本链），不做整库丢弃。
+_LEGACY_ROUTING_COLUMNS = ("tenant_id", "user_id", "scope", "project_id")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory_v2_records (
     memory_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
     root_id TEXT NOT NULL, version INTEGER NOT NULL,
-    kind TEXT NOT NULL, tier TEXT NOT NULL, scope TEXT NOT NULL,
-    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, project_id TEXT,
+    kind TEXT NOT NULL, tier TEXT NOT NULL,
     content TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
     importance REAL NOT NULL, strength REAL NOT NULL,
     source_type TEXT NOT NULL, source_session_id TEXT,
@@ -134,44 +91,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS memory_v2_one_active
 -- `projection_source`，而旧库要等 `initialize()` 补列之后才有这一列；写进 `_SCHEMA`
 -- 会让 `executescript` 在 ALTER 之前就炸（审查 Corr N1）。建索引的正文与键形状
 -- 论证在 `_TOOL_PROJECTION_INDEX`。
-CREATE INDEX IF NOT EXISTS memory_v2_owner
-    ON memory_v2_records(tenant_id, user_id, scope, project_id);
 CREATE TABLE IF NOT EXISTS memory_v2_outbox (
     memory_id TEXT PRIMARY KEY, revision TEXT NOT NULL,
-    operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
-    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-    scope TEXT NOT NULL, project_id TEXT
+    operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete'))
 );
-CREATE TABLE IF NOT EXISTS memory_v2_tombstones (
-    memory_id TEXT PRIMARY KEY, root_id TEXT NOT NULL,
-    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-    scope TEXT NOT NULL, project_id TEXT, version INTEGER,
-    deleted_at TEXT NOT NULL, expires_at TEXT NOT NULL,
-    deletion_reason TEXT NOT NULL,
-    content_hashes TEXT NOT NULL, source_hashes TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS memory_v2_tombstones_owner
-    ON memory_v2_tombstones(tenant_id, user_id, scope, project_id, expires_at);
-CREATE TABLE IF NOT EXISTS memory_v2_settings (
-    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-    extraction_enabled INTEGER NOT NULL, recall_enabled INTEGER NOT NULL,
-    fallback_enabled INTEGER NOT NULL DEFAULT 1,
-    write_approval INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (tenant_id, user_id)
-);
--- #1353 M6：审批态（staged）与 job 态（memory_v2_jobs）语义不同，故单列一张表。
--- 建在 store 里而不是 write_approval 里：`memory_v2_staged` 与 records 同库同生命周期，
--- 任何 `SqliteMemoryV2Store.initialize()` 都应得到完整 schema；反过来让 store 反向
--- import 审批模块会造成循环依赖。
-""" + STAGED_SCHEMA + """
 -- #1437 F-06：write-ahead 待投影账本。"markdown 已提交、记录还不存在"这个状态
 -- `memory_v2_outbox` 表达不了（outbox 行恒与记录行同事务写），所以单列一张表。
 -- 存 content 全文而不是只存摘要：drain 时 markdown 可能已被 replace/remove，
 -- 账本必须记得"当初想投影什么"，再拿它去当前条目里核对。
 CREATE TABLE IF NOT EXISTS memory_v2_projection_pending (
-    tenant_id TEXT NOT NULL,
-    user_id   TEXT NOT NULL,
     target    TEXT NOT NULL CHECK (target IN ('memory','user')),
     content_digest TEXT NOT NULL,
     content   TEXT NOT NULL,
@@ -180,11 +108,8 @@ CREATE TABLE IF NOT EXISTS memory_v2_projection_pending (
     attempts  INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (tenant_id, user_id, target, content_digest)
+    PRIMARY KEY (target, content_digest)
 );
-
--- #1461：被审批门拦下的后台写入。与 staged 同库同生命周期、同建表归属。
-""" + BLOCKED_SCHEMA + """
 -- #1353 §5：词法检索腿的 FTS5 虚表（rowid = memory_v2_records.rowid）。
 -- 只收 content：`keyword_search` 的语义就是"只搜规范内容"，不搜 payload/evidence。
 -- 刻意**不是** `content='memory_v2_records'` 的外部内容表：CJK 需要逐字切分才能命中
@@ -204,7 +129,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_v2_fts USING fts5(content);
 #: 可能已有两行同文本工具行，建索引会 `UNIQUE constraint failed`，升级即失败。
 _TOOL_PROJECTION_INDEX = """
 CREATE UNIQUE INDEX IF NOT EXISTS memory_v2_one_tool_projection
-    ON memory_v2_records(tenant_id, user_id, content)
+    ON memory_v2_records(content)
     WHERE status = 'active' AND projection_source = 'tool';
 """
 
@@ -212,7 +137,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS memory_v2_one_tool_projection
 #: 任何失败路径都要能补回它（审查 Corr C5）。
 _TOOL_PROJECTION_PLAIN_INDEX = """
 CREATE INDEX IF NOT EXISTS memory_v2_one_tool_projection
-    ON memory_v2_records(tenant_id, user_id, content)
+    ON memory_v2_records(content)
     WHERE status = 'active' AND projection_source = 'tool';
 """
 
@@ -222,10 +147,10 @@ CREATE INDEX IF NOT EXISTS memory_v2_one_tool_projection
 _CJK_RUN = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]+")
 
 _COLUMNS = (
-    "memory_id, schema_version, root_id, version, kind, tier, scope, tenant_id, user_id, "
-    "project_id, content, payload, status, importance, strength, source_type, "
-    "source_session_id, source_event_ids, evidence, valid_at, invalidated_at, superseded_by, "
-    "created_at, updated_at, projection_source, projection_target"
+    "memory_id, schema_version, root_id, version, kind, tier, content, payload, status, "
+    "importance, strength, source_type, source_session_id, source_event_ids, evidence, "
+    "valid_at, invalidated_at, superseded_by, created_at, updated_at, "
+    "projection_source, projection_target"
 )
 
 #: #1437：`projection_target` 的合法取值。待投影账本表上有 CHECK，记录表没有——
@@ -238,6 +163,24 @@ def _require_projection_target(target: str | None) -> None:
     """`projection_target` 只允许两个文件名（服务来源行为 `None`）。"""
     if target is not None and target not in _PROJECTION_TARGETS:
         raise ValueError(f"unknown projection target {target!r}")
+
+
+def _row_is_projection(row: aiosqlite.Row) -> bool:
+    columns = row.keys()
+    return row["projection_source"] == "tool" if "projection_source" in columns else False
+
+
+def _row_target(row: aiosqlite.Row) -> str:
+    """一条记录在 Markdown 里的落点（工具来源行以投影目标为准）。
+
+    工具行的 `projection_target` 就是它当时写进的那个文件；服务来源行没有这个标记，
+    按 `target_for(kind, tier)` 分拣。两者都缺（旧库未补列）时退回分拣，不会 KeyError。
+    """
+    keys = row.keys()
+    target = row["projection_target"] if "projection_target" in keys else None
+    if target in _PROJECTION_TARGETS:
+        return str(target)
+    return target_for(str(row["kind"]), str(row["tier"]))
 
 
 def _fts_indexed(content: str) -> str:
@@ -278,16 +221,12 @@ class MemoryOperationV2(str, Enum):
 class PendingMemoryChangeV2:
     """outbox 里的一条待同步变更，**自足**（删除变更没有"当前记录行"可依赖）。
 
-    路由事实（tenant/user/scope/project）全部来自 outbox 自己的列：relay 要在
-    记录行已改变状态之后仍能正确地把向量删掉，所以不能 JOIN 记录行去做路由。
+    #1495：outbox 不再携带任何身份/作用域列。派生态只有 memory_id 与期望操作——
+    那正是"当前事实"的全部坐标（内容在文件里，身份已不参与路由）。
     """
 
     operation: MemoryOperationV2
     memory_id: str
-    tenant_id: str
-    user_id: str
-    scope: MemoryScope
-    project_id: str | None
     revision: str
     record: MemoryRecordV2 | None = None
 
@@ -311,10 +250,6 @@ class DeletedMemoryV2:
     """
 
     memory_id: str
-    tenant_id: str
-    user_id: str
-    scope: MemoryScope
-    project_id: str | None
     kind: MemoryKind
     tier: MemoryTier
     content: str
@@ -383,6 +318,74 @@ async def _ensure_tool_projection_index(connection) -> None:
             "the unique index is restored on the next start after the last one is gone.")
 
 
+async def _table_columns(connection, table: str) -> set[str]:
+    try:
+        async with connection.execute(f"PRAGMA table_info({table})") as cursor:
+            return {row["name"] for row in await cursor.fetchall()}
+    except Exception:  # noqa: BLE001 — 表不存在时 PRAGMA 返回空集，个别驱动会抛。
+        return set()
+
+
+async def _migrate_derived_schema(connection) -> None:
+    """把 #1495 之前的派生态表重建成无 (tenant, user, scope, project) 形状。
+
+    只重建**可重建派生**的三张表（ADR-0056 §3.8）：records / outbox /
+    projection_pending。操作状态（settings / tombstone / staged / blocked / jobs /
+    receipt）从 #1494 起已在文件 owner 上，旧表既不读也不写。
+
+    迁移是**保内容不保路由**：版本链、状态、provenance 原样搬过去，旧三元键丢弃
+    （它们只在只读映射档案里作为来源标签，见 #1493）。`rebuildable` 的代价是
+    outbox 可以整表重建（`enqueue_active_index_rebuild` 是它的正式入口），
+    projection_pending 的未决行按内容保留，避免一次升级丢掉待收敛的账本。
+    """
+    legacy = {
+        "memory_v2_records": (
+            ("memory_id, schema_version, root_id, version, kind, tier, content, payload, "
+             "status, importance, strength, source_type, source_session_id, "
+             "source_event_ids, evidence, valid_at, invalidated_at, superseded_by, "
+             "created_at, updated_at"),
+            # projection_source/target 后加，旧库可能没有：缺失时用默认值。
+            "projection_source, projection_target",
+        ),
+        "memory_v2_outbox": (("memory_id, revision, operation"), None),
+        "memory_v2_projection_pending": (
+            ("target, content_digest, content, session_id, event_id, attempts, "
+             "last_error, updated_at"), None),
+    }
+    for table, (kept, optional) in legacy.items():
+        columns = await _table_columns(connection, table)
+        if not columns or not set(_LEGACY_ROUTING_COLUMNS).intersection(columns):
+            continue
+        selected = kept
+        if optional and set(optional.split(", ")).issubset(columns):
+            selected = f"{kept}, {optional}"
+        # 记录表的 rowid 是 FTS 的外键（`memory_v2_fts.rowid = memory_v2_records.rowid`）。
+        # 重建时**必须**原样搬 rowid：否则新表从 1 开始紧密编号，与旧 FTS 里带空洞的
+        # rowid 错位，而 `initialize()` 的行数比对看不出这种错位（条数一样）⇒ 词法检索
+        # 会命中别人的记录。
+        source = f"rowid, {selected}" if table == "memory_v2_records" else selected
+        target = f"(rowid, {selected})" if table == "memory_v2_records" else f"({selected})"
+        await connection.execute("BEGIN IMMEDIATE")
+        try:
+            # RENAME 会把旧表自带的 `sqlite_autoindex_*` 一起改到临时名下（实测），
+            # 所以同名索引不会撞车——**不要**去 DELETE sqlite_master（SQLite 直接拒绝）。
+            await connection.execute(f"ALTER TABLE {table} RENAME TO {table}__routing_retired")
+            # 建新表：直接复用 `_SCHEMA` 的 CREATE TABLE 语句。
+            for statement in _SCHEMA.split(";"):
+                if f"CREATE TABLE IF NOT EXISTS {table} " in statement:
+                    await connection.execute(statement.strip())
+                    break
+            await connection.execute(
+                f"INSERT INTO {table} {target} SELECT {source} "
+                f"FROM {table}__routing_retired")
+            await connection.execute(f"DROP TABLE {table}__routing_retired")
+            await connection.commit()
+        except Exception:
+            await connection.rollback()
+            raise
+        logger.info("memory v2 derived table %s migrated off identity routing", table)
+
+
 class SqliteMemoryV2Store:
     """V2 记录存储：SQLite 只保留可重建的派生态（records / outbox / FTS）。
 
@@ -410,18 +413,11 @@ class SqliteMemoryV2Store:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         async with connect(self.database_path) as connection:
             await connection.execute("PRAGMA journal_mode=WAL")
+            # #1495：先把旧库的派生态表搬成无路由形状，再建 `_SCHEMA`。
+            # 顺序不能反：`executescript(_SCHEMA)` 里的 `CREATE TABLE IF NOT EXISTS`
+            # 见到旧表会直接跳过，路由列就永远留在那里。
+            await _migrate_derived_schema(connection)
             await connection.executescript(_SCHEMA)
-            # Existing content-free tombstones cannot recover their old version ordinal.
-            await _add_column_if_missing(
-                connection, "memory_v2_tombstones", "version", "INTEGER")
-            # #1039：旧行未表达过该开关 ⇒ 落在裁决的默认「开」（DEFAULT 1）。
-            await _add_column_if_missing(
-                connection, "memory_v2_settings", "fallback_enabled",
-                "INTEGER NOT NULL DEFAULT 1")
-            # #1353 M6：旧库没有这一列 ⇒ 默认「关」，与既有行为一致（写入直接落盘）。
-            await _add_column_if_missing(
-                connection, "memory_v2_settings", "write_approval",
-                "INTEGER NOT NULL DEFAULT 0")
             # #1437：工具写入的来源标记。旧行自动落 'service'——现存行确实都来自服务路径。
             await _add_column_if_missing(
                 connection, "memory_v2_records", "projection_source",
@@ -465,7 +461,7 @@ class SqliteMemoryV2Store:
 
     @retry_on_busy
     async def create(
-        self, draft: MemoryDraftV2, trusted: TrustedMemoryIdentity, *,
+        self, draft: MemoryDraftV2, *,
         connection: aiosqlite.Connection | None = None,
         projection_source: str = "service", projection_target: str | None = None,
         memory_id: str | None = None,
@@ -482,13 +478,13 @@ class SqliteMemoryV2Store:
         """
         _require_projection_target(projection_target)
         return await self._insert(
-            draft, trusted, root_id=None, version=1, previous=None, connection=connection,
+            draft, root_id=None, version=1, previous=None, connection=connection,
             projection_source=projection_source, projection_target=projection_target,
             memory_id=memory_id)
 
     @retry_on_busy
     async def update(
-        self, previous_id: str, draft: MemoryDraftV2, trusted: TrustedMemoryIdentity, *,
+        self, previous_id: str, draft: MemoryDraftV2, *,
         connection: aiosqlite.Connection | None = None,
         new_memory_id: str | None = None,
     ) -> MemoryRecordV2:
@@ -504,26 +500,22 @@ class SqliteMemoryV2Store:
         借用路径下调用方的事务已经在跑，读自然落在里面（`connection` 透传）。
         """
         if new_memory_id is not None:
-            replay = await self._existing_in(new_memory_id, trusted, connection)
+            replay = await self._existing_in(new_memory_id, connection)
             if replay is not None:
                 return replay
-        previous = await self._authorized_row(previous_id, trusted, connection=connection)
+        previous = await self._authorized_row(previous_id, connection=connection)
         self._require_active(previous, action="update")
         if (previous["source_type"] == SourceType.USER_EDIT.value
                 and draft.source_type is SourceType.AUTOMATIC):
             raise PermissionError("automatic evidence cannot supersede a user-edited memory")
-        if draft.scope.value != previous["scope"] or draft.project_id != previous["project_id"]:
-            # 允许 draft 改写 scope/project 等于允许"把一条 user_global 记忆改成项目记忆"
-            # 或反向——两者的可见性集合不同，是越权而不是编辑。
-            raise ValueError("update must keep the logical memory's scope and project")
         return await self._insert(
-            draft, trusted, root_id=previous["root_id"], version=previous["version"] + 1,
+            draft, root_id=previous["root_id"], version=previous["version"] + 1,
             previous=previous, connection=connection, memory_id=new_memory_id,
         )
 
     @retry_on_busy
     async def invalidate(
-        self, memory_id: str, trusted: TrustedMemoryIdentity, *,
+        self, memory_id: str, *,
         connection: aiosqlite.Connection | None = None,
     ) -> MemoryRecordV2:
         """把 active 记录置为 invalidated（内容保留，§5.4.2）。
@@ -532,7 +524,7 @@ class SqliteMemoryV2Store:
         "no longer active"。后台 apply / 审批重放可能重跑同一条撤回动作；
         把"已经撤回"当成失败会让整批重放降级，也违背"同 key 只一次逻辑更新"。
         """
-        row = await self._authorized_row(memory_id, trusted, connection=connection)
+        row = await self._authorized_row(memory_id, connection=connection)
         if row["status"] == MemoryStatus.INVALIDATED.value:
             return _to_record(row)
         self._require_active(row, action="invalidate")
@@ -547,14 +539,16 @@ class SqliteMemoryV2Store:
                  row["version"], MemoryStatus.ACTIVE.value))
             if cursor.rowcount != 1:
                 raise ValueError("memory changed or is no longer active")
-            await self._enqueue(conn, memory_id, MemoryOperationV2.DELETE,
-                                row["tenant_id"], row["user_id"], row["scope"], row["project_id"])
+            await self._enqueue(conn, memory_id, MemoryOperationV2.DELETE)
             # 回读走**同一个**连接：借用进来的事务还没提交，另开一条连接在 WAL 下看不到
             # 本次改动，会读回旧状态（调用方据此发事件、报 action）。
-            return await self._read_in(conn, memory_id, trusted)
+            updated = await _row_in(conn, memory_id)
+            if updated is None:  # pragma: no cover — 刚在同一个事务里 UPDATE 过
+                raise KeyError(memory_id)
+            return _to_record(updated)
 
     async def _insert(
-        self, draft: MemoryDraftV2, trusted: TrustedMemoryIdentity, *,
+        self, draft: MemoryDraftV2, *,
         root_id: str | None, version: int, previous: aiosqlite.Row | None,
         connection: aiosqlite.Connection | None = None,
         projection_source: str = "service", projection_target: str | None = None,
@@ -568,24 +562,17 @@ class SqliteMemoryV2Store:
             id=memory_id,
             root_id=root_id or memory_id,
             version=version,
-            tenant_id=trusted.tenant_id,
-            user_id=trusted.user_id,
             status=MemoryStatus.ACTIVE,
             created_at=now,
             updated_at=now,
         )
-        # 身份字段由本方法从可信身份补齐，所以这条断言只在 project_id 上可能失败：
-        # 把 A 项目的事实标成 B 项目就是一次越权的跨项目写入，必须在落盘前拒绝。
-        assert_trusted_identity(record, trusted)
         async with write_connection(self.database_path, connection) as conn:
             replay = await _row_in(conn, memory_id)
             if replay is not None:
                 # 幂等键命中：这条逻辑写入已经成功过（上一次 apply 的终态没落成）。
-                if not self._visible(replay, trusted):
-                    raise KeyError(memory_id)
                 return _to_record(replay)
             if draft.source_type is SourceType.AUTOMATIC and await self._is_tombstoned_replay(
-                draft, trusted,
+                draft,
             ):
                 raise ValueError("automatic memory matches a deleted source")
             if previous is not None:
@@ -597,13 +584,11 @@ class SqliteMemoryV2Store:
                      previous["root_id"], previous["version"], MemoryStatus.ACTIVE.value))
                 if cursor.rowcount != 1:
                     raise ValueError("memory changed or is no longer active")
-                await self._enqueue(conn, previous["memory_id"], MemoryOperationV2.DELETE,
-                                    previous["tenant_id"], previous["user_id"], previous["scope"],
-                                    previous["project_id"])
+                await self._enqueue(conn, previous["memory_id"], MemoryOperationV2.DELETE)
             try:
                 await conn.execute(
                     f"INSERT INTO memory_v2_records ({_COLUMNS}) VALUES "
-                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     self._values(record, projection_source, projection_target))
             except aiosqlite.IntegrityError as error:
                 # 不在这里 rollback：自开事务时由 `write_connection` 收尾，借用事务时
@@ -614,146 +599,135 @@ class SqliteMemoryV2Store:
                 "INSERT INTO memory_v2_fts(rowid, content) "
                 "SELECT rowid, ? FROM memory_v2_records WHERE memory_id=?",
                 (_fts_indexed(record.content), memory_id))
-            await self._enqueue(conn, memory_id, MemoryOperationV2.UPSERT,
-                                trusted.tenant_id, trusted.user_id, record.scope.value,
-                                record.project_id)
+            await self._enqueue(conn, memory_id, MemoryOperationV2.UPSERT)
         return record
 
     # ----------------------------------------------------------------------------------
     # 读路径
     # ----------------------------------------------------------------------------------
 
-    async def get(self, memory_id: str, trusted: TrustedMemoryIdentity) -> MemoryRecordV2:
-        """按 id 取一条。不可见（不存在 / 别的身份 / 别的项目）一律 `KeyError`。
+    async def get(self, memory_id: str) -> MemoryRecordV2:
+        """按 id 取一条（含历史版本）；不存在 ⇒ `KeyError`。
 
-        读路径刻意不区分"不存在"与"不是你的"：区分等于告诉调用方别人的 id 是否存在。
+        #1495：id 不再承载归属，读到一条历史记录不是越权——**当前事实**由文件决定，
+        由 `MemoryV2Service.current_records` 负责过滤。本方法只回答"这条记录存在吗"。
         """
         async with connect(self.database_path) as connection:
-            return await self._read_in(connection, memory_id, trusted)
+            return await self._read_in(connection, memory_id)
 
     async def _existing_in(
-        self, memory_id: str, trusted: TrustedMemoryIdentity,
-        connection: aiosqlite.Connection | None = None,
+        self, memory_id: str, connection: aiosqlite.Connection | None = None,
     ) -> MemoryRecordV2 | None:
-        """幂等键回放：该 id 已存在且可见 ⇒ 返回它，否则 None（#1494）。"""
+        """幂等键回放：该 id 已存在 ⇒ 返回它，否则 None（#1494）。"""
         if connection is not None:
             row = await _row_in(connection, memory_id)
         else:
             async with connect(self.database_path) as own:
                 row = await _row_in(own, memory_id)
-        if row is None or not self._visible(row, trusted):
-            return None
-        return _to_record(row)
+        return None if row is None else _to_record(row)
 
     async def _read_in(
         self, connection: aiosqlite.Connection, memory_id: str,
-        trusted: TrustedMemoryIdentity,
     ) -> MemoryRecordV2:
         """在**给定**连接上读一条（`invalidate` 借事务回读自己的改动时用它）。"""
         row = await _row_in(connection, memory_id)
-        if row is None or not self._visible(row, trusted):
+        if row is None:
             raise KeyError(memory_id)
         return _to_record(row)
 
-    async def list_active(
-        self, trusted: TrustedMemoryIdentity, *,
-        scope: MemoryScope = MemoryScope.USER_GLOBAL, limit: int, offset: int = 0,
-    ) -> list[MemoryRecordV2]:
-        """列出**当前可见**的 active 记录（不含 superseded / invalidated → AC5）。
+    async def list_active(self, *, limit: int, offset: int = 0) -> list[MemoryRecordV2]:
+        """列出全部 active 记录，新→旧。**调用方**负责再与当前文件条目求交。
 
-        `project` 作用域在没有可信项目上下文时返回空列表而不是报错：那是
-        "这次调用没有项目视野"，不是调用方错误。
-
-        ⚠ 项目过滤**只对 `project` 作用域生效**（`scope <> 'project' OR project_id = ?`）：
-        `user_global` 行的 `project_id` 恒为 `NULL`，若把谓词写成"调用方有 project_id 就过滤"，
-        则 `NULL = 'project-x'` 求值为 NULL ⇒ 整条谓词非真 ⇒ **user_global 记录整批被静默筛掉**。
-        而带项目上下文的调用方照样必须看得见自己的 user_global 记忆（§4.3 / R5）。
-        判别性测试：`test_list_active_user_global_is_visible_with_a_project_context`。
+        #1495：这里不再按任何归属谓词过滤。派生态的 active 行是"内容曾在此处"的
+        历史痕迹；它是不是**当前事实**由 `MemoryV2Service.current_records` 对着两个
+        内容文件判定。把过滤留在 store 会让"库里有、文件里没有"的旧行继续冒充当前。
         """
-        if scope is MemoryScope.PROJECT and trusted.project_id is None:
-            return []
         async with (
             connect(self.database_path) as connection,
-            connection.execute("""
-                SELECT * FROM memory_v2_records
-                WHERE tenant_id=? AND user_id=? AND scope=? AND status='active'
-                  AND (scope <> 'project' OR project_id = ?)
-                ORDER BY created_at DESC, memory_id DESC LIMIT ? OFFSET ?
-            """, (trusted.tenant_id, trusted.user_id, scope.value,
-                  trusted.project_id, max(0, limit), max(0, offset))) as cursor,
-        ):
-            return [_to_record(row) for row in await cursor.fetchall()]
-
-    async def list_profiles(
-        self, trusted: TrustedMemoryIdentity, *, limit: int = 256,
-    ) -> list[MemoryRecordV2]:
-        """Read the bounded, active user-global semantic profile candidate set."""
-        async with (
-            connect(self.database_path) as connection,
-            connection.execute("""
-                SELECT * FROM memory_v2_records
-                WHERE tenant_id=? AND user_id=? AND scope=? AND tier='profile'
-                  AND kind='semantic' AND status='active'
-                ORDER BY importance DESC, strength DESC, updated_at DESC, memory_id
-                LIMIT ?
-            """, (trusted.tenant_id, trusted.user_id, MemoryScope.USER_GLOBAL.value,
-                  max(0, min(limit, 256)))) as cursor,
+            connection.execute(
+                "SELECT * FROM memory_v2_records WHERE status='active' "
+                "ORDER BY created_at DESC, memory_id DESC LIMIT ? OFFSET ?",
+                (max(0, limit), max(0, offset))) as cursor,
         ):
             return [_to_record(row) for row in await cursor.fetchall()]
 
     async def keyword_search(
-        self, terms: Sequence[str], trusted: TrustedMemoryIdentity, *,
-        scope: MemoryScope, limit: int,
+        self, terms: Sequence[str], *, limit: int, memory_ids: Sequence[str] | None = None,
     ) -> list[MemoryRecordV2]:
-        """Return authorized active Collection rows matching any normalized term.
+        """词法检索腿：FTS5 命中 → 回记录表复核 active（#1353 §5）。
 
-        SQLite is authoritative. The bounded lexical lane deliberately searches only the
-        canonical content, never SessionEvent history, payload evidence, or deleted rows.
-        The lexical leg is the `memory_v2_fts` virtual table (#1353 §5) instead of a
-        `content LIKE '%term%'` full scan.
+        #1495：不再有身份 / scope 谓词。`memory_ids` 是调用方给的**当前事实**集合
+        （来自 `MemoryV2Service.current_records`，即文件条目与 active 行的交集）；
+        `None` 表示不过滤（纯 SQLite 部署 / 历史查询）。检索腿只回答"哪些 active 行
+        匹配这些词"，"它是不是当前事实"由调用方求交——两者职责不混。
         """
         safe_terms = list(dict.fromkeys(term for term in terms if term))[:64]
-        if not safe_terms or limit <= 0 or (scope is MemoryScope.PROJECT and trusted.project_id is None):
+        if not safe_terms or limit <= 0:
             return []
         match = _fts_query(safe_terms)
         if match is None:
             return []
-        params: list[object] = [match, trusted.tenant_id, trusted.user_id, scope.value]
-        where = "tenant_id=? AND user_id=? AND scope=? AND tier='collection' AND status='active'"
-        if scope is MemoryScope.PROJECT:
-            where += " AND project_id=?"
-            params.append(trusted.project_id)
+        params: list[object] = [match]
+        clauses = ["status='active'", "tier='collection'"]
+        if memory_ids is not None:
+            ids = list(dict.fromkeys(memory_ids))
+            if not ids:
+                return []
+            clauses.append(f"memory_id IN ({','.join('?' * len(ids))})")
+            params.extend(ids)
         params.append(max(0, min(limit, 128)))
         async with (
             connect(self.database_path) as connection,
             connection.execute(f"""
                 SELECT * FROM memory_v2_records
                 WHERE rowid IN (SELECT rowid FROM memory_v2_fts WHERE memory_v2_fts MATCH ?)
-                  AND {where}
+                  AND {' AND '.join(clauses)}
                 ORDER BY updated_at DESC, memory_id LIMIT ?
             """, params) as cursor,
         ):
             return [_to_record(row) for row in await cursor.fetchall()]
 
+    async def list_profiles(self, *, limit: int = 256) -> list[MemoryRecordV2]:
+        """Read the bounded, active semantic profile candidate set."""
+        async with (
+            connect(self.database_path) as connection,
+            connection.execute("""
+                SELECT * FROM memory_v2_records
+                WHERE tier='profile' AND kind='semantic' AND status='active'
+                ORDER BY importance DESC, strength DESC, updated_at DESC, memory_id
+                LIMIT ?
+            """, (max(0, min(limit, 256)),)) as cursor,
+        ):
+            return [_to_record(row) for row in await cursor.fetchall()]
+
+    async def active_records(self) -> list[MemoryRecordV2]:
+        """全部 active 记录（不分页）——当前读面的候选集，由 service 与文件求交。"""
+        async with (
+            connect(self.database_path) as connection,
+            connection.execute(
+                "SELECT * FROM memory_v2_records WHERE status='active' "
+                "ORDER BY created_at DESC, memory_id DESC") as cursor,
+        ):
+            return [_to_record(row) for row in await cursor.fetchall()]
+
     async def list_records(
-        self, trusted: TrustedMemoryIdentity, *,
-        query: str | None = None, kind: MemoryKind | None = None,
-        status: MemoryStatus | None = None, scope: MemoryScope | None = None,
-        project_id: str | None = None, limit: int = 50, offset: int = 0,
+        self, *, query: str | None = None, kind: MemoryKind | None = None,
+        status: MemoryStatus | None = None, memory_ids: Sequence[str] | None = None,
+        limit: int = 50, offset: int = 0,
     ) -> list[MemoryRecordV2]:
-        """List authorized, non-deleted versions using the governance API filters."""
-        if project_id is not None and project_id != trusted.project_id:
-            raise PermissionError("project filter is not part of the trusted identity")
-        if scope is MemoryScope.PROJECT and trusted.project_id is None:
-            return []
-        clauses = ["tenant_id=?", "user_id=?", "(scope <> 'project' OR project_id = ?)"]
-        values: list[object] = [trusted.tenant_id, trusted.user_id, trusted.project_id]
-        if scope is not None:
-            clauses.append("scope=?")
-            values.append(scope.value)
-        if project_id is not None:
-            clauses.append("scope='project' AND project_id=?")
-            values.append(project_id)
+        """List non-deleted versions using the governance API filters.
+
+        ``memory_ids`` 是调用方给的**当前事实**集合（来自文件条目）；`None` 表示
+        "不过滤"（历史查询与纯 SQLite 部署）。身份与 scope 过滤已随 #1495 退役。
+        """
+        clauses = ["1=1"]
+        values: list[object] = []
+        if memory_ids is not None:
+            ids = list(dict.fromkeys(memory_ids))
+            if not ids:
+                return []
+            clauses.append(f"memory_id IN ({','.join('?' * len(ids))})")
+            values.extend(ids)
         if kind is not None:
             clauses.append("kind=?")
             values.append(kind.value)
@@ -777,33 +751,26 @@ class SqliteMemoryV2Store:
             return [_to_record(row) for row in await cursor.fetchall()]
 
     async def list_tombstones(
-        self, trusted: TrustedMemoryIdentity, *, query: str | None = None,
-        scope: MemoryScope | None = None, project_id: str | None = None,
-        limit: int = 50, offset: int = 0,
+        self, *, query: str | None = None, limit: int = 50, offset: int = 0,
     ) -> list[MemoryTombstoneV2]:
-        """List only unexpired, authorized tombstone identifiers and deletion times."""
+        """List only unexpired tombstone identifiers and deletion times."""
         return await self._tombstones.list_for_async(
-            trusted, query=query, scope=scope, project_id=project_id,
-            limit=limit, offset=offset, now=self._now(),
+            query=query, limit=limit, offset=offset, now=self._now(),
         )
 
-    async def get_tombstone(
-        self, memory_id: str, trusted: TrustedMemoryIdentity,
-    ) -> MemoryTombstoneV2:
+    async def get_tombstone(self, memory_id: str) -> MemoryTombstoneV2:
         """Read one unexpired tombstone without exposing hashes or deletion reason."""
         payload = await self._tombstones.get_raw_async(memory_id)
         now_stamp = self._now().isoformat()
         if payload is None or not self._tombstones.visible_payload(
-            payload, trusted, now_stamp=now_stamp,
+            payload, now_stamp=now_stamp,
         ):
             raise KeyError(memory_id)
         return self._tombstones.to_view(payload)
 
-    async def list_tombstone_versions(
-        self, root_id: str, trusted: TrustedMemoryIdentity,
-    ) -> list[MemoryTombstoneV2]:
-        """List the content-free deletion markers for one authorized logical memory."""
-        return await self._tombstones.versions_async(root_id, trusted)
+    async def list_tombstone_versions(self, root_id: str) -> list[MemoryTombstoneV2]:
+        """List the content-free deletion markers for one logical memory."""
+        return await self._tombstones.versions_async(root_id)
 
     @retry_on_busy
     async def active_contents_by_target_excluding(
@@ -814,12 +781,18 @@ class SqliteMemoryV2Store:
         Markdown 对同一 target 内的同一正文只有一条；两个 root 恰好同正文时，删其中一个
         不能把另一个的唯一副本清掉。但跨 target 的同正文各自独立存在——把全局正文集合
         当成共享会让 MEMORY.md 的真删除被 USER.md 的副本挡掉（review P2-2）。这里按
-        `target_for(kind, tier)` 分组返回，由调用方只在**同一文件**内判共享。
+        落点分组返回，由调用方只在**同一文件**内判共享。
+
+        #1495：落点不再是 `target_for(kind, tier)` 一句——文件独有的条目是由
+        `current_records` 补出来的派生行，`draft_for` 给它的 kind/tier 只能选一个
+        （semantic/collection ⇒ MEMORY.md），而它实际在 USER.md 里。所以工具来源行
+        以 `projection_target`（#1437 就有的存储层来源标记）为准，见 `_row_target`。
         """
         async with (
             connect(self.database_path) as connection,
             connection.execute(
-                "SELECT memory_id, content, kind, tier FROM memory_v2_records "
+                "SELECT memory_id, content, kind, tier, "
+                "projection_source, projection_target FROM memory_v2_records "
                 "WHERE status='active'",
             ) as cursor,
         ):
@@ -828,14 +801,44 @@ class SqliteMemoryV2Store:
         for row in rows:
             if str(row["memory_id"]) in exclude_ids:
                 continue
-            target = target_for(str(row["kind"]), str(row["tier"]))
+            target = _row_target(row)
             grouped.setdefault(target, set()).add(str(row["content"]))
         return grouped
 
+    async def markdown_targets(
+        self, memory_ids: Sequence[str],
+    ) -> dict[str, tuple[str, bool]]:
+        """每条记录落在哪个 Markdown 文件，以及它是否是投影行。
+
+        删除 / 编辑要改的是**条目实际所在**的那个文件。只按 `target_for(kind, tier)`
+        推会改错文件：文件独有的 USER.md 条目在派生层是 semantic/collection，按 kind/
+        tier 会算成 MEMORY.md，于是删一条 USER 条目却去 MEMORY.md 里找（#1495 AC1
+        的治理面就是这么漏的）。
+
+        第二个返回值说明这条是不是 `projection_source='tool'` 的投影行——投影行的
+        kind/tier 是 `draft_for` 编出来的、不代表用户意图，更新时必须待在原文件里；
+        服务行（formation / 工具写入）则按新 draft 的 kind/tier 分拣。
+        """
+        wanted = [memory_id for memory_id in dict.fromkeys(memory_ids) if memory_id]
+        if not wanted:
+            return {}
+        async with (
+            connect(self.database_path) as connection,
+            connection.execute(
+                "SELECT memory_id, kind, tier, projection_source, projection_target "
+                f"FROM memory_v2_records WHERE memory_id IN ({','.join('?' * len(wanted))})",
+                wanted) as cursor,
+        ):
+            rows = await cursor.fetchall()
+        return {
+            str(row["memory_id"]): (_row_target(row), _row_is_projection(row))
+            for row in rows
+        }
+
     @retry_on_busy
     async def prepare_tombstones(
-        self, trusted: TrustedMemoryIdentity, *, memory_id: str | None = None,
-        kind: MemoryKind | None = None, reason: str = "user_request",
+        self, *, memory_id: str | None = None, kind: MemoryKind | None = None,
+        memory_ids: Sequence[str] | None = None, reason: str = "user_request",
     ) -> tuple[DeletedMemoryV2, ...]:
         """先落墓碑并返回待删记录（#1494 / ADR-0058 D7+D8）。
 
@@ -846,16 +849,18 @@ class SqliteMemoryV2Store:
         async with connect(self.database_path) as connection:
             if memory_id is not None:
                 row = await _row_in(connection, memory_id)
-                if row is None or not self._visible(row, trusted):
+                if row is None:
                     return ()
                 root_ids = [str(row["root_id"])]
             else:
-                clauses = [
-                    "tenant_id=?", "user_id=?", "(scope <> 'project' OR project_id = ?)",
-                ]
-                values: list[object] = [
-                    trusted.tenant_id, trusted.user_id, trusted.project_id,
-                ]
+                clauses = ["status='active'"]
+                values: list[object] = []
+                if memory_ids is not None:
+                    ids = list(dict.fromkeys(memory_ids))
+                    if not ids:
+                        return ()
+                    clauses.append(f"memory_id IN ({','.join('?' * len(ids))})")
+                    values.extend(ids)
                 if kind is not None:
                     clauses.append("kind=?")
                     values.append(kind.value)
@@ -866,7 +871,7 @@ class SqliteMemoryV2Store:
                     root_ids = [str(row["root_id"]) for row in await cursor.fetchall()]
             rows: list[Any] = []
             for root_id in root_ids:
-                rows.extend(await self._root_rows(connection, root_id, trusted))
+                rows.extend(await self._root_rows(connection, root_id))
             if rows:
                 await self._tombstones.record_async(
                     [TombstoneDraft.from_record(item) for item in rows],
@@ -876,15 +881,14 @@ class SqliteMemoryV2Store:
 
     @retry_on_busy
     async def delete(
-        self, memory_id: str, trusted: TrustedMemoryIdentity, *,
-        reason: str = "user_request",
+        self, memory_id: str, *, reason: str = "user_request",
     ) -> MemoryDeletionReceiptV2:
         """Erase every version of a logical memory and retain only 30-day hashes."""
         async with connect(self.database_path) as connection:
             await connection.execute("BEGIN IMMEDIATE")
             row = await _row_in(connection, memory_id)
             if row is None:
-                visible = self._tombstones.visible(memory_id, trusted, now=self._now())
+                visible = self._tombstones.visible(memory_id, now=self._now())
                 if visible is None:
                     await connection.rollback()
                     raise KeyError(memory_id)
@@ -895,38 +899,46 @@ class SqliteMemoryV2Store:
                     deleted=False,
                     content_hashes=tuple(visible.get("content_hashes") or ()),
                 )
-            if not self._visible(row, trusted):
-                await connection.rollback()
-                raise KeyError(memory_id)
             receipt = await self._delete_root_in(
-                connection, row["root_id"], trusted, reason=reason, now=self._now(),
+                connection, row["root_id"], reason=reason, now=self._now(),
             )
             await connection.commit()
         return receipt
 
     @retry_on_busy
     async def bulk_delete(
-        self, trusted: TrustedMemoryIdentity, *, kind: MemoryKind | None,
+        self, *, kind: MemoryKind | None, memory_ids: Sequence[str] | None = None,
     ) -> list[MemoryDeletionReceiptV2]:
-        """Atomically erase all visible logical records, optionally restricted by kind."""
+        """Atomically erase logical records, optionally restricted by kind / current set.
+
+        **不按 status 收窄**：`status='active'` 是调用方（`MemoryV2Service.bulk_delete`
+        用 `current_records()` 求出的当前集）的判定，不是存储的判定。存储层在这里越权
+        加一条 active 谓词会静默漏掉已失效 root 的删除——那正是本方法原子性要覆盖的场景。
+        """
         async with connect(self.database_path) as connection:
             await connection.execute("BEGIN IMMEDIATE")
-            clauses = [
-                "tenant_id=?", "user_id=?", "(scope <> 'project' OR project_id = ?)",
-            ]
-            values: list[object] = [trusted.tenant_id, trusted.user_id, trusted.project_id]
+            clauses: list[str] = []
+            values: list[object] = []
+            if memory_ids is not None:
+                ids = list(dict.fromkeys(memory_ids))
+                if not ids:
+                    await connection.rollback()
+                    return []
+                clauses.append(f"memory_id IN ({','.join('?' * len(ids))})")
+                values.extend(ids)
             if kind is not None:
                 clauses.append("kind=?")
                 values.append(kind.value)
+            where = " AND ".join(clauses) if clauses else "1=1"
             async with connection.execute(
-                "SELECT DISTINCT root_id FROM memory_v2_records WHERE "
-                + " AND ".join(clauses) + " ORDER BY root_id", values,
+                f"SELECT DISTINCT root_id FROM memory_v2_records WHERE {where} "
+                "ORDER BY root_id", values,
             ) as cursor:
                 roots = [row["root_id"] for row in await cursor.fetchall()]
             now = self._now()
             receipts = [
                 await self._delete_root_in(
-                    connection, root_id, trusted, reason="bulk_delete", now=now,
+                    connection, root_id, reason="bulk_delete", now=now,
                 )
                 for root_id in roots
             ]
@@ -935,9 +947,9 @@ class SqliteMemoryV2Store:
 
     async def _delete_root_in(
         self, connection: aiosqlite.Connection, root_id: str,
-        trusted: TrustedMemoryIdentity, *, reason: str, now: datetime,
+        *, reason: str, now: datetime,
     ) -> MemoryDeletionReceiptV2:
-        rows = await self._root_rows(connection, root_id, trusted)
+        rows = await self._root_rows(connection, root_id)
         # 墓碑先于记录删除落盘（ADR-0058 D7）：崩溃在它之后，旧输入已经不能重放。
         # 这是几个小 JSON 的原子替换，随调用方事务一起完成；跨载体不原子，由删除
         # 重入 + 墓碑（`del_` 回执对内容）收敛。
@@ -949,10 +961,7 @@ class SqliteMemoryV2Store:
         deleted: list[DeletedMemoryV2] = []
         for item in rows:
             deleted.append(_deleted_from_row(item))
-            await self._enqueue(
-                connection, item["memory_id"], MemoryOperationV2.DELETE,
-                item["tenant_id"], item["user_id"], item["scope"], item["project_id"],
-            )
+            await self._enqueue(connection, item["memory_id"], MemoryOperationV2.DELETE)
 
         await connection.execute(
             "DELETE FROM memory_v2_fts WHERE rowid IN "
@@ -960,20 +969,20 @@ class SqliteMemoryV2Store:
         await connection.execute("DELETE FROM memory_v2_records WHERE root_id=?", (root_id,))
         return MemoryDeletionReceiptV2(deleted=bool(deleted), memories=tuple(deleted))
 
-    async def get_settings(self, trusted: TrustedMemoryIdentity) -> MemorySettingsV2:
+    async def get_settings(self) -> MemorySettingsV2:
         """四开关由文件 owner 承载（`memory-state/settings.json`，ADR-0058 D6）。
 
-        身份参数保留只为让 capability 的调用面不变：本机设置没有身份路由（裁决 7）。
+        #1495：连形式上的身份形参也去掉——本机设置从来就没有身份路由（裁决 7），
+        留着形参只会让人以为还能按身份分片。
         """
-        return await self._settings.get(trusted)
+        return await self._settings.get()
 
     async def update_settings(
-        self, trusted: TrustedMemoryIdentity, *,
-        extraction_enabled: bool | None = None, recall_enabled: bool | None = None,
+        self, *, extraction_enabled: bool | None = None, recall_enabled: bool | None = None,
         fallback_enabled: bool | None = None, write_approval: bool | None = None,
     ) -> MemorySettingsV2:
         return await self._settings.update(
-            trusted, extraction_enabled=extraction_enabled, recall_enabled=recall_enabled,
+            extraction_enabled=extraction_enabled, recall_enabled=recall_enabled,
             fallback_enabled=fallback_enabled, write_approval=write_approval,
         )
 
@@ -1000,10 +1009,8 @@ class SqliteMemoryV2Store:
         _require_projection_target(target)
         return target
 
-    async def tool_projection_digests(
-        self, trusted: TrustedMemoryIdentity, target: str | None = None,
-    ) -> dict[str, str]:
-        """该身份下 active 工具来源行的 ``{正文摘要: 正文}``；``target`` 省略即不分文件。
+    async def tool_projection_digests(self, target: str | None = None) -> dict[str, str]:
+        """active 工具来源行的 ``{正文摘要: 正文}``；``target`` 省略即不分文件。
 
         `reproject_target` 用它算「派生层已有 vs markdown 现有」的差集；扫描条件写死
         `projection_source='tool'`，所以服务来源行永远不在结果里（非干扰论证第 1 条）。
@@ -1013,8 +1020,8 @@ class SqliteMemoryV2Store:
         按 target 取会让共享行在对不上的那一侧变成看不见的孤儿（审查 Corr N5）。
         """
         sql = ("SELECT content FROM memory_v2_records "
-               "WHERE tenant_id=? AND user_id=? AND projection_source='tool' AND status='active'")
-        params: list[object] = [trusted.tenant_id, trusted.user_id]
+               "WHERE projection_source='tool' AND status='active'")
+        params: list[object] = []
         if target is not None:
             self._require_projection_target(target)
             sql += " AND projection_target=?"
@@ -1027,9 +1034,7 @@ class SqliteMemoryV2Store:
                     for row in await cursor.fetchall()}
 
     async def find_active_by_digest(
-        self, trusted: TrustedMemoryIdentity, digest: str, *,
-        scope: MemoryScope | None = None, project_id: str | None = None,
-        tier: MemoryTier | None = None,
+        self, digest: str, *, tier: MemoryTier | None = None,
     ) -> MemoryRecordV2 | None:
         """按正文摘要找一条 active 行，用于「这条要不要再投影」的去重判定。
 
@@ -1038,25 +1043,15 @@ class SqliteMemoryV2Store:
         检索命中两次。撤回不走这里，`_retract` 用 `find_tool_by_digest`（只认工具来源，
         服务行不得被撤回删掉）。
 
-        ``scope``/``project_id``/``tier`` 是**可见性**参数，调用方必须传成与
-        `keyword_search` 相同的谓词，否则会拿一条检索永远看不见的行去抑制投影：
-        工具行恒为 `user_global` + `collection`，所以 PROJECT 行不该挡 `USER_GLOBAL`
-        （审查 Corr P2-3），`profile` 行也不该挡 `collection`（审查 Corr C1：它满足
-        scope 判定但被 `keyword_search` 的 `tier='collection'` 硬过滤，抑制了就等于
-        这条文本在派生层彻底检索不到）。
+        ``tier`` 仍是**可见性**参数：`profile` 行不该挡 `collection`（审查 Corr C1——
+        当前读面只把 collection 当检索候选，抑制了就等于这条文本在派生层彻底检索不到）。
+        #1495 起 scope/project 谓词随路由一起退役。
 
         不按 target 过滤：一条工具行可以同时服务两个文件（见 `project_entry` 的
         跨文件去重语义与 `memory_v2_one_tool_projection` 的键形状）。
         """
-        sql = ("SELECT * FROM memory_v2_records "
-               "WHERE tenant_id=? AND user_id=? AND status='active'")
-        params: list[object] = [trusted.tenant_id, trusted.user_id]
-        if scope is not None:
-            sql += " AND scope=?"
-            params.append(scope.value)
-            if scope is MemoryScope.PROJECT:
-                sql += " AND project_id=?"
-                params.append(project_id)
+        sql = "SELECT * FROM memory_v2_records WHERE status='active'"
+        params: list[object] = []
         if tier is not None:
             sql += " AND tier=?"
             params.append(tier.value)
@@ -1070,9 +1065,7 @@ class SqliteMemoryV2Store:
                 return _to_record(row)
         return None
 
-    async def find_tool_by_digest(
-        self, trusted: TrustedMemoryIdentity, digest: str,
-    ) -> MemoryRecordV2 | None:
+    async def find_tool_by_digest(self, digest: str) -> MemoryRecordV2 | None:
         """按正文摘要找一条 active **工具来源**行（任一 target）——撤回用。
 
         服务来源行即使内容相同也不返回：删它会连带删掉一条独立的逻辑记忆。
@@ -1081,9 +1074,7 @@ class SqliteMemoryV2Store:
             connect(self.database_path) as connection,
             connection.execute(
                 "SELECT * FROM memory_v2_records "
-                "WHERE tenant_id=? AND user_id=? AND projection_source='tool' "
-                "AND status='active'",
-                (trusted.tenant_id, trusted.user_id),
+                "WHERE projection_source='tool' AND status='active'",
             ) as cursor,
         ):
             rows = await cursor.fetchall()
@@ -1094,7 +1085,7 @@ class SqliteMemoryV2Store:
 
     @retry_on_busy
     async def enqueue_projection(
-        self, trusted: TrustedMemoryIdentity, target: str, content: str, *,
+        self, target: str, content: str, *,
         session_id: str | None = None, event_id: str | None = None,
     ) -> None:
         """写一行待投影账本（`ON CONFLICT DO UPDATE`：保留已有 `attempts`/`last_error`）。"""
@@ -1103,47 +1094,42 @@ class SqliteMemoryV2Store:
             await connection.execute("BEGIN IMMEDIATE")
             await connection.execute(
                 "INSERT INTO memory_v2_projection_pending "
-                "(tenant_id, user_id, target, content_digest, content, session_id, event_id, "
+                "(target, content_digest, content, session_id, event_id, "
                 "attempts, last_error, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?) "
-                "ON CONFLICT(tenant_id, user_id, target, content_digest) DO UPDATE SET "
+                "VALUES (?, ?, ?, ?, ?, 0, NULL, ?) "
+                "ON CONFLICT(target, content_digest) DO UPDATE SET "
                 "content=excluded.content, session_id=excluded.session_id, "
                 "event_id=excluded.event_id, updated_at=excluded.updated_at",
-                (trusted.tenant_id, trusted.user_id, target, self._digest(content), content,
+                (target, self._digest(content), content,
                  session_id, event_id, self._now().isoformat()),
             )
             await connection.commit()
 
-    async def pending_projections(
-        self, trusted: TrustedMemoryIdentity,
-    ) -> list[dict[str, object]]:
+    async def pending_projections(self) -> list[dict[str, object]]:
         async with (
             connect(self.database_path) as connection,
             connection.execute(
                 "SELECT target, content_digest, content, session_id, event_id, attempts "
-                "FROM memory_v2_projection_pending WHERE tenant_id=? AND user_id=? "
+                "FROM memory_v2_projection_pending "
                 "ORDER BY updated_at, target, content_digest",
-                (trusted.tenant_id, trusted.user_id),
             ) as cursor,
         ):
             return [dict(row) for row in await cursor.fetchall()]
 
     @retry_on_busy
-    async def clear_projection(
-        self, trusted: TrustedMemoryIdentity, target: str, digest: str,
-    ) -> None:
+    async def clear_projection(self, target: str, digest: str) -> None:
         async with connect(self.database_path) as connection:
             await connection.execute("BEGIN IMMEDIATE")
             await connection.execute(
                 "DELETE FROM memory_v2_projection_pending "
-                "WHERE tenant_id=? AND user_id=? AND target=? AND content_digest=?",
-                (trusted.tenant_id, trusted.user_id, target, digest),
+                "WHERE target=? AND content_digest=?",
+                (target, digest),
             )
             await connection.commit()
 
     @retry_on_busy
     async def record_projection_failure(
-        self, trusted: TrustedMemoryIdentity, target: str, digest: str, error_type: str,
+        self, target: str, digest: str, error_type: str,
     ) -> None:
         """失败留痕：只记**异常类型名**，不记内容（与 `memory_tool` 的告警同口径）。"""
         async with connect(self.database_path) as connection:
@@ -1151,43 +1137,35 @@ class SqliteMemoryV2Store:
             await connection.execute(
                 "UPDATE memory_v2_projection_pending "
                 "SET attempts=attempts+1, last_error=?, updated_at=? "
-                "WHERE tenant_id=? AND user_id=? AND target=? AND content_digest=?",
-                (error_type, self._now().isoformat(), trusted.tenant_id, trusted.user_id,
-                 target, digest),
+                "WHERE target=? AND content_digest=?",
+                (error_type, self._now().isoformat(), target, digest),
             )
             await connection.commit()
 
     async def _root_rows(
         self, connection: aiosqlite.Connection, root_id: str,
-        trusted: TrustedMemoryIdentity,
     ) -> list[aiosqlite.Row]:
         async with connection.execute(
             "SELECT * FROM memory_v2_records WHERE root_id=? ORDER BY version", (root_id,),
         ) as cursor:
-            rows = await cursor.fetchall()
-        return [item for item in rows if self._visible(item, trusted)]
+            return list(await cursor.fetchall())
 
-    async def _is_tombstoned_replay(
-        self, draft: MemoryDraftV2, trusted: TrustedMemoryIdentity,
-    ) -> bool:
+    async def _is_tombstoned_replay(self, draft: MemoryDraftV2) -> bool:
         """删除抑制：正文或任一来源事件命中未过期墓碑 ⇒ 拒绝重放（ADR-0056 §3.5）。
 
         判据逐字保留旧 SQL 版本，载体换成墓碑文件（同步小文件扫描；保留期 30 天
         把规模钳在常数级）。
         """
         return await asyncio.to_thread(
-            self._tombstones.blocks_replay, trusted,
-            scope=draft.scope, project_id=draft.project_id, content=draft.content,
-            source_event_ids=draft.source_event_ids, now=self._now(),
+            self._tombstones.blocks_replay,
+            content=draft.content, source_event_ids=draft.source_event_ids, now=self._now(),
         )
 
     @staticmethod
     def _digest(value: str) -> str:
         return entry_digest(value)
 
-    async def list_versions(
-        self, root_id: str, trusted: TrustedMemoryIdentity,
-    ) -> list[MemoryRecordV2]:
+    async def list_versions(self, root_id: str) -> list[MemoryRecordV2]:
         """一个逻辑记忆的全部版本，新→旧（§6.4 的版本历史；不含被删除的内容）。"""
         async with (
             connect(self.database_path) as connection,
@@ -1196,7 +1174,7 @@ class SqliteMemoryV2Store:
             ) as cursor,
         ):
             rows = await cursor.fetchall()
-        if not rows or not self._visible(rows[0], trusted):
+        if not rows:
             raise KeyError(root_id)
         return [_to_record(row) for row in rows]
 
@@ -1208,9 +1186,9 @@ class SqliteMemoryV2Store:
     async def enqueue_active_index_rebuild(self, *, page_size: int = 500) -> int:
         """Requeue every authoritative active row for an operator-led index rebuild.
 
-        This is intentionally not part of the user-facing capability. It reads routing
-        columns only and atomically records the current desired state in the durable outbox.
-        The caller must hold the workspace instance lock while the derived index is rebuilt.
+        This is intentionally not part of the user-facing capability. It atomically records
+        the current desired state in the durable outbox. The caller must hold the workspace
+        instance lock while the derived index is rebuilt.
         """
         if page_size <= 0:
             raise ValueError("page_size must be positive")
@@ -1219,9 +1197,8 @@ class SqliteMemoryV2Store:
         async with write_connection(self.database_path) as connection:
             while True:
                 async with connection.execute(
-                    "SELECT memory_id, tenant_id, user_id, scope, project_id "
-                    "FROM memory_v2_records WHERE status=? AND memory_id>? "
-                    "ORDER BY memory_id LIMIT ?",
+                    "SELECT memory_id FROM memory_v2_records "
+                    "WHERE status=? AND memory_id>? ORDER BY memory_id LIMIT ?",
                     (MemoryStatus.ACTIVE.value, after_id, page_size),
                 ) as cursor:
                     rows = await cursor.fetchall()
@@ -1229,9 +1206,7 @@ class SqliteMemoryV2Store:
                     break
                 for row in rows:
                     await self._enqueue(
-                        connection, row["memory_id"], MemoryOperationV2.UPSERT,
-                        row["tenant_id"], row["user_id"], row["scope"], row["project_id"],
-                    )
+                        connection, row["memory_id"], MemoryOperationV2.UPSERT)
                 count += len(rows)
                 after_id = rows[-1]["memory_id"]
         return count
@@ -1239,15 +1214,12 @@ class SqliteMemoryV2Store:
     async def pending(self, limit: int = 100, after_id: str = "") -> list[PendingMemoryChangeV2]:
         """relay 的读取入口：以 **outbox 为驱动表**（LEFT JOIN 记录行）。
 
-        路由列（tenant/user/scope/project）与 memory_id 一律取 outbox 自己的值——
-        记录行可能已经不在或已改状态，JOIN 只用来取"要索引的内容"。
+        #1495：outbox 只剩 (memory_id, revision, operation)；JOIN 只用来取"要索引的内容"。
         """
         async with (
             connect(self.database_path) as connection,
             connection.execute("""
                 SELECT o.memory_id AS memory_id, o.revision AS revision, o.operation AS operation,
-                       o.tenant_id AS tenant_id, o.user_id AS user_id, o.scope AS scope,
-                       o.project_id AS project_id,
                        r.schema_version AS schema_version, r.root_id AS root_id, r.version AS version,
                        r.kind AS kind, r.tier AS tier, r.content AS content, r.payload AS payload,
                        r.status AS status, r.importance AS importance, r.strength AS strength,
@@ -1280,21 +1252,18 @@ class SqliteMemoryV2Store:
         return matched
 
     @staticmethod
-    async def _enqueue(connection, memory_id: str, operation: MemoryOperationV2,
-                       tenant_id: str, user_id: str, scope: str, project_id: str | None) -> None:
+    async def _enqueue(connection, memory_id: str, operation: MemoryOperationV2) -> None:
         """outbox 每个 memory_id 一行：表达"该 id 的索引期望状态"。
 
         同 id 后来的写覆盖前一版本（含 upsert↔delete 互相覆盖）——索引只需收敛到
         最新期望；`revision` 变化同时是 relay 重试预算的重置信号。
         """
         await connection.execute("""
-            INSERT INTO memory_v2_outbox
-                (memory_id, revision, operation, tenant_id, user_id, scope, project_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO memory_v2_outbox (memory_id, revision, operation)
+            VALUES (?, ?, ?)
             ON CONFLICT(memory_id) DO UPDATE SET revision=excluded.revision,
-                operation=excluded.operation, tenant_id=excluded.tenant_id,
-                user_id=excluded.user_id, scope=excluded.scope, project_id=excluded.project_id
-        """, (memory_id, str(uuid4()), operation.value, tenant_id, user_id, scope, project_id))
+                operation=excluded.operation
+        """, (memory_id, str(uuid4()), operation.value))
 
     @staticmethod
     def _change(row: aiosqlite.Row) -> PendingMemoryChangeV2:
@@ -1307,27 +1276,24 @@ class SqliteMemoryV2Store:
                            row["memory_id"])
             operation = MemoryOperationV2.DELETE
         return PendingMemoryChangeV2(
-            operation=operation, memory_id=row["memory_id"], tenant_id=row["tenant_id"],
-            user_id=row["user_id"], scope=MemoryScope(row["scope"]),
-            project_id=row["project_id"], revision=str(row["revision"]), record=record)
+            operation=operation, memory_id=row["memory_id"],
+            revision=str(row["revision"]), record=record)
 
     # ----------------------------------------------------------------------------------
-    # 授权
+    # 存在性
     # ----------------------------------------------------------------------------------
-
-    @staticmethod
-    def _visible(row: aiosqlite.Row, trusted: TrustedMemoryIdentity) -> bool:
-        if row["tenant_id"] != trusted.tenant_id or row["user_id"] != trusted.user_id:
-            return False
-        if MemoryScope(row["scope"]) is MemoryScope.PROJECT:
-            return row["project_id"] is not None and row["project_id"] == trusted.project_id
-        return True
+    #
+    # #1495：这里原来叫"授权"，按 (tenant, user, project) 判一条记录能不能被看见。
+    # 记忆归属回到"本机唯一内容文件"之后，按身份切分已无意义（裁决 7：不换名
+    # `owner_id` 复制三元路由）。**鉴权仍在入口**：`commands.trusted_identity_for_session`
+    # 的 `"user" in scopes` 检查、web 的 403、Runtime permission 都一字未动。
+    # 本方法只剩"这一行存在吗"。
 
     async def _authorized_row(
-        self, memory_id: str, trusted: TrustedMemoryIdentity, *,
+        self, memory_id: str, *,
         connection: aiosqlite.Connection | None = None,
     ) -> aiosqlite.Row:
-        """取一条并核对归属；给了 `connection` 就在**借来的事务**里读（`update` 用它）。"""
+        """取一条；给了 `connection` 就在**借来的事务**里读（`update` 用它）。"""
         if connection is not None:
             row = await _row_in(connection, memory_id)
         else:
@@ -1335,9 +1301,6 @@ class SqliteMemoryV2Store:
                 row = await _row_in(owned, memory_id)
         if row is None:
             raise KeyError(memory_id)
-        if not self._visible(row, trusted):
-            # 写路径如实拒绝（入口层据此给 403），与读路径的"伪装成不存在"刻意不同。
-            raise PermissionError("Memory record belongs to a different identity")
         return row
 
     @staticmethod
@@ -1352,8 +1315,7 @@ class SqliteMemoryV2Store:
     ) -> tuple:
         return (
             record.id, record.schema_version, record.root_id, record.version,
-            record.kind.value, record.tier.value, record.scope.value,
-            record.tenant_id, record.user_id, record.project_id,
+            record.kind.value, record.tier.value,
             record.content, record.payload.model_dump_json(), record.status.value,
             record.importance, record.strength, record.source_type.value,
             record.source_session_id, json.dumps(record.source_event_ids, ensure_ascii=False),
@@ -1374,9 +1336,7 @@ async def _row_in(connection: aiosqlite.Connection, memory_id: str) -> aiosqlite
 
 def _deleted_from_row(row: aiosqlite.Row) -> DeletedMemoryV2:
     return DeletedMemoryV2(
-        memory_id=row["memory_id"], tenant_id=row["tenant_id"],
-        user_id=row["user_id"], scope=MemoryScope(row["scope"]),
-        project_id=row["project_id"], kind=MemoryKind(row["kind"]),
+        memory_id=row["memory_id"], kind=MemoryKind(row["kind"]),
         tier=MemoryTier(row["tier"]), content=row["content"],
     )
 
@@ -1389,10 +1349,6 @@ def _to_record(row: aiosqlite.Row) -> MemoryRecordV2:
         version=row["version"],
         kind=MemoryKind(row["kind"]),
         tier=MemoryTier(row["tier"]),
-        scope=MemoryScope(row["scope"]),
-        tenant_id=row["tenant_id"],
-        user_id=row["user_id"],
-        project_id=row["project_id"],
         content=row["content"],
         payload=json.loads(row["payload"]),
         status=MemoryStatus(row["status"]),
@@ -1414,7 +1370,5 @@ def _to_tombstone(row: aiosqlite.Row) -> MemoryTombstoneV2:
     return MemoryTombstoneV2(
         id=row["memory_id"],
         root_id=row["root_id"],
-        scope=MemoryScope(row["scope"]),
-        project_id=row["project_id"],
         deleted_at=row["deleted_at"],
     )

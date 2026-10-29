@@ -36,13 +36,7 @@ from agent_harness.memory.v2.jobs import MemoryV2JobStore, job_id_for
 from agent_harness.memory.v2.markdown_store import ENTRY_DELIMITER, entry_digest
 from agent_harness.memory.v2.receipts import ReceiptState, ReceiptStore
 from agent_harness.memory.v2.tombstones import FileTombstoneStore, TombstoneDraft
-from agent_harness.memory.v2.types import MemoryScope, TrustedMemoryIdentity
-from agent_harness.memory.v2.write_approval import _identity
 from tests.memory.v2._records import make_draft
-
-USER_A = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a")
-USER_B = TrustedMemoryIdentity(tenant_id="tenant-b", user_id="user-b")
-
 
 # --------------------------------------------------------------------------------------
 # 环境
@@ -73,9 +67,12 @@ async def workspace(tmp_path: Path) -> Workspace:
 
 
 def _table_rows(database: Path, table: str) -> int:
+    """某张表的行数；表**不存在**也是 0（#1495：操作状态表已整体退役）。"""
     connection = sqlite3.connect(database)
     try:
         return int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0
     finally:
         connection.close()
 
@@ -146,7 +143,7 @@ async def test_settings_conflict_without_settings_file_fails_closed(
     )
 
     with pytest.raises(CorruptStateFile):
-        await workspace.service.get_settings(USER_A)
+        await workspace.service.get_settings()
 
 
 @pytest.mark.asyncio
@@ -157,15 +154,14 @@ async def test_corrupt_staged_and_blocked_files_do_not_break_the_queues(
     (workspace.root.staged_dir / "stg_corrupt.json").write_text("{not json", encoding="utf-8")
     (workspace.root.blocked_dir / "blk_corrupt.json").write_text("{not json", encoding="utf-8")
     staged = await workspace.service.staged.stage(
-        {"target": "memory", "action": "add", "content": "队列里唯一可读的待审"}, None, USER_A)
+        {"target": "memory", "action": "add", "content": "队列里唯一可读的待审"}, None)
     blocked_id = await workspace.service.blocked.insert(
-        job_id="job-corrupt-neighbour", identity=_identity(USER_A), project_id=None,
+        job_id="job-corrupt-neighbour",
         payload={"actions": []},
     )
 
-    assert [item.id for item in await workspace.service.staged.pending(USER_A)] == [staged.id]
-    assert [item.id for item in await workspace.service.blocked.list_for(
-        USER_A.tenant_id, USER_A.user_id)] == [blocked_id]
+    assert [item.id for item in await workspace.service.staged.pending()] == [staged.id]
+    assert [item.id for item in await workspace.service.blocked.list_for()] == [blocked_id]
 
 
 def test_corrupt_tombstone_refuses_replay_instead_of_allowing_it(
@@ -177,7 +173,7 @@ def test_corrupt_tombstone_refuses_replay_instead_of_allowing_it(
 
     tombstone = FileTombstoneStore(workspace.root)
     blocked = tombstone.blocks_replay(
-        USER_A, scope=MemoryScope.USER_GLOBAL, project_id=None,
+
         content="任何正文", source_event_ids=[],
     )
     assert blocked is True, "读不出墓碑就不能证明没删过：必须按拒绝处理"
@@ -247,20 +243,20 @@ def test_atomic_write_does_not_retry_a_non_windows_permission_error(
 
 @pytest.mark.asyncio
 async def test_settings_owner_is_one_file_with_only_explicit_keys(workspace: Workspace) -> None:
-    await workspace.service.update_settings(USER_A, write_approval=True)
+    await workspace.service.update_settings(write_approval=True)
 
     payload = read_json(workspace.root.settings_path)
     assert payload is not None
     assert payload["values"] == {"write_approval": True}, "只写显式设置的键"
 
     restarted = await workspace.restart()
-    settings = await restarted.get_settings(USER_A)
+    settings = await restarted.get_settings()
     assert settings.write_approval is True
     # 缺键仍是默认值：显式设默认与"从没设置过"在文件里可区分
     assert (settings.extraction_enabled, settings.recall_enabled,
             settings.fallback_enabled) == (True, True, True)
     # ADR-0056 裁决 7：本机设置没有身份路由
-    assert (await restarted.get_settings(USER_B)).write_approval is True
+    assert (await restarted.get_settings()).write_approval is True
     assert _table_rows(workspace.database, "memory_v2_settings") == 0
 
 
@@ -274,7 +270,7 @@ async def test_job_owner_is_one_file_per_deterministic_key(workspace: Workspace)
     jobs = MemoryV2JobStore(workspace.database, workspace.root)
     await jobs.initialize()
     job = await jobs.enqueue(
-        idempotency_key="restart-key", trusted=USER_A, session_id="s-1", run_id="r-1")
+        idempotency_key="restart-key", session_id="s-1", run_id="r-1")
 
     expected = f"job_{sha256(b'restart-key').hexdigest()[:32]}.json"
     assert jobs.path_for(job_id_for("restart-key")).name == expected
@@ -283,7 +279,7 @@ async def test_job_owner_is_one_file_per_deterministic_key(workspace: Workspace)
 
     # 同 key 再入队：物理上不可能产生第二个 job
     again = await jobs.enqueue(
-        idempotency_key="restart-key", trusted=USER_A, session_id="s-1", run_id="r-1")
+        idempotency_key="restart-key", session_id="s-1", run_id="r-1")
     assert again.job_id == job.job_id
     assert len(list(workspace.root.jobs_dir.glob("*.json"))) == 1
 
@@ -307,14 +303,14 @@ async def test_staged_owner_survives_restart_and_can_be_approved(workspace: Work
     assert staged is not None
     record = await staged.stage(
         {"target": "memory", "action": "add", "content": "重启后仍待审的偏好"},
-        None, USER_A)
+        None)
     assert (workspace.root.staged_dir / f"{record.id}.json").exists()
 
     restarted = await workspace.restart()
-    pending = await restarted.staged.pending(USER_A)
+    pending = await restarted.staged.pending()
     assert [item.id for item in pending] == [record.id]
 
-    decision, response = await restarted.staged.approve(record.id, USER_A)
+    decision, response = await restarted.staged.approve(record.id)
     assert decision.allow is True
     assert response is not None and response.get("success") is True
     assert "重启后仍待审的偏好" in workspace.memory_file.read_text(encoding="utf-8")
@@ -331,18 +327,18 @@ async def test_tombstone_owner_survives_restart_and_still_blocks_replay(
     workspace: Workspace,
 ) -> None:
     draft = make_draft(content="用户偏好用 pnpm 安装依赖")
-    created = await workspace.service.create(draft, USER_A)
-    await workspace.service.delete(created.id, USER_A)
+    created = await workspace.service.create(draft)
+    await workspace.service.delete(created.id)
 
     path = FileTombstoneStore(workspace.root).path_for(created.id)
     assert path.exists()
     assert path.name == f"{created.id}.json"
 
     restarted = await workspace.restart()
-    view = await restarted.read_tombstone(created.id, USER_A)
+    view = await restarted.read_tombstone(created.id)
     assert (view.id, view.root_id) == (created.id, created.root_id)
     with pytest.raises(ValueError, match="deleted source"):
-        await restarted.create(draft, USER_A)
+        await restarted.create(draft)
     assert _table_rows(workspace.database, "memory_v2_tombstones") == 0
 
 
@@ -354,10 +350,6 @@ async def test_purge_does_not_remove_a_refreshed_tombstone(
     draft = TombstoneDraft(
         memory_id="mem-racing-delete",
         root_id="root-racing-delete",
-        tenant_id=USER_A.tenant_id,
-        user_id=USER_A.user_id,
-        scope=MemoryScope.USER_GLOBAL,
-        project_id=None,
         version=1,
         content_hash=entry_digest("deleted content"),
         source_hashes=(entry_digest("deleted event"),),
@@ -412,9 +404,7 @@ async def test_purge_does_not_remove_a_refreshed_tombstone(
     assert writer_finished.is_set()
     assert tombstone_path.exists()
     assert store.blocks_replay(
-        USER_A,
-        scope=MemoryScope.USER_GLOBAL,
-        project_id=None,
+
         content="deleted content",
         source_event_ids=["deleted event"],
         now=purge_at + timedelta(seconds=1),
@@ -456,18 +446,18 @@ async def test_receipt_owner_records_every_content_commit(workspace: Workspace) 
 
 @pytest.mark.asyncio
 async def test_sqlite_holds_only_derived_state(workspace: Workspace) -> None:
-    await workspace.service.update_settings(USER_A, write_approval=True)
-    created = await workspace.service.create(make_draft(content="派生层之外的记忆"), USER_A)
+    await workspace.service.update_settings(write_approval=True)
+    created = await workspace.service.create(make_draft(content="派生层之外的记忆"))
     await workspace.service.commit.add("memory", "额外的权威面条目")
     jobs = MemoryV2JobStore(workspace.database, workspace.root)
     await jobs.initialize()
-    await jobs.enqueue(idempotency_key="derived-boundary", trusted=USER_A, session_id="s")
+    await jobs.enqueue(idempotency_key="derived-boundary", session_id="s")
 
     # records / outbox / FTS 是派生态（可由文件权威面重建），保留在 SQLite
     assert _table_rows(workspace.database, "memory_v2_records") == 1
     assert _table_rows(workspace.database, "memory_v2_outbox") >= 1
     assert _table_rows(workspace.database, "memory_v2_fts") == 1
-    assert (await workspace.service.read(created.id, USER_A)).content == "派生层之外的记忆"
+    assert (await workspace.service.read(created.id)).content == "派生层之外的记忆"
 
     # 五类操作状态：SQLite 侧零行（兼容旧库的空表可以存在，但新写入不落）
     for table in (

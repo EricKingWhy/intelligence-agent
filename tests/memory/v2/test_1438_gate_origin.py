@@ -168,7 +168,7 @@ async def test_foreground_gate_tags_origin_and_restores_it(tmp_path) -> None:
     seen: list[str] = []
 
     class _Service:
-        async def get_settings(self, trusted):
+        async def get_settings(self):
             seen.append(origin.current_origin())
             return MemorySettingsV2(write_approval=True)
 
@@ -203,17 +203,17 @@ class _OriginRecordingWriter:
         self.inner = inner
         self.origins: list[str] = []
 
-    async def create_in(self, connection, draft, trusted, **kwargs):
+    async def create_in(self, connection, draft, **kwargs):
         self.origins.append(origin.current_origin())
-        return await self.inner.create_in(connection, draft, trusted, **kwargs)
+        return await self.inner.create_in(connection, draft, **kwargs)
 
-    async def update_in(self, connection, previous_id, draft, trusted, **kwargs):
+    async def update_in(self, connection, previous_id, draft, **kwargs):
         self.origins.append(origin.current_origin())
-        return await self.inner.update_in(connection, previous_id, draft, trusted, **kwargs)
+        return await self.inner.update_in(connection, previous_id, draft, **kwargs)
 
-    async def invalidate_in(self, connection, memory_id, trusted, **kwargs):
+    async def invalidate_in(self, connection, memory_id, **kwargs):
         self.origins.append(origin.current_origin())
-        return await self.inner.invalidate_in(connection, memory_id, trusted, **kwargs)
+        return await self.inner.invalidate_in(connection, memory_id, **kwargs)
 
     async def mirror_committed(self, records, *, invalidated=(), **kwargs):
         return await self.inner.mirror_committed(
@@ -253,11 +253,11 @@ class _OriginRecordingMemoryService:
     def __init__(self) -> None:
         self.origins: list[str] = []
 
-    async def create(self, draft, trusted):
+    async def create(self, draft):
         self.origins.append(origin.current_origin())
         return SimpleNamespace(id="mem-1", kind=draft.kind, version=1)
 
-    async def delete(self, memory_id, trusted):
+    async def delete(self, memory_id):
         self.origins.append(origin.current_origin())
         return SimpleNamespace(deleted=True, memories=())
 

@@ -14,7 +14,6 @@ import pytest
 
 from agent_harness.memory.errors import MemoryDomainError, MemoryNotFound
 from agent_harness.memory.v2.capability import MemoryContentRejected
-from agent_harness.memory.v2.types import UntrustedIdentityError
 from agent_harness.session.errors import SessionNotFound, SessionServiceError
 from agent_harness.storage.sqlite import StorageBusyError
 from agent_harness.web.domain_errors import (
@@ -279,8 +278,8 @@ def test_memory_map_covers_every_domain_exception():
     所以在这里先红，而不是等到线上把一个 404 变成 500。
 
     #1440 P2-1 / P4-5：网只罩 `MemoryDomainError` 子类是不够的——`memory_http_error` 实际
-    接得住任何 `PermissionError` 子类（`MemoryContentRejected` / `UntrustedIdentityError`），
-    它们不在 `MemoryDomainError` 名下。所以遍历 `PermissionError` 子类 + 领域异常。
+    接得住任何 `PermissionError` 子类（`MemoryContentRejected` 不在 `MemoryDomainError`
+    名下）。所以遍历 `PermissionError` 子类 + 领域异常。
     """
     covered = set(_MEMORY_ERROR_STATUS)
     reachable = _all_subclasses(MemoryDomainError) | _all_subclasses(PermissionError)
@@ -325,7 +324,10 @@ def test_memory_http_error_resolves_subclasses_along_mro():
     精确类型索引曾让 `MemoryContentRejected`（`PermissionError` 子类）KeyError → 500，
     而基线对同样内容报 403。子类的语义与父类一致，只是文案说真因。
     """
-    for cls in (MemoryContentRejected, UntrustedIdentityError):
+    class _UnregisteredDenial(PermissionError):
+        """一个**不是** `MemoryDomainError` 的授权拒绝（MRO 查表必须命中父类那行）。"""
+
+    for cls in (MemoryContentRejected, _UnregisteredDenial):
         http = memory_http_error(cls("真因文案"))
         assert http.status_code == 403, cls.__name__
         assert http.detail == "真因文案"

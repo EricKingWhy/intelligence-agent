@@ -6,7 +6,7 @@ import {
   type MemoryRecord,
   type SessionMemoryRecall,
 } from '../lib/memoryV2Api';
-import { describeMemoryError, listProjects } from '../lib/api';
+import { describeMemoryError } from '../lib/api';
 import { formatMemoryTime } from '../lib/memory';
 
 interface Props {
@@ -57,12 +57,12 @@ export function MemoryActivity({ conversation }: Props) {
   if (items.updated.length === 0) return null;
   return (
     <section className="memory-v2-activity" aria-label="记忆活动">
-      {items.updated.map((event, index) => <MemoryUpdateNotice key={`updated-${event.seq ?? index}`} event={event} sessionId={conversation.session_id} />)}
+      {items.updated.map((event, index) => <MemoryUpdateNotice key={`updated-${event.seq ?? index}`} event={event} />)}
     </section>
   );
 }
 
-function MemoryUpdateNotice({ event, sessionId }: { event: AgentEvent; sessionId: string }) {
+function MemoryUpdateNotice({ event }: { event: AgentEvent }) {
   const [expanded, setExpanded] = useState(false);
   const [records, setRecords] = useState<MemoryRecord[] | null>(null);
   const [missingCount, setMissingCount] = useState(0);
@@ -84,23 +84,11 @@ function MemoryUpdateNotice({ event, sessionId }: { event: AgentEvent; sessionId
       return;
     }
     try {
+      // #1495：不再需要"先按 id 读、失败再借项目上下文重试"的两段式——
+      // 记录不再按项目路由，一次按 id 读就是权威答案。
       const results = await Promise.allSettled(ids.map((id) => getMemoryRecord(id)));
       const found = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
-      let failedIds = ids.filter((_, index) => results[index]?.status === 'rejected');
-      if (failedIds.length > 0) {
-        try {
-          const project = (await listProjects()).find((candidate) => candidate.session_ids.includes(sessionId));
-          if (project) {
-            const projectResults = await Promise.allSettled(
-              failedIds.map((id) => getMemoryRecord(id, project.id)),
-            );
-            found.push(...projectResults.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []));
-            failedIds = failedIds.filter((_, index) => projectResults[index]?.status === 'rejected');
-          }
-        } catch {
-          // Keep the generic unavailable state when project authorization cannot be resolved.
-        }
-      }
+      const failedIds = ids.filter((_, index) => results[index]?.status === 'rejected');
       setRecords(found);
       setMissingCount(Math.max(count - found.length, failedIds.length));
       if (found.length === 0 && failedIds.length > 0) setError('无法读取当前可访问的记忆记录。');
@@ -173,7 +161,7 @@ export function RecallNotice({ event, sessionId }: { event: AgentEvent; sessionI
         {recalls !== null && explanations === null && <span>此事件没有可用的召回说明。</span>}
         {explanations?.length === 0 && <span>此轮没有记录到记忆召回。</span>}
         {explanations?.map((item) => <div className="memory-v2-recall" key={`${item.memory_id}-${item.version}`}>
-          <strong>{item.kind} · {item.scope} · v{item.version}</strong>
+          <strong>{item.kind} · v{item.version}</strong>
           <span>来源：{item.source_type}{item.source_session_id ? ` · 会话 ${item.source_session_id}` : ''}</span>
           {item.source_event_ids.length > 0 && <span>来源事件：{item.source_event_ids.join(', ')}</span>}
           <dl>{Object.entries(item.ranking).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>

@@ -57,12 +57,9 @@ from agent_harness.memory.v2.receipts import ReceiptState, ReceiptStore
 from agent_harness.memory.v2.roles import MemoryModelRoles
 from agent_harness.memory.v2.types import (
     MemoryKind,
-    MemoryScope,
     MemoryStatus,
     MemoryTier,
-    TrustedMemoryIdentity,
 )
-from agent_harness.memory.v2.write_approval import _identity
 from agent_harness.model.config import ModelConfig
 from agent_harness.session import MODEL_COMPLETED, RUN_STARTED, USER_MESSAGE, Session
 from agent_harness.session.store import JsonlSessionStore
@@ -76,7 +73,12 @@ from tests.memory.v2.test_v2_executor import (
     _formation_candidates,
 )
 
-LOCAL = TrustedMemoryIdentity(tenant_id="local", user_id="local")
+
+def _legacy_identity() -> str:
+    """旧文件里的 `identity` 字段原文（#1495 起只是迁移来源标签，不参与可见性）。"""
+    return '{"project_id":null,"tenant_id":"local","user_id":"local"}'
+
+
 
 _ROLES = MemoryModelRoles(
     primary=ModelConfig(
@@ -142,7 +144,7 @@ async def _formation_run(seam: Seam):
     session.append(RUN_STARTED, {"turn_index": 1}, run_id=run_id)
     session.append(MODEL_COMPLETED, {"content": "好的"}, run_id=run_id)
     job = await seam.jobs.enqueue(
-        idempotency_key=f"memory-v2:{run_id}", trusted=LOCAL,
+        idempotency_key=f"memory-v2:{run_id}",
         session_id=session_id, run_id=run_id)
     claimed = await seam.jobs.claim(worker_id="seam-worker")
     assert claimed is not None and claimed.job_id == job.job_id
@@ -165,17 +167,17 @@ async def _formation_run(seam: Seam):
 @pytest.mark.asyncio
 async def test_every_logical_writer_leaves_a_prefixed_receipt(seam: Seam) -> None:
     created = await seam.service.create(
-        make_draft(content="服务创建的记忆", source_event_ids=["event-create"]), LOCAL)
+        make_draft(content="服务创建的记忆", source_event_ids=["event-create"]))
     updated = await seam.service.update(
         created.id,
         make_draft(content="服务更新的记忆", source_event_ids=["event-update"]),
-        LOCAL,
+
     )
-    await seam.service.invalidate(updated.id, LOCAL)
+    await seam.service.invalidate(updated.id)
 
     doomed = await seam.service.create(
-        make_draft(content="将被治理删除的记忆", source_event_ids=["event-doomed"]), LOCAL)
-    await seam.service.delete(doomed.id, LOCAL)
+        make_draft(content="将被治理删除的记忆", source_event_ids=["event-doomed"]))
+    await seam.service.delete(doomed.id)
 
     tool = MemoryTool(seam.commit, service=seam.service)
     tool_result = await tool.execute(
@@ -184,12 +186,12 @@ async def test_every_logical_writer_leaves_a_prefixed_receipt(seam: Seam) -> Non
 
     staged = seam.service.staged
     record = await staged.stage(
-        {"target": "memory", "action": "add", "content": "审批后写入的记忆"}, None, LOCAL)
-    decision, _response = await staged.approve(record.id, LOCAL)
+        {"target": "memory", "action": "add", "content": "审批后写入的记忆"}, None)
+    decision, _response = await staged.approve(record.id)
     assert decision.allow is True
 
     blocked_id = await seam.service.blocked.insert(
-        job_id="job-seam-manual", identity=_identity(LOCAL), project_id=None,
+        job_id="job-seam-manual",
         payload={"actions": [{
             "action": "add", "scope": "user_global",
             "draft": make_draft(
@@ -200,7 +202,7 @@ async def test_every_logical_writer_leaves_a_prefixed_receipt(seam: Seam) -> Non
         }]},
     )
     assert blocked_id is not None
-    promoted = await seam.service.blocked.promote(blocked_id, LOCAL)
+    promoted = await seam.service.blocked.promote(blocked_id)
     assert promoted.applied is True
 
     formation_job = await _formation(seam)
@@ -235,14 +237,14 @@ async def test_every_logical_writer_leaves_a_prefixed_receipt(seam: Seam) -> Non
 @pytest.mark.asyncio
 async def test_trusted_service_write_is_not_second_guessed_by_the_gate(seam: Seam) -> None:
     """AC1 末句：已获授权用户的直接动作不因 write_approval 开而被再问一遍。"""
-    await seam.service.update_settings(LOCAL, write_approval=True)
+    await seam.service.update_settings(write_approval=True)
 
-    record = await seam.service.create(make_draft(content="用户直接创建的记忆"), LOCAL)
+    record = await seam.service.create(make_draft(content="用户直接创建的记忆"))
 
-    staged = await seam.service.staged.pending(LOCAL)
+    staged = await seam.service.staged.pending()
     assert staged == [], "service 写入是已授权用户动作，不进待审区"
     assert "用户直接创建的记忆" in seam.memory_file.read_text(encoding="utf-8")
-    assert (await seam.service.read(record.id, LOCAL)).content == "用户直接创建的记忆"
+    assert (await seam.service.read(record.id)).content == "用户直接创建的记忆"
 
 
 # --------------------------------------------------------------------------------------
@@ -322,19 +324,19 @@ async def test_staged_approval_of_a_changed_entry_keeps_pending_and_writes_nothi
     }
     pins, error = await seam.service.staged.resolve_pins(payload)
     assert error is None and pins == ["审阅时的条目"]
-    record = await seam.service.staged.stage(payload, pins, LOCAL)
+    record = await seam.service.staged.stage(payload, pins)
 
     atomic_write_text(seam.memory_file, "外部改过的条目")
     before = seam.memory_file.read_text(encoding="utf-8")
     receipts_before = {item["operation_id"] for item in seam.receipts()}
 
-    decision, response = await seam.service.staged.approve(record.id, LOCAL)
+    decision, response = await seam.service.staged.approve(record.id)
 
     assert decision.blocked is True and response is None
     assert "no longer" in decision.message
     assert seam.memory_file.read_text(encoding="utf-8") == before
     assert {item["operation_id"] for item in seam.receipts()} == receipts_before
-    pending = await seam.service.staged.get(record.id, LOCAL)
+    pending = await seam.service.staged.get(record.id)
     assert pending is not None and pending.status == "pending"
 
 
@@ -446,7 +448,7 @@ async def test_formation_publish_failure_rolls_back_records_and_keeps_the_job_re
     }, "发布失败不得写成终态"
     assert job.outcome is None and job.reason is None
     active = await seam.service.list_active(
-        LOCAL, scope=MemoryScope.USER_GLOBAL, limit=10)
+        limit=10)
     assert active == [], "内容没发布成功时 records 必须随事务一起回滚"
     jobp_receipts = [
         item for item in seam.receipts() if item["operation_id"].startswith("jobp_")
@@ -481,7 +483,7 @@ async def test_formation_reconcile_conflict_degrades_instead_of_retrying_forever
     assert job.stage is MemoryJobStage.DEGRADED
     assert job.reason == DegradedReason.APPLY_FAILED.value
     assert await seam.service.list_active(
-        LOCAL, scope=MemoryScope.USER_GLOBAL, limit=10) == [], (
+        limit=10) == [], (
         "确定性冲突不得留下半提交的 records")
 
 
@@ -491,8 +493,7 @@ async def test_delete_publish_failure_keeps_the_record_and_tombstone_for_retry(
 ) -> None:
     """P1-2 回归：内容删除失败不能返回 deleted=True；墓碑先落，重试可收敛。"""
     created = await seam.service.create(
-        make_draft(content="删除发布失败也要可重试", source_event_ids=["event-del-fail"]),
-        LOCAL)
+        make_draft(content="删除发布失败也要可重试", source_event_ids=["event-del-fail"]))
     inserted = seam.memory_file.read_text(encoding="utf-8")
     assert "删除发布失败也要可重试" in inserted
 
@@ -502,10 +503,10 @@ async def test_delete_publish_failure_keeps_the_record_and_tombstone_for_retry(
     seam.commit.engine._write_file = _refuse  # type: ignore[method-assign]
 
     with pytest.raises(MemoryCommitError) as caught:
-        await seam.service.delete(created.id, LOCAL)
+        await seam.service.delete(created.id)
 
     assert caught.value.operation_id == f"del_{created.id}"
-    assert (await seam.service.read(created.id, LOCAL)).content == "删除发布失败也要可重试"
+    assert (await seam.service.read(created.id)).content == "删除发布失败也要可重试"
     assert "删除发布失败也要可重试" in seam.memory_file.read_text(encoding="utf-8")
     tombstone = seam.service.state_root.tombstones_dir / f"{created.id}.json"
     assert tombstone.exists(), "墓碑先于内容删除落盘；重试同一操作是幂等的"
@@ -519,7 +520,7 @@ async def test_blocked_promote_publish_failure_stays_blocked_and_not_applied(
 ) -> None:
     """P1-3 回归：promote 的内容发布失败 ⇒ applied=False，blocked 仍是待处置。"""
     blocked_id = await seam.service.blocked.insert(
-        job_id="job-promote-failure", identity=_identity(LOCAL), project_id=None,
+        job_id="job-promote-failure",
         payload={"actions": [{
             "action": "add", "scope": "user_global",
             "draft": make_draft(
@@ -536,7 +537,7 @@ async def test_blocked_promote_publish_failure_stays_blocked_and_not_applied(
 
     seam.commit.engine._write_file = _refuse  # type: ignore[method-assign]
 
-    decision = await seam.service.blocked.promote(blocked_id, LOCAL)
+    decision = await seam.service.blocked.promote(blocked_id)
 
     assert decision.applied is False
     assert "内容发布失败" in decision.reason
@@ -544,7 +545,7 @@ async def test_blocked_promote_publish_failure_stays_blocked_and_not_applied(
     assert blocked is not None and blocked.status == "blocked"
     assert not seam.memory_file.exists()
     assert (await seam.service.list_active(
-        LOCAL, scope=MemoryScope.USER_GLOBAL, limit=10)) == []
+        limit=10)) == []
 
 
 # --------------------------------------------------------------------------------------
@@ -660,7 +661,7 @@ async def test_blocked_promote_preflight_rejects_whole_batch_before_any_publish(
     """review P1-2：blocked promote 也不能先落第一条再报 applied=False。"""
     seam.commit.engine.memory_char_limit = 80
     blocked_id = await seam.service.blocked.insert(
-        job_id="job-promote-preflight", identity=_identity(LOCAL), project_id=None,
+        job_id="job-promote-preflight",
         payload={"actions": [
             {
                 "action": "add", "scope": "user_global",
@@ -680,7 +681,7 @@ async def test_blocked_promote_preflight_rejects_whole_batch_before_any_publish(
     )
     assert blocked_id is not None
 
-    decision = await seam.service.blocked.promote(blocked_id, LOCAL)
+    decision = await seam.service.blocked.promote(blocked_id)
 
     assert decision.applied is False
     assert "内容发布失败" in decision.reason
@@ -688,7 +689,7 @@ async def test_blocked_promote_preflight_rejects_whole_batch_before_any_publish(
     blocked = await seam.service.blocked.get(blocked_id)
     assert blocked is not None and blocked.status == "blocked"
     assert (await seam.service.list_active(
-        LOCAL, scope=MemoryScope.USER_GLOBAL, limit=10)) == []
+        limit=10)) == []
     assert not [
         item for item in seam.receipts() if item["operation_id"].startswith("blkp_")
     ]
@@ -700,7 +701,7 @@ async def test_blocked_promote_recovers_after_records_commit_but_status_write_fa
 ) -> None:
     """review P3：records 已提交、状态写失败后，重试不得被自己的 pin 漂移永久拒绝。"""
     blocked_id = await seam.service.blocked.insert(
-        job_id="job-promote-retry", identity=_identity(LOCAL), project_id=None,
+        job_id="job-promote-retry",
         payload={"actions": [{
             "action": "add", "scope": "user_global",
             "draft": make_draft(
@@ -719,25 +720,25 @@ async def test_blocked_promote_recovers_after_records_commit_but_status_write_fa
 
     monkeypatch.setattr(write_approval_module, "write_json", _fail_promoted)
     with pytest.raises(OSError, match="disk full"):
-        await seam.service.blocked.promote(blocked_id, LOCAL)
+        await seam.service.blocked.promote(blocked_id)
 
     receipt = read_json(ReceiptStore(seam.root).path_for(f"blkp_{blocked_id}_apply"))
     assert receipt is not None and receipt["state"] == ReceiptState.COMMITTED
     blocked = await seam.service.blocked.get(blocked_id)
     assert blocked is not None and blocked.status == "blocked"
     active = await seam.service.list_active(
-        LOCAL, scope=MemoryScope.USER_GLOBAL, limit=10)
+        limit=10)
     assert [record.content for record in active] == ["状态写失败也能收敛"]
 
     monkeypatch.setattr(write_approval_module, "write_json", original_write)
-    decision = await seam.service.blocked.promote(blocked_id, LOCAL)
+    decision = await seam.service.blocked.promote(blocked_id)
 
     assert decision.applied is True
     assert [record.content for record in decision.records] == ["状态写失败也能收敛"]
     blocked = await seam.service.blocked.get(blocked_id)
     assert blocked is not None and blocked.status == "promoted"
     active = await seam.service.list_active(
-        LOCAL, scope=MemoryScope.USER_GLOBAL, limit=10)
+        limit=10)
     assert [record.content for record in active] == ["状态写失败也能收敛"], "重试不得新增第二条"
 
 
@@ -749,7 +750,7 @@ async def test_blocked_promote_recovers_an_invalidate_with_a_real_pin(
     created = await seam.service.create(
         make_draft(
             content="撤回动作状态写失败", source_event_ids=["event-invalidate-retry"],
-        ), LOCAL)
+        ))
     pin = {
         "memory_id": created.id,
         "root_id": created.root_id,
@@ -757,7 +758,7 @@ async def test_blocked_promote_recovers_an_invalidate_with_a_real_pin(
         "updated_at": created.updated_at,
     }
     blocked_id = await seam.service.blocked.insert(
-        job_id="job-promote-invalidate", identity=_identity(LOCAL), project_id=None,
+        job_id="job-promote-invalidate",
         payload={"actions": [{
             "action": "invalidate", "scope": "user_global", "pin": pin,
         }]},
@@ -772,22 +773,22 @@ async def test_blocked_promote_recovers_an_invalidate_with_a_real_pin(
 
     monkeypatch.setattr(write_approval_module, "write_json", _fail_promoted)
     with pytest.raises(OSError, match="disk full"):
-        await seam.service.blocked.promote(blocked_id, LOCAL)
+        await seam.service.blocked.promote(blocked_id)
 
     receipt = read_json(ReceiptStore(seam.root).path_for(f"blkp_{blocked_id}_apply"))
     assert receipt is not None and receipt["state"] == ReceiptState.COMMITTED
     blocked = await seam.service.blocked.get(blocked_id)
     assert blocked is not None and blocked.status == "blocked"
-    invalidated = await seam.service.read(created.id, LOCAL)
+    invalidated = await seam.service.read(created.id)
     assert invalidated.status == MemoryStatus.INVALIDATED
 
     monkeypatch.setattr(write_approval_module, "write_json", original_write)
-    decision = await seam.service.blocked.promote(blocked_id, LOCAL)
+    decision = await seam.service.blocked.promote(blocked_id)
 
     assert decision.applied is True
     blocked = await seam.service.blocked.get(blocked_id)
     assert blocked is not None and blocked.status == "promoted"
-    assert (await seam.service.read(created.id, LOCAL)).status == MemoryStatus.INVALIDATED
+    assert (await seam.service.read(created.id)).status == MemoryStatus.INVALIDATED
 
 
 @pytest.mark.asyncio
@@ -840,9 +841,9 @@ async def test_reconcile_attributes_receipt_write_failure_to_operation(seam: Sea
 async def test_terminal_delete_receipt_does_not_keep_memory_bodies(seam: Seam) -> None:
     """review P2-4：删除后的正文不得留在终态回执里（operations 与 result 都要 scrub）。"""
     created = await seam.service.create(
-        make_draft(content="删除后不得留在回执里的正文"), LOCAL)
+        make_draft(content="删除后不得留在回执里的正文"))
 
-    await seam.service.delete(created.id, LOCAL)
+    await seam.service.delete(created.id)
 
     payload = read_json(ReceiptStore(seam.root).path_for(f"del_{created.id}"))
     assert payload is not None and payload["state"] == ReceiptState.COMMITTED
@@ -856,13 +857,12 @@ async def test_terminal_delete_receipt_does_not_keep_memory_bodies(seam: Seam) -
 async def test_invalidate_retry_converges_when_content_already_removed(seam: Seam) -> None:
     """review P3-2：首次删除已发布、records 没写成时，重试必须按幂等 no-op 收敛。"""
     created = await seam.service.create(
-        make_draft(content="重试失效也要收敛", source_event_ids=["event-invalidate-retry"]),
-        LOCAL)
+        make_draft(content="重试失效也要收敛", source_event_ids=["event-invalidate-retry"]))
     await seam.commit.remove(
         "memory", created.content, matched_entry=created.content,
         operation_id="del_pretend_already_removed")
 
-    updated = await seam.service.invalidate(created.id, LOCAL)
+    updated = await seam.service.invalidate(created.id)
 
     assert updated.status is MemoryStatus.INVALIDATED
     assert created.content not in seam.memory_file.read_text(encoding="utf-8")
@@ -876,25 +876,25 @@ async def test_deleting_one_root_keeps_content_shared_by_another_active_memory(
     first = await seam.service.create(
         make_draft(
             content="共享正文", kind=MemoryKind.SEMANTIC, source_event_ids=["event-shared-1"],
-        ), LOCAL)
+        ))
     second = await seam.service.create(
         make_draft(
             content="共享正文", kind=MemoryKind.EPISODIC, source_event_ids=["event-shared-2"],
-        ), LOCAL)
+        ))
     assert first.id != second.id
     assert "共享正文" in seam.memory_file.read_text(encoding="utf-8")
 
-    await seam.service.delete(first.id, LOCAL)
+    await seam.service.delete(first.id)
 
     assert "共享正文" in seam.memory_file.read_text(encoding="utf-8")
-    assert (await seam.service.read(second.id, LOCAL)).content == "共享正文"
+    assert (await seam.service.read(second.id)).content == "共享正文"
 
 
 @pytest.mark.asyncio
 async def test_edit_waits_for_the_content_lock(seam: Seam, monkeypatch) -> None:
     """review P2-2：edit 必须与 delete/工具面共享同一把内容锁，不能绕过。"""
     draft = make_draft(content="编辑前的正文")
-    record = await seam.service.create(draft, LOCAL)
+    record = await seam.service.create(draft)
     started = asyncio.Event()
     get = seam.service._store.get
 
@@ -905,7 +905,7 @@ async def test_edit_waits_for_the_content_lock(seam: Seam, monkeypatch) -> None:
     monkeypatch.setattr(seam.service._store, "get", _tracked_get)
     async with seam.service.content_write_scope():
         edit = asyncio.create_task(seam.service.edit(
-            record.id, LOCAL, expected_version=1, content="编辑后的正文",
+            record.id, expected_version=1, content="编辑后的正文",
             payload=draft.payload,
         ))
         await asyncio.sleep(0.05)
@@ -1106,7 +1106,7 @@ async def test_formation_shrink_conflict_degrades_instead_of_retrying_forever(
     receipt = read_json(store.path_for(operation_id))
     assert receipt is not None and receipt["state"] == ReceiptState.NEED_RECONCILE
     assert await seam.service.list_active(
-        LOCAL, scope=MemoryScope.USER_GLOBAL, limit=10) == [], (
+        limit=10) == [], (
         "冲突降级不得留下半提交的 records")
     assert not (Path(seam.settings.workspace_dir) / "memories" / "USER.md").exists()
     messages = [record.getMessage() for record in caplog.records]
@@ -1143,7 +1143,7 @@ async def test_service_mirror_rejection_carries_the_target(seam: Seam) -> None:
 
     with pytest.raises(MarkdownAuthorityError) as caught:
         await seam.service.create(
-            make_draft(content="x" * 200, tier=MemoryTier.PROFILE), LOCAL)
+            make_draft(content="x" * 200, tier=MemoryTier.PROFILE))
 
     assert caught.value.target == "user"
     assert caught.value.operation_id is not None
@@ -1961,9 +1961,9 @@ async def test_staged_remove_replay_restores_scrubbed_body_from_pin(seam: Seam) 
     }
     pins, error = await seam.service.staged.resolve_pins(payload)
     assert error is None and pins == ["审阅时钉住的条目"]
-    record = await seam.service.staged.stage(payload, pins, LOCAL)
+    record = await seam.service.staged.stage(payload, pins)
 
-    decision, _response = await seam.service.staged.approve(record.id, LOCAL)
+    decision, _response = await seam.service.staged.approve(record.id)
     assert decision.allow is True
     receipt = read_json(
         ReceiptStore(seam.root).path_for(f"stgp_{record.id}"))
@@ -1986,8 +1986,8 @@ async def test_staged_batch_remove_replay_restores_removed_entries_map(seam: Sea
     }
     pins, error = await seam.service.staged.resolve_pins(payload)
     assert error is None and pins == ["批删甲"]
-    record = await seam.service.staged.stage(payload, pins, LOCAL)
-    decision, _response = await seam.service.staged.approve(record.id, LOCAL)
+    record = await seam.service.staged.stage(payload, pins)
+    decision, _response = await seam.service.staged.approve(record.id)
     assert decision.allow is True
 
     replayed = await seam.service.staged._replay(record)
@@ -2005,7 +2005,7 @@ async def test_tombstone_digest_cleanup_is_scoped_per_target(seam: Seam) -> None
     await seam.service.create(
         make_draft(
             content="跨文件同正文", tier=MemoryTier.PROFILE, source_event_ids=["event-user"],
-        ), LOCAL)
+        ))
 
     await seam.service._mirror_deleted(
         (), digests=[entry_digest("跨文件同正文")])
@@ -2262,7 +2262,7 @@ async def test_malformed_staged_and_blocked_shapes_are_skipped(seam: Seam) -> No
         "id": "stg_empty_payload", "status": "pending", "payload": {},
     }), encoding="utf-8")
     (root.staged_dir / "stg_bad_pin.json").write_text(json.dumps({
-        "id": "stg_bad_pin", "status": "pending", "identity": _identity(LOCAL),
+        "id": "stg_bad_pin", "status": "pending", "identity": _legacy_identity(),
         "payload": {
             "target": "memory", "action": "replace",
             "old_text": "旧条目", "content": "新条目",
@@ -2271,7 +2271,7 @@ async def test_malformed_staged_and_blocked_shapes_are_skipped(seam: Seam) -> No
         "created_at": "2026-10-01T00:00:00+00:00",
     }), encoding="utf-8")
     (root.staged_dir / "stg_null_batch_pin.json").write_text(json.dumps({
-        "id": "stg_null_batch_pin", "status": "pending", "identity": _identity(LOCAL),
+        "id": "stg_null_batch_pin", "status": "pending", "identity": _legacy_identity(),
         "payload": {
             "target": "memory",
             "operations": [{
@@ -2283,38 +2283,40 @@ async def test_malformed_staged_and_blocked_shapes_are_skipped(seam: Seam) -> No
     }), encoding="utf-8")
     (root.blocked_dir / "blk_bad_action.json").write_text(json.dumps({
         "id": "blk_bad_action", "job_id": "job-bad-action",
-        "identity": _identity(LOCAL), "payload": {"actions": [{"action": "explode"}]},
+        "payload": {"actions": [{"action": "explode"}]},
         "status": "blocked", "created_at": "2026-10-01T00:00:00+00:00",
     }), encoding="utf-8")
-    (root.blocked_dir / "blk_bad_identity.json").write_text(json.dumps({
-        "id": "blk_bad_identity", "job_id": "job-bad-identity",
-        "identity": "not-json", "payload": {"actions": []},
+    # #1495：`identity` 不再是可见性谓词，坏形状不再因它被跳过——改用真正的畸形
+    # payload（`actions` 不是数组）来钉"畸形记录不得打崩审批入口"。
+    (root.blocked_dir / "blk_bad_payload.json").write_text(json.dumps({
+        "id": "blk_bad_payload", "job_id": "job-bad-payload",
+        "payload": {"actions": "not-a-list"},
         "status": "blocked", "created_at": "2026-10-01T00:00:00+00:00",
     }), encoding="utf-8")
     (root.blocked_dir / "blk_empty_pin.json").write_text(json.dumps({
         "id": "blk_empty_pin", "job_id": "job-empty-pin",
-        "identity": _identity(LOCAL),
+        "identity": _legacy_identity(),
         "payload": {"actions": [{
-            "action": "update", "scope": "user_global",
+            "action": "update",
             "draft": make_draft(content="pin 形状坏掉").model_dump(mode="json"),
             "pin": {},
         }]},
         "status": "blocked", "created_at": "2026-10-01T00:00:00+00:00",
     }), encoding="utf-8")
 
-    assert await seam.service.staged.pending(LOCAL) == []
-    decision, _response = await seam.service.staged.approve("stg_bad_pin", LOCAL)
+    assert await seam.service.staged.pending() == []
+    decision, _response = await seam.service.staged.approve("stg_bad_pin")
     assert decision.blocked is True, "畸形 pinned_entry 不得打崩审批入口"
-    decision, _response = await seam.service.staged.approve("stg_null_batch_pin", LOCAL)
+    decision, _response = await seam.service.staged.approve("stg_null_batch_pin")
     assert decision.blocked is True, "replace/remove 的 null pin 不得回退到 old_text 重定位"
     assert not seam.memory_file.exists(), "畸形审批记录不得产生任何内容"
-    assert await seam.service.blocked.list_for(LOCAL.tenant_id, LOCAL.user_id) == []
+    assert await seam.service.blocked.list_for() == []
     with pytest.raises(KeyError):
-        await seam.service.blocked.promote("blk_bad_identity", LOCAL)
+        await seam.service.blocked.promote("blk_bad_identity")
     # review P3 F1：pin 只校验到 dict 时，`{}` 会在 promote 的 `_pin_drift` 里抛 KeyError；
     # 必须当成「不可重放的坏记录」在读入口拒绝，而不是把 500 抛给审批者。
     with pytest.raises(KeyError):
-        await seam.service.blocked.promote("blk_empty_pin", LOCAL)
+        await seam.service.blocked.promote("blk_empty_pin")
 
 
 @pytest.mark.asyncio
@@ -2329,5 +2331,5 @@ async def test_state_file_errors_are_skipped_instead_of_breaking_the_listing(
 
     monkeypatch.setattr(write_approval, "read_json", _unreadable)
 
-    assert await seam.service.staged.pending(LOCAL) == []
-    assert await seam.service.blocked.list_for(LOCAL.tenant_id, LOCAL.user_id) == []
+    assert await seam.service.staged.pending() == []
+    assert await seam.service.blocked.list_for() == []

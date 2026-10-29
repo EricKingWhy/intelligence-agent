@@ -32,6 +32,7 @@ import pytest
 
 from agent_harness.memory.v2.formation import (
     FormationCandidate,
+    ModelOutputError,
     SensitiveCategory,
     Sensitivity,
     parse_formation_result,
@@ -132,7 +133,6 @@ def _candidate(**overrides) -> FormationCandidate:
     raw: dict[str, Any] = {
         "kind": "semantic",
         "tier": "collection",
-        "scope": "user_global",
         "content": "用户偏好用 pnpm 安装依赖",
         "importance": 0.5,
         "strength": 0.5,
@@ -162,14 +162,12 @@ def _default_events() -> list[SessionEvent]:
 
 def _select(
     candidates, *, events=None, explicit_remember: bool = False, refs=None,
-    trusted_project_id: str | None = None,
 ):
     return select_candidates(
         candidates,
         events=_default_events() if events is None else events,
         explicit_remember=explicit_remember,
         refs=refs,
-        trusted_project_id=trusted_project_id,
     )
 
 
@@ -352,25 +350,14 @@ def test_a_secret_outranks_a_missing_sensitive_consent() -> None:
     assert [item.reason for item in outcome.rejected] == [PolicyRejection.SECRET]
 
 
-def test_a_project_candidate_requires_a_trusted_project_context() -> None:
-    outcome = _select([_candidate(scope="project")])
+def test_a_candidate_cannot_carry_a_scope_any_more() -> None:
+    """#1495 第 6 步：候选契约里没有 `scope`，项目路由已退役。
 
-    assert [item.reason for item in outcome.rejected] == [
-        PolicyRejection.PROJECT_CONTEXT_UNAVAILABLE
-    ]
-
-
-def test_a_project_candidate_is_allowed_when_trusted_context_is_available() -> None:
-    outcome = _select([_candidate(scope="project")], trusted_project_id="project-1")
-
-    assert len(outcome.accepted) == 1
-
-
-def test_a_secret_in_the_trusted_project_identifier_rejects_a_project_candidate() -> None:
-    outcome = _select(
-        [_candidate(scope="project")], trusted_project_id="sk-abcdefghijklmnopqrstuv")
-
-    assert [item.reason for item in outcome.rejected] == [PolicyRejection.SECRET]
+    曾经的"project 候选缺可信项目上下文"一整组用例随之删除——现在没有任何一条路径
+    能把候选送上项目归属维度。这里钉住那个回不来的口子：模型再吐 `scope` 就是形状错误。
+    """
+    with pytest.raises(ModelOutputError):
+        _candidate(scope="project")
 
 
 def test_a_secret_is_rejected_even_when_the_user_asked_to_remember_it() -> None:
@@ -532,10 +519,8 @@ def test_an_explicit_remember_request_counts_as_user_confirmation() -> None:
 )
 def test_non_user_facts_may_rest_on_assistant_evidence(payload: dict) -> None:
     """§4.4：助手/工具输出**可以**支撑项目事实、情节与过程——只有用户事实不行。"""
-    scope = "project" if payload.get("category") == "project_fact" else "user_global"
     outcome = _select(
-        [_candidate(scope=scope, payload=payload, evidence=[_evidence("m:1")])],
-        trusted_project_id="project-x" if scope == "project" else None,
+        [_candidate(payload=payload, evidence=[_evidence("m:1")])],
     )
     assert len(outcome.accepted) == 1
 

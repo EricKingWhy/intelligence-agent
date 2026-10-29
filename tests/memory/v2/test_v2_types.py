@@ -18,16 +18,12 @@ from agent_harness.memory.v2 import (
     EvidenceItem,
     MemoryKind,
     MemoryRecordV2,
-    MemoryScope,
     MemoryStatus,
     MemoryTier,
     ProceduralPayload,
     SemanticCategory,
     SemanticPayload,
     SourceType,
-    TrustedMemoryIdentity,
-    UntrustedIdentityError,
-    assert_trusted_identity,
 )
 
 NOW = "2026-09-24T00:00:00+00:00"
@@ -53,16 +49,13 @@ def procedural_payload() -> ProceduralPayload:
 
 
 def record(**overrides) -> MemoryRecordV2:
-    """一条合法的 user_global semantic 记录；用例只覆盖自己关心的字段。"""
+    """一条合法的 semantic 记录；用例只覆盖自己关心的字段。"""
     values: dict = {
         "id": "mem-1",
         "root_id": "root-1",
         "version": 1,
         "kind": MemoryKind.SEMANTIC,
         "tier": MemoryTier.COLLECTION,
-        "scope": MemoryScope.USER_GLOBAL,
-        "tenant_id": "tenant-a",
-        "user_id": "user-a",
         "content": "用户偏好简洁直接的回答",
         "payload": semantic_payload(),
         "importance": 0.8,
@@ -89,7 +82,6 @@ def test_semantic_record_roundtrip() -> None:
     assert built.payload.category is SemanticCategory.PREFERENCE
     assert built.schema_version == 2
     assert built.status is MemoryStatus.ACTIVE and built.version == 1
-    assert built.project_id is None
 
 
 def test_episodic_record_roundtrip() -> None:
@@ -106,25 +98,21 @@ def test_procedural_record_roundtrip() -> None:
     assert built.payload.success_condition == "全绿且无残留"
 
 
-def test_profile_tier_accepts_user_global_semantic() -> None:
+def test_profile_tier_accepts_semantic() -> None:
     built = record(tier=MemoryTier.PROFILE)
     assert built.tier is MemoryTier.PROFILE
 
 
-def test_project_scope_accepts_matching_project_id() -> None:
-    built = record(scope=MemoryScope.PROJECT, project_id="project-x")
-    assert built.project_id == "project-x"
+def test_project_fact_category_is_a_content_category_only() -> None:
+    """`category=project_fact` 是**内容**分类，不再要求任何归属字段（#1495）。
 
-
-def test_project_fact_requires_project_scope() -> None:
+    落哪个文件由 `target_for(kind, tier)` 决定；"项目事实"就是一种事实，不是路由。
+    """
     project_fact = SemanticPayload(
         subject="项目构建", fact="使用 pnpm", category=SemanticCategory.PROJECT_FACT,
     )
-    with pytest.raises(ValidationError, match="project_fact requires project scope"):
-        record(payload=project_fact)
-
-    built = record(scope=MemoryScope.PROJECT, project_id="project-x", payload=project_fact)
-    assert built.scope is MemoryScope.PROJECT and built.project_id == "project-x"
+    built = record(payload=project_fact)
+    assert built.payload.category is SemanticCategory.PROJECT_FACT
 
 
 def test_user_edit_source_is_representable() -> None:
@@ -256,24 +244,6 @@ def test_profile_tier_rejects_non_semantic_kind() -> None:
         record(tier=MemoryTier.PROFILE, kind=MemoryKind.EPISODIC, payload=episodic_payload())
 
 
-def test_profile_tier_rejects_project_scope() -> None:
-    with pytest.raises(ValidationError):
-        record(tier=MemoryTier.PROFILE, scope=MemoryScope.PROJECT, project_id="project-x")
-
-
-def test_project_scope_requires_project_id() -> None:
-    with pytest.raises(ValidationError):
-        record(scope=MemoryScope.PROJECT)
-
-
-def test_user_global_scope_rejects_project_id() -> None:
-    with pytest.raises(ValidationError):
-        record(scope=MemoryScope.USER_GLOBAL, project_id="project-x")
-
-
-def test_blank_project_id_rejected() -> None:
-    with pytest.raises(ValidationError):
-        record(scope=MemoryScope.PROJECT, project_id="")
 
 
 # --------------------------------------------------------------------------------------
@@ -325,49 +295,21 @@ def test_evidence_hash_is_required() -> None:
 
 
 # --------------------------------------------------------------------------------------
-# 身份：请求侧字段与可信上下文冲突即拒绝（R1 末条 / §6.2）
+# 归属：请求侧字段已退役（#1495 第 6 步）
 # --------------------------------------------------------------------------------------
 
 
-def test_trusted_identity_match_accepted() -> None:
+def test_record_has_no_routing_fields() -> None:
+    """`tenant_id` / `user_id` / `scope` / `project_id` 从契约里消失。
+
+    改用 `extra="forbid"` 的反向断言：不是"字段为空"，而是"传了就解析失败"——
+    静默接受的空字段会把旧调用面一直留下去。
+    """
     built = record()
-    assert_trusted_identity(built, TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a"))
-
-
-def test_trusted_identity_tenant_conflict_rejected() -> None:
-    with pytest.raises(UntrustedIdentityError):
-        assert_trusted_identity(record(), TrustedMemoryIdentity(tenant_id="tenant-b", user_id="user-a"))
-
-
-def test_trusted_identity_user_conflict_rejected() -> None:
-    with pytest.raises(UntrustedIdentityError):
-        assert_trusted_identity(record(), TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-b"))
-
-
-def test_trusted_identity_project_conflict_rejected() -> None:
-    built = record(scope=MemoryScope.PROJECT, project_id="project-x")
-    with pytest.raises(UntrustedIdentityError):
-        assert_trusted_identity(
-            built, TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a", project_id="project-y"),
-        )
-
-
-def test_trusted_identity_missing_project_rejected_for_project_scope() -> None:
-    built = record(scope=MemoryScope.PROJECT, project_id="project-x")
-    with pytest.raises(UntrustedIdentityError):
-        assert_trusted_identity(built, TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a"))
-
-
-def test_trusted_identity_match_for_project_scope_accepted() -> None:
-    built = record(scope=MemoryScope.PROJECT, project_id="project-x")
-    assert_trusted_identity(
-        built, TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a", project_id="project-x"),
-    )
-
-
-def test_untrusted_identity_error_is_permission_error() -> None:
-    """入口层据此给 403 而不是 500（与 V1 的 PermissionError 口径同源）。"""
-    assert issubclass(UntrustedIdentityError, PermissionError)
+    for field in ("tenant_id", "user_id", "scope", "project_id"):
+        assert field not in built.model_dump()
+        with pytest.raises(ValidationError):
+            type(built)(**{**built.model_dump(), field: "legacy"})
 
 
 # --------------------------------------------------------------------------------------

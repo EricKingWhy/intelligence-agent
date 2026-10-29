@@ -14,18 +14,9 @@ from typing import Any, Protocol
 from langchain_core.messages import AnyMessage, HumanMessage
 
 from agent_harness.context.tokens import estimate_message_tokens
-from agent_harness.memory.v2.commands import (
-    trusted_identity_for_session as _trusted_identity_for_session,
-)
+from agent_harness.memory.v2.commands import authorize_memory_use
 from agent_harness.memory.v2.markdown_store import ENTRY_DELIMITER
-from agent_harness.memory.v2.types import (
-    MemoryKind,
-    MemoryRecordV2,
-    MemoryScope,
-    MemoryStatus,
-    MemoryTier,
-    TrustedMemoryIdentity,
-)
+from agent_harness.memory.v2.types import MemoryKind, MemoryRecordV2, MemoryTier
 from agent_harness.session import Session, memory_injected_ids_var, run_context_var
 from agent_harness.session.event import MEMORY_DEGRADED, MEMORY_RECALLED
 
@@ -35,7 +26,9 @@ PROFILE_TOKEN_BUDGET = 500
 COLLECTION_TOKEN_BUDGET = 800
 MAX_COLLECTION_RECORDS = 6
 MAX_RECORDS_PER_KIND = 3
-RANKING_VERSION = "hybrid-v1"
+#: #1495：去掉 scope 因子后的排序版本。**不沿用** `hybrid-v1` 的字面量——旧分数里
+#: 含一个已经不存在的 0.9/1.0 scope 乘子，拿同一个版本号报新分数就是伪造可比性。
+RANKING_VERSION = "hybrid-v2"
 _MAX_QUERY_CHARS = 4000
 _MAX_CANDIDATES = 64
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]+")
@@ -54,14 +47,9 @@ _BLOCK_SEPARATOR = "\n\n"
 class MemoryV2RecallCapability(Protocol):
     """Provider-neutral read seam used by automatic and explicit recall callers."""
 
-    async def list_profiles(
-        self, trusted: TrustedMemoryIdentity, *, limit: int = 256,
-    ) -> list[MemoryRecordV2]: ...
+    async def list_profiles(self, *, limit: int = 256) -> list[MemoryRecordV2]: ...
 
-    async def hybrid_search(
-        self, query: str, trusted: TrustedMemoryIdentity, *,
-        scopes: Sequence[MemoryScope], limit: int,
-    ) -> list[RankedMemory]: ...
+    async def hybrid_search(self, query: str, *, limit: int) -> list[RankedMemory]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +95,6 @@ def rank_memory(
         MemoryKind.PROCEDURAL: 0.95,
         MemoryKind.EPISODIC: 0.9,
     }[record.kind]
-    scope = 1.0 if record.scope is MemoryScope.PROJECT else 0.9
     try:
         updated = datetime.fromisoformat(record.updated_at)
         age_days = max(0, ((as_of or datetime.now(UTC).date()) - updated.astimezone(UTC).date()).days)
@@ -120,7 +107,7 @@ def rank_memory(
         0.55 * dense + 0.25 * keyword + 0.08 * record.importance
         + 0.07 * record.strength + 0.04 * authority + 0.01 * kind
     )
-    total = weighted * scope * decay
+    total = weighted * decay
     return {
         "ranking_version": RANKING_VERSION,
         "dense": round(dense, 6),
@@ -129,22 +116,10 @@ def rank_memory(
         "strength": round(record.strength, 6),
         "source_authority": authority,
         "kind_weight": kind,
-        "scope_weight": scope,
         "age_days": age_days,
         "decay": round(decay, 6),
         "score": round(total, 6),
     }
-
-
-def trusted_identity_for_session(
-    session_id: str, workspace_index: Any | None = None,
-) -> TrustedMemoryIdentity:
-    """Resolve owner from authenticated context and project from the session ledger.
-
-    定义只在 `commands.py`（命令与工具共用的信任边界）；这里重新导出，是为了让
-    既有 import 路径（web / search_tool / recall 自身）不必全体搬家。
-    """
-    return _trusted_identity_for_session(session_id, workspace_index)
 
 
 def _recall_failure_reason_code(error: Exception) -> str:
@@ -174,10 +149,11 @@ def _truncate_at_entry_boundary(content: str, limit: int) -> str:
 def recall_event_item(hit: RankedMemory, tier: MemoryTier) -> dict[str, Any]:
     record = hit.record
     return {
+        # #1495：事件里不再有 `scope`——它已经不是任何读写的维度，写进事件只会让
+        # 下游以为还存在一个可选的作用域。
         "memory_id": record.id,
         "tier": tier.value,
         "kind": record.kind.value,
-        "scope": record.scope.value,
         "source_type": record.source_type.value,
         "version": record.version,
         "source": {
@@ -216,8 +192,9 @@ class MemoryV2ContextProvider:
         self, capability: MemoryV2RecallCapability, *, workspace_index: Any | None = None,
         timeout_seconds: float = 10.0,
     ) -> None:
+        # `workspace_index` 只为兼容既有构造点保留：它原本用于把 session 绑定的项目
+        # 解析成可信身份。#1495 之后记忆不再按项目路由，这个参数没有任何读点。
         self._capability = capability
-        self._workspace_index = workspace_index
         self._timeout = timeout_seconds
         #: markdown 权威面（鸭子判定：它暴露 `render_snapshot` 即是）。
         self._markdown = (
@@ -254,31 +231,25 @@ class MemoryV2ContextProvider:
                 logger.warning("Markdown memory snapshot unavailable (%s)", type(error).__name__)
                 return []
         # 纯 SQLite 部署（没装配 markdown）的**降级**检索路径：语义与 markdown 路径不同，
-        # 只读 active/profile 记录，异常同样降级为空消息 + 一条 MEMORY_DEGRADED 事件。
+        # 只读当前/profile 记录，异常同样降级为空消息 + 一条 MEMORY_DEGRADED 事件。
         try:
-            trusted = trusted_identity_for_session(session.session_id, self._workspace_index)
+            # #1495：授权判定留下，路由解析删掉。原来这一步是
+            # `trusted_identity_for_session(...)`，它顺带做了 `"user" in scopes` 检查；
+            # 退役三元键时不能连授权一起删——那会把"没授权就不注入"变成"谁都能读"。
+            authorize_memory_use()
             query = "\n".join(
                 str(message.content) for message in session.derive_messages()
                 if isinstance(message, HumanMessage)
             )[-_MAX_QUERY_CHARS:]
             async with asyncio.timeout(self._timeout):
-                profiles = await self._capability.list_profiles(trusted, limit=256)
-                profiles = [record for record in profiles if (
-                    record.status is MemoryStatus.ACTIVE
-                    and record.kind is MemoryKind.SEMANTIC
-                    and record.tier is MemoryTier.PROFILE
-                    and record.scope is MemoryScope.USER_GLOBAL
-                )]
+                profiles = await self._capability.list_profiles(limit=256)
                 profiles.sort(
                     key=lambda record: (
                         -float(rank_memory(record, dense=0.0, keyword=0.0)["score"]), record.id,
                     )
                 )
                 collections = await self._capability.hybrid_search(
-                    query, trusted,
-                    scopes=(MemoryScope.USER_GLOBAL, MemoryScope.PROJECT)
-                    if trusted.project_id is not None else (MemoryScope.USER_GLOBAL,),
-                    limit=64,
+                    query, limit=64,
                 ) if query.strip() else []
                 messages, selected_profile, selected_collection = self._fit(
                     profiles, collections, token_budget,

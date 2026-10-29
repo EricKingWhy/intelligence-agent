@@ -139,8 +139,7 @@ def test_non_notify_tools_are_not_counted_as_memory_work() -> None:
 
 def _job(*, job_id: str = "job-1", run_id: str | None = "run-1") -> MemoryFormationJob:
     return MemoryFormationJob(
-        job_id=job_id, idempotency_key="k", tenant_id="local", user_id="local",
-        project_id=None, session_id="session-1", run_id=run_id,
+        job_id=job_id, idempotency_key="k", session_id="session-1", run_id=run_id,
         stage=MemoryJobStage.COMPLETED, state={}, outcome=MemoryJobOutcome.COMMITTED,
         reason=None, lease_owner=None, lease_expires_at=None,
         created_at="2026-10-19T00:00:00+00:00", updated_at="2026-10-19T00:00:00+00:00",

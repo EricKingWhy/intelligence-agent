@@ -41,7 +41,6 @@ def _candidate(**overrides) -> dict:
     values = {
         "kind": "semantic",
         "tier": "collection",
-        "scope": "user_global",
         "content": "用户偏好简洁直接的回答",
         "payload": _semantic_payload(),
         "importance": 0.8,
@@ -191,7 +190,10 @@ def test_an_extra_field_is_a_parse_failure_not_an_ignored_field() -> None:
 # --------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("field_", ["id", "tenant_id", "user_id", "version", "created_at", "status"])
+@pytest.mark.parametrize(
+    "field_",
+    ["id", "tenant_id", "user_id", "version", "created_at", "status", "scope", "project_id"],
+)
 def test_a_candidate_cannot_supply_server_owned_fields(field_: str) -> None:
     """模型输出里出现服务器拥有的字段 ⇒ 解析失败。
 
@@ -220,7 +222,7 @@ def test_a_valid_candidate_roundtrips_every_field() -> None:
 
     assert candidate.kind is MemoryKind.SEMANTIC
     assert candidate.tier.value == "collection"
-    assert candidate.scope.value == "user_global"
+    assert "scope" not in type(candidate).model_fields
     assert "project_id" not in type(candidate).model_fields
     assert candidate.importance == 0.8 and candidate.strength == 0.9
     assert candidate.sensitivity is Sensitivity.ORDINARY
@@ -247,38 +249,26 @@ def test_the_profile_tier_combination_rules_hold_for_candidates(overrides: dict)
         parse_formation_result(_formation(candidates=[_candidate(**overrides)]))
 
 
-def test_a_project_candidate_is_a_proposal_without_project_identity() -> None:
-    candidate = parse_formation_result(
-        _formation(candidates=[_candidate(scope="project")])).candidates[0]
-
-    assert candidate.scope.value == "project"
-    assert "project_id" not in type(candidate).model_fields
-
-
 @pytest.mark.parametrize("scope", ["user_global", "project"])
 @pytest.mark.parametrize("project_id", ["p-1", None])
-def test_a_model_candidate_cannot_supply_project_identity(scope: str, project_id) -> None:
+def test_a_model_candidate_cannot_supply_scope_or_project_identity(
+    scope: str, project_id,
+) -> None:
+    """#1495 第 6 步：归属维度整体退役，候选契约里连位置都没有。
+
+    原来是"项目身份不可伪造"；现在连 user_global 也不接受——模型吐出任何 scope
+    都是形状错误，没有可被静默丢弃的默认值。
+    """
     with pytest.raises(ModelOutputError):
         parse_formation_result(
             _formation(candidates=[_candidate(scope=scope, project_id=project_id)]))
-
-
-def test_a_project_adjudication_result_omits_project_identity() -> None:
-    result = parse_adjudication_result({
-        "action": "ADD", "result": _content(scope="project"),
-        "reason_code": "durable_new",
-    })
-
-    assert result.result is not None
-    assert result.result.scope.value == "project"
-    assert "project_id" not in type(result.result).model_fields
 
 
 @pytest.mark.parametrize("project_id", ["p-1", None])
 def test_an_adjudication_result_cannot_supply_project_identity(project_id) -> None:
     with pytest.raises(ModelOutputError):
         parse_adjudication_result({
-            "action": "ADD", "result": _content(scope="project", project_id=project_id),
+            "action": "ADD", "result": _content(project_id=project_id),
             "reason_code": "durable_new",
         })
 

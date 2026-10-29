@@ -31,19 +31,16 @@ from agent_harness.memory.v2.types import (
     EvidenceItem,
     MemoryDraftV2,
     MemoryKind,
-    MemoryScope,
     MemoryTier,
     SemanticCategory,
     SemanticPayload,
     SourceType,
-    TrustedMemoryIdentity,
 )
 from agent_harness.memory.v2.write_approval import StagedWriteStore
 from tests.memory.v2._markdown_memory_1353 import AuthorityHarness
 
 pytestmark = pytest.mark.asyncio
 
-TRUSTED = TrustedMemoryIdentity("local", "local")
 
 
 async def build(tmp_path: Path):
@@ -97,17 +94,17 @@ def _digests(markdown: MarkdownMemoryStore, target: str) -> set[str]:
 
 
 async def _active_tool_digests(store: SqliteMemoryV2Store, target: str) -> set[str]:
-    return set(await store.tool_projection_digests(TRUSTED, target))
+    return set(await store.tool_projection_digests(target))
 
 
 def _flaky_create(store: SqliteMemoryV2Store, state: dict, error_type=sqlite3.OperationalError):
     """注入 SQLite 写失败（`store.create` 层面，不是索引层）。"""
     real = store.create
 
-    async def flaky(draft, trusted, **kwargs):
+    async def flaky(draft, **kwargs):
         if state["fail"]:
             raise error_type("disk I/O error")
-        return await real(draft, trusted, **kwargs)
+        return await real(draft, **kwargs)
 
     return flaky
 
@@ -116,10 +113,10 @@ def _flaky_delete(store: SqliteMemoryV2Store, state: dict, error_type=sqlite3.Op
     """注入删除失败（撤回路径的 write-ahead 用例）。"""
     real = store.delete
 
-    async def flaky(memory_id, trusted, **kwargs):
+    async def flaky(memory_id, **kwargs):
         if state["fail"]:
             raise error_type("disk I/O error")
-        return await real(memory_id, trusted, **kwargs)
+        return await real(memory_id, **kwargs)
 
     return flaky
 
@@ -137,7 +134,7 @@ async def test_add_target_memory_is_retrievable(tmp_path) -> None:
     ))
 
     assert result.ok is True, result
-    records = await store.list_active(TRUSTED, limit=10)
+    records = await store.list_active(limit=10)
     assert [record.content for record in records] == ["用户习惯清晨喝冷萃咖啡"]
     search = RetrieveMemoryV2Tool(service)
     identity_token = set_identity_context(IdentityContext("local", "local", ["user"]))
@@ -158,9 +155,7 @@ async def test_add_target_user_is_retrievable(tmp_path) -> None:
     ))
 
     assert result.ok is True, result
-    hits = await service.hybrid_search(
-        "黑猫", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
-    )
+    hits = await service.hybrid_search("黑猫", limit=5)
     assert [hit.record.content for hit in hits] == ["用户养了一只叫芝麻的黑猫"]
 
 
@@ -170,13 +165,12 @@ async def test_add_record_shape_matches_the_mapping(tmp_path) -> None:
 
     await tool.execute(_MemoryArgs(action="add", target="user", content="用户偏好简洁的回答"))
 
-    records = await store.list_active(TRUSTED, limit=10)
+    records = await store.list_active(limit=10)
     assert len(records) == 1
     record = records[0]
     assert record.kind is MemoryKind.SEMANTIC
     assert record.tier is MemoryTier.COLLECTION
-    assert record.scope is MemoryScope.USER_GLOBAL
-    assert record.project_id is None
+    assert not hasattr(record, "scope") and not hasattr(record, "project_id")
     assert record.source_type is SourceType.USER_EDIT
     assert record.source_session_id is None
     assert record.source_event_ids == []
@@ -215,7 +209,7 @@ async def test_projection_failure_leaves_a_durable_pending_row(tmp_path, monkeyp
     assert digest == entry_digest("待重试的条目")
     assert attempts == 1
     assert last_error == "OperationalError"
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
 
 
 async def test_retry_converges_without_losing_the_entry(tmp_path, monkeypatch) -> None:
@@ -226,15 +220,15 @@ async def test_retry_converges_without_losing_the_entry(tmp_path, monkeypatch) -
     await tool.execute(_MemoryArgs(action="add", target="memory", content="重试后必须能搜到"))
 
     state["fail"] = False
-    first = await reprojection.drain_pending(store, markdown, TRUSTED)
-    second = await reprojection.drain_pending(store, markdown, TRUSTED)
+    first = await reprojection.drain_pending(store, markdown)
+    second = await reprojection.drain_pending(store, markdown)
 
     assert first["remaining"] == 0, first
     assert second == {"drained": 0, "remaining": 0, "errors": []}, second
     assert _pending_rows(store.database_path) == []
-    assert len(await store.list_active(TRUSTED, limit=10)) == 1
+    assert len(await store.list_active(limit=10)) == 1
     hits = await service.hybrid_search(
-        "重试后", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
+        "重试后", limit=5,
     )
     assert len(hits) == 1
 
@@ -248,11 +242,11 @@ async def test_pending_row_is_dropped_when_markdown_no_longer_has_it(tmp_path, m
 
     markdown.path_for("memory").write_text("", encoding="utf-8")
     markdown.load_from_disk()
-    summary = await reprojection.drain_pending(store, markdown, TRUSTED)
+    summary = await reprojection.drain_pending(store, markdown)
 
     assert summary["remaining"] == 0
     assert _pending_rows(store.database_path) == []
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
 
 
 # --------------------------------------- AC3：漂移备份后全量重投影 + tombstone + 幂等
@@ -303,12 +297,12 @@ async def test_reprojection_is_idempotent(tmp_path) -> None:
     store, markdown, service = await build(tmp_path)
     await _add_two(store, markdown, service)
 
-    first = await service.reproject(TRUSTED, "memory")
+    first = await service.reproject("memory")
     before = sorted(
-        (record.content, record.id) for record in await store.list_active(TRUSTED, limit=10))
-    second = await service.reproject(TRUSTED, "memory")
+        (record.content, record.id) for record in await store.list_active(limit=10))
+    second = await service.reproject("memory")
     after = sorted(
-        (record.content, record.id) for record in await store.list_active(TRUSTED, limit=10))
+        (record.content, record.id) for record in await store.list_active(limit=10))
 
     assert (second["created"], second["deleted"]) == (0, 0), second
     assert first["created"] == 0
@@ -318,20 +312,20 @@ async def test_reprojection_is_idempotent(tmp_path) -> None:
 async def test_reprojection_leaves_service_rows_alone(tmp_path) -> None:
     store, markdown, service = await build(tmp_path)
     record = await service.create(MemoryDraftV2(
-        kind=MemoryKind.SEMANTIC, tier=MemoryTier.COLLECTION, scope=MemoryScope.USER_GLOBAL,
+        kind=MemoryKind.SEMANTIC, tier=MemoryTier.COLLECTION,
         content="service row", payload=SemanticPayload(
             subject="s", fact="service row", category=SemanticCategory.PREFERENCE),
         importance=0.8, strength=0.8, source_type=SourceType.AUTOMATIC,
         source_session_id="s-1", source_event_ids=["e-1"],
         evidence=[EvidenceItem(role="user", excerpt="service row", hash="0" * 64)],
-    ), TRUSTED)
+    ))
     markdown.path_for("memory").write_text("", encoding="utf-8")
     markdown.load_from_disk()
 
-    summary = await service.reproject(TRUSTED, "memory")
+    summary = await service.reproject("memory")
 
     assert summary["deleted"] == 0
-    kept = await store.get(record.id, TRUSTED)
+    kept = await store.get(record.id)
     assert kept.content == "service row"
 
 
@@ -341,10 +335,10 @@ async def test_reprojection_dedups_identical_text_across_targets(tmp_path) -> No
     markdown.path_for("user").write_text("同一句话", encoding="utf-8")
     markdown.load_from_disk()
 
-    await service.reproject(TRUSTED, "memory")
-    await service.reproject(TRUSTED, "user")
+    await service.reproject("memory")
+    await service.reproject("user")
 
-    records = await store.list_active(TRUSTED, limit=10)
+    records = await store.list_active(limit=10)
     assert [record.content for record in records] == ["同一句话"]
 
 
@@ -358,13 +352,13 @@ async def test_remove_then_add_same_content_is_not_blocked_by_tombstone(tmp_path
         action="add", target="memory", content="会被删掉再加回"))).ok is True
     assert (await tool.execute(_MemoryArgs(
         action="remove", target="memory", old_text="会被删掉再加回"))).ok is True
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
 
     result = await tool.execute(_MemoryArgs(
         action="add", target="memory", content="会被删掉再加回"))
 
     assert result.ok is True, result
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "会被删掉再加回"]
 
 
@@ -375,8 +369,8 @@ async def test_remove_keeps_the_row_while_the_other_file_still_has_it(tmp_path) 
     assert (await tool.execute(_MemoryArgs(
         action="add", target="memory", content="两个文件都有这句话"))).ok is True
     await markdown.add("user", "两个文件都有这句话")
-    await service.reproject(TRUSTED, "user")
-    assert len(await store.list_active(TRUSTED, limit=10)) == 1
+    await service.reproject("user")
+    assert len(await store.list_active(limit=10)) == 1
 
     result = await tool.execute(_MemoryArgs(
         action="remove", target="memory", old_text="两个文件都有这句话"))
@@ -384,10 +378,10 @@ async def test_remove_keeps_the_row_while_the_other_file_still_has_it(tmp_path) 
     # 票面 AC3 第三句：真 `kept` 不是"没收敛"，回执必须是 done（#1482 F5）。
     assert result.data["projection"] == "done"
 
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "两个文件都有这句话"]
     hits = await service.hybrid_search(
-        "两个文件", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
+        "两个文件", limit=5,
     )
     assert len(hits) == 1
     assert _pending_rows(store.database_path) == []
@@ -395,7 +389,7 @@ async def test_remove_keeps_the_row_while_the_other_file_still_has_it(tmp_path) 
     # 两个文件都删掉后，共享行才该消失。
     assert (await tool.execute(_MemoryArgs(
         action="remove", target="user", old_text="两个文件都有这句话"))).ok is True
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
 
 
 async def test_concurrent_identical_creates_collapse_to_one_row(tmp_path) -> None:
@@ -403,39 +397,44 @@ async def test_concurrent_identical_creates_collapse_to_one_row(tmp_path) -> Non
     store, _markdown, _service = await build(tmp_path)
     draft = reprojection.draft_for("memory", "并发同内容")
 
-    first = await store.create(draft, TRUSTED, projection_source="tool",
+    first = await store.create(draft, projection_source="tool",
                                projection_target="memory")
     with pytest.raises(ValueError, match="conflicts with an existing row"):
-        await store.create(draft, TRUSTED, projection_source="tool",
+        await store.create(draft, projection_source="tool",
                            projection_target="memory")
 
-    assert [record.id for record in await store.list_active(TRUSTED, limit=10)] == [first.id]
-    assert set(await store.tool_projection_digests(TRUSTED, "memory")) == {
+    assert [record.id for record in await store.list_active(limit=10)] == [first.id]
+    assert set(await store.tool_projection_digests("memory")) == {
         entry_digest("并发同内容")}
 
 
-async def test_project_scope_service_row_does_not_suppress_the_tool_projection(tmp_path) -> None:
-    """审查 Corr P2-3 回归：去重域只含工具行，PROJECT scope 的服务行不得挡住投影。"""
+async def test_a_collection_service_row_already_covers_the_entry(tmp_path) -> None:
+    """审查 Corr P2-3 回归在 #1495 后的形状：去重域是"检索可见范围内的任何 active 行"。
+
+    P2-3 原本的判别是"PROJECT scope 的服务行不该挡住投影"——它当时确实检索不可见。
+    scope 退役后没有第二档归属，`tier='collection'` 成了唯一的可见性谓词：这样的服务行
+    **已经**在 `keyword_search` 的可见域里，再建一条工具行只会让检索命中两次。所以正确
+    期望是"零新增、文本仍可检索"，而不是"必须建工具行"。
+    """
     store, markdown, service = await build(tmp_path)
-    trusted = TrustedMemoryIdentity("local", "local", "project-a")
     await service.create(MemoryDraftV2(
-        kind=MemoryKind.SEMANTIC, tier=MemoryTier.COLLECTION, scope=MemoryScope.PROJECT,
-        project_id="project-a", content="用户偏好简洁的回答",
+        kind=MemoryKind.SEMANTIC, tier=MemoryTier.COLLECTION, content="用户偏好简洁的回答",
         payload=SemanticPayload(
             subject="s", fact="用户偏好简洁的回答", category=SemanticCategory.PREFERENCE),
         importance=0.8, strength=0.8, source_type=SourceType.AUTOMATIC,
         source_session_id="s-1", source_event_ids=["e-1"],
         evidence=[EvidenceItem(role="user", excerpt="简洁", hash="0" * 64)],
-    ), trusted)
+    ))
     markdown.path_for("user").write_text("用户偏好简洁的回答", encoding="utf-8")
     markdown.load_from_disk()
 
-    summary = await service.reproject(trusted, "user")
+    summary = await service.reproject("user")
 
-    assert (summary["created"], summary["desired"]) == (1, 1), summary
-    assert set(await store.tool_projection_digests(trusted, "user")) == {
-        entry_digest("用户偏好简洁的回答")}
-    second = await service.reproject(trusted, "user")
+    assert (summary["created"], summary["desired"]) == (0, 1), summary
+    assert await store.tool_projection_digests("user") == {}
+    hits = await service.hybrid_search("简洁的回答", limit=5)
+    assert [hit.record.content for hit in hits] == ["用户偏好简洁的回答"]
+    second = await service.reproject("user")
     assert (second["created"], second["deleted"]) == (0, 0), second
 
 
@@ -458,16 +457,16 @@ async def test_failed_retraction_leaves_a_pending_row_that_drains_to_deletion(
     rows = _pending_rows(store.database_path)
     assert [(target, content, attempts, last_error) for target, _d, content, attempts,
             last_error in rows] == [("memory", "先写进去再删不掉", 1, "OperationalError")]
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "先写进去再删不掉"]
 
     state["fail"] = False
-    summary = await reprojection.drain_pending(store, markdown, TRUSTED)
+    summary = await reprojection.drain_pending(store, markdown)
 
     assert summary == {"drained": 1, "remaining": 0, "errors": []}, summary
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
     hits = await service.hybrid_search(
-        "删不掉", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
+        "删不掉", limit=5,
     )
     assert hits == []
     assert entry_digest("先写进去再删不掉") in _tombstone_hashes(store)
@@ -495,7 +494,7 @@ async def test_session_read_failure_still_projects(tmp_path, monkeypatch) -> Non
     assert result.ok is True, result
     assert result.data["projection"] == "done"
     assert "会话挂了也要投影" in markdown.path_for("memory").read_text(encoding="utf-8")
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "会话挂了也要投影"]
     assert _pending_rows(store.database_path) == []
 
@@ -504,11 +503,11 @@ async def test_replace_and_remove_propagate_to_the_derived_layer(tmp_path) -> No
     store, markdown, service = await build(tmp_path)
     tool = MemoryTool(markdown.commit, service=service)
     await tool.execute(_MemoryArgs(action="add", target="memory", content="old fact"))
-    old_root = (await store.list_active(TRUSTED, limit=10))[0].root_id
+    old_root = (await store.list_active(limit=10))[0].root_id
 
     assert (await tool.execute(_MemoryArgs(
         action="replace", target="memory", old_text="old fact", content="new fact"))).ok is True
-    records = await store.list_active(TRUSTED, limit=10)
+    records = await store.list_active(limit=10)
     assert [record.content for record in records] == ["new fact"]
     # 门审条件 ④：工具行的 replace 是「删旧行 + 建新 root」，不是同一 root 的 v2。
     assert (records[0].version, records[0].root_id != old_root) == (1, True)
@@ -516,7 +515,7 @@ async def test_replace_and_remove_propagate_to_the_derived_layer(tmp_path) -> No
 
     assert (await tool.execute(_MemoryArgs(
         action="remove", target="memory", old_text="new fact"))).ok is True
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
     assert entry_digest("new fact") in _tombstone_hashes(store)
 
 
@@ -535,7 +534,7 @@ async def test_batch_propagates_replaced_and_removed_entries(tmp_path) -> None:
 
     assert result.ok is True, result
     assert await _active_tool_digests(store, "memory") == _digests(markdown, "memory")
-    assert {record.content for record in await store.list_active(TRUSTED, limit=10)} == {
+    assert {record.content for record in await store.list_active(limit=10)} == {
         "keep me", "replaced content", "brand new"}
 
 
@@ -548,7 +547,7 @@ async def test_oversized_entry_is_skipped_not_truncated(tmp_path) -> None:
 
     assert result.ok is True, result
     assert oversized in markdown.entries("memory")
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
     assert _pending_rows(store.database_path) == []
     assert ["memory", entry_digest(oversized), "content_too_long"] in result.data["projection_skipped"]
 
@@ -561,7 +560,7 @@ async def test_tool_without_service_stays_markdown_only(tmp_path) -> None:
 
     assert result.ok is True, result
     assert markdown.entries("memory") == ["纯 markdown"]
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
 
 
 # ---------------------------------------------------- 审批重放路径（门审条件 ②）
@@ -572,21 +571,21 @@ async def test_approved_write_reaches_the_derived_layer(tmp_path) -> None:
     store, markdown, service = await build(tmp_path)
     staged = StagedWriteStore(service.state_root, markdown.commit, store=store)
     await staged.initialize()
-    await service.update_settings(TRUSTED, write_approval=True)
+    await service.update_settings(write_approval=True)
     tool = MemoryTool(markdown.commit, service=service, staged=staged)
 
     staged_result = await tool.execute(_MemoryArgs(
         action="add", target="memory", content="审批通过后才落盘"))
     assert staged_result.ok is True, staged_result
     assert staged_result.data["staged"] is True
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
 
-    decision, response = await staged.approve(staged_result.data["pending_id"], TRUSTED)
+    decision, response = await staged.approve(staged_result.data["pending_id"])
 
     assert decision.allow is True, decision
     assert response is not None and response["success"], response
     hits = await service.hybrid_search(
-        "审批", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
+        "审批", limit=5,
     )
     assert [hit.record.content for hit in hits] == ["审批通过后才落盘"]
 
@@ -596,12 +595,12 @@ async def test_projection_failure_does_not_block_approval(tmp_path, monkeypatch)
     store, markdown, service = await build(tmp_path)
     staged = StagedWriteStore(service.state_root, markdown.commit, store=store)
     await staged.initialize()
-    await service.update_settings(TRUSTED, write_approval=True)
+    await service.update_settings(write_approval=True)
     tool = MemoryTool(markdown.commit, service=service, staged=staged)
     pending = await tool.execute(_MemoryArgs(action="add", target="memory", content="投影失败也批准"))
     monkeypatch.setattr(store, "create", _flaky_create(store, {"fail": True}))
 
-    decision, _ = await staged.approve(pending.data["pending_id"], TRUSTED)
+    decision, _ = await staged.approve(pending.data["pending_id"])
 
     assert decision.allow is True, decision
     assert "投影失败也批准" in markdown.path_for("memory").read_text(encoding="utf-8")
@@ -616,7 +615,7 @@ async def test_legacy_database_without_projection_columns_still_initializes(tmp_
     db_path = tmp_path / "legacy.db"
     legacy = SqliteMemoryV2Store(db_path)
     await legacy.initialize()
-    await legacy.create(reprojection.draft_for("memory", "旧库里的记忆"), TRUSTED)
+    await legacy.create(reprojection.draft_for("memory", "旧库里的记忆"))
     with sqlite3.connect(db_path) as connection:
         connection.execute("DROP INDEX memory_v2_one_tool_projection")
         connection.execute("ALTER TABLE memory_v2_records DROP COLUMN projection_source")
@@ -625,7 +624,7 @@ async def test_legacy_database_without_projection_columns_still_initializes(tmp_
     store = SqliteMemoryV2Store(db_path)
     await store.initialize()
 
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "旧库里的记忆"]
     assert _index_names(db_path)["memory_v2_one_tool_projection"] is True
     assert _projection_columns(db_path) == [("service", None)]
@@ -639,21 +638,21 @@ async def test_legacy_duplicate_tool_rows_degrade_to_a_plain_index(tmp_path) -> 
         connection.execute("DROP INDEX memory_v2_one_tool_projection")
     draft = reprojection.draft_for("memory", "历史重复行")
     for _ in range(2):
-        await store.create(draft, TRUSTED, projection_source="tool", projection_target="memory")
+        await store.create(draft, projection_source="tool", projection_target="memory")
 
     restarted = SqliteMemoryV2Store(db_path)
     await restarted.initialize()
 
     assert _index_names(db_path)["memory_v2_one_tool_projection"] is False
-    assert len(await restarted.list_active(TRUSTED, limit=10)) == 2
+    assert len(await restarted.list_active(limit=10)) == 2
 
     # 审查 Std R3-1：warning 里"跑一次 reproject 就收敛"是假的——文本还在 markdown 里
     # 时一条也清不掉（`tool_projection_digests` 按摘要建字典，两条同文本塌成一条，
     # 差集为空）。钉死这个行为，免得文案再漂回"能自愈"。
     await markdown.add("memory", "历史重复行")
     for _ in range(3):
-        await reprojection.reproject_target(restarted, markdown, TRUSTED, "memory")
-        assert len(await restarted.list_active(TRUSTED, limit=10)) == 2
+        await reprojection.reproject_target(restarted, markdown, "memory")
+        assert len(await restarted.list_active(limit=10)) == 2
 
 
 async def test_failed_index_rebuild_restores_a_plain_index(tmp_path, monkeypatch) -> None:
@@ -679,23 +678,23 @@ async def test_service_row_with_the_same_text_does_not_duplicate_the_projection(
     """审查 Corr N2 回归：同文本的服务行在场时，工具写入不得造第二行（设计 §5.3 第 2 条）。"""
     store, markdown, service = await build(tmp_path)
     await service.create(MemoryDraftV2(
-        kind=MemoryKind.SEMANTIC, tier=MemoryTier.COLLECTION, scope=MemoryScope.USER_GLOBAL,
+        kind=MemoryKind.SEMANTIC, tier=MemoryTier.COLLECTION,
         content="用户喜欢喝乌龙茶", payload=SemanticPayload(
             subject="s", fact="用户喜欢喝乌龙茶", category=SemanticCategory.PREFERENCE),
         importance=0.8, strength=0.8, source_type=SourceType.AUTOMATIC,
         source_session_id="s-1", source_event_ids=["e-1"],
         evidence=[EvidenceItem(role="user", excerpt="乌龙茶", hash="0" * 64)],
-    ), TRUSTED)
+    ))
 
     result = await MemoryTool(markdown.commit, service=service).execute(_MemoryArgs(
         action="add", target="user", content="用户喜欢喝乌龙茶"))
 
     assert result.ok is True, result
     assert result.data["projection"] == "done"
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "用户喜欢喝乌龙茶"]
     hits = await service.hybrid_search(
-        "乌龙茶", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
+        "乌龙茶", limit=5,
     )
     assert [hit.record.content for hit in hits] == ["用户喜欢喝乌龙茶"]
 
@@ -703,28 +702,28 @@ async def test_service_row_with_the_same_text_does_not_duplicate_the_projection(
 async def test_profile_service_row_does_not_suppress_the_projection(tmp_path) -> None:
     """审查 Corr C1 回归：profile 行在 `keyword_search` 的可见域之外，不得抑制工具投影。
 
-    它满足 `scope=USER_GLOBAL` 却被 `tier='collection'` 硬过滤——让它抑制就等于这段
+    它被 `tier='collection'` 硬过滤（`keyword_search` 的可见域）——让它抑制就等于这段
     文本在派生层彻底搜不到，而工具还报 `projection: done`。
     """
     store, markdown, service = await build(tmp_path)
     await service.create(MemoryDraftV2(
-        kind=MemoryKind.SEMANTIC, tier=MemoryTier.PROFILE, scope=MemoryScope.USER_GLOBAL,
+        kind=MemoryKind.SEMANTIC, tier=MemoryTier.PROFILE,
         content="用户偏好深色主题", payload=SemanticPayload(
             subject="s", fact="用户偏好深色主题", category=SemanticCategory.PREFERENCE),
         importance=0.8, strength=0.8, source_type=SourceType.AUTOMATIC,
         source_session_id="s-1", source_event_ids=["e-1"],
         evidence=[EvidenceItem(role="user", excerpt="深色主题", hash="0" * 64)],
-    ), TRUSTED)
+    ))
 
     result = await MemoryTool(markdown.commit, service=service).execute(_MemoryArgs(
         action="add", target="user", content="用户偏好深色主题"))
 
     assert result.ok is True, result
     assert result.data["projection"] == "done"
-    assert sorted(record.content for record in await store.list_active(TRUSTED, limit=10)) == [
+    assert sorted(record.content for record in await store.list_active(limit=10)) == [
         "用户偏好深色主题", "用户偏好深色主题"]
     hits = await service.hybrid_search(
-        "深色主题", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
+        "深色主题", limit=5,
     )
     assert [hit.record.content for hit in hits] == ["用户偏好深色主题"]
 
@@ -744,10 +743,10 @@ async def test_retraction_reads_the_other_file_from_disk_not_the_stale_snapshot(
     assert (await tool.execute(_MemoryArgs(
         action="remove", target="memory", old_text="两个进程都写了这句"))).ok is True
 
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "两个进程都写了这句"]
     hits = await service.hybrid_search(
-        "两个进程", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
+        "两个进程", limit=5,
     )
     assert len(hits) == 1
 
@@ -779,15 +778,15 @@ async def test_unreadable_other_file_blocks_retraction_instead_of_trusting_the_s
 
     assert (await tool.execute(_MemoryArgs(
         action="remove", target="memory", old_text="不可读时的句子"))).ok is True
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "不可读时的句子"]
 
     # 全量对账同理：读不出来就别删。
-    assert await reprojection.reproject_target(store, markdown, TRUSTED, "user") == {
+    assert await reprojection.reproject_target(store, markdown, "user") == {
         "created": 0, "deleted": 0, "skipped": [], "pending": False, "desired": 0,
         # #1482 Finding 二：「没读到」与「已经一致」必须可区分，CLI 才有非零退出的依据。
         "unreadable": ["user"]}
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "不可读时的句子"]
 
 
@@ -798,13 +797,13 @@ async def test_reproject_kept_does_not_clear_the_pending_row(tmp_path) -> None:
     """
     store, markdown, _service = await build(tmp_path)
     await store.create(
-        reprojection.draft_for("memory", "跨文件条目"), TRUSTED,
+        reprojection.draft_for("memory", "跨文件条目"),
         projection_source="tool", projection_target="memory")
-    await store.enqueue_projection(TRUSTED, "memory", "跨文件条目")
+    await store.enqueue_projection("memory", "跨文件条目")
     # 文本只还在 USER.md 里：memory 侧对账会判 `kept`（不是"已经一致"）。
     await markdown.add("user", "跨文件条目")
 
-    summary = await reprojection.reproject_target(store, markdown, TRUSTED, "memory")
+    summary = await reprojection.reproject_target(store, markdown, "memory")
 
     assert summary["deleted"] == 0, summary
     assert [row[0] for row in _pending_rows(store.database_path)] == ["memory"]
@@ -836,17 +835,17 @@ async def test_reproject_on_either_target_reclaims_a_shared_row(tmp_path) -> Non
     markdown.path_for("memory").write_text("共享行", encoding="utf-8")
     markdown.path_for("user").write_text("共享行", encoding="utf-8")
     markdown.load_from_disk()
-    await service.reproject(TRUSTED, "memory")
-    assert len(await store.list_active(TRUSTED, limit=10)) == 1
+    await service.reproject("memory")
+    assert len(await store.list_active(limit=10)) == 1
 
     markdown.path_for("memory").write_text("", encoding="utf-8")
     markdown.path_for("user").write_text("", encoding="utf-8")
     markdown.load_from_disk()
 
-    summary = await service.reproject(TRUSTED, "user")
+    summary = await service.reproject("user")
 
     assert summary["deleted"] == 1, summary
-    assert await store.list_active(TRUSTED, limit=10) == []
+    assert await store.list_active(limit=10) == []
 
 
 # --------------------------------- #1482 Finding 一：撤回判不出时留账本、不谎报 done
@@ -894,7 +893,7 @@ async def test_unreadable_other_file_leaves_a_ledger_row_and_reports_pending(
         action="remove", target="memory", old_text="瞬时不可读句"))
 
     assert result.ok is True, result
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "瞬时不可读句"]
     rows = _pending_rows(store.database_path)
     assert len(rows) == 1, rows
@@ -921,9 +920,9 @@ async def test_recovered_file_converges_the_orphan_on_the_next_drain(tmp_path, m
         action="add", target="memory", content="另一句"))).ok is True
 
     assert _pending_rows(store.database_path) == []
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == ["另一句"]
+    assert [record.content for record in await store.list_active(limit=10)] == ["另一句"]
     hits = await service.hybrid_search(
-        "瞬时不可读句", TRUSTED, scopes=[MemoryScope.USER_GLOBAL], limit=5,
+        "瞬时不可读句", limit=5,
     )
     assert hits == []
 
@@ -942,9 +941,9 @@ async def test_repeated_drain_against_an_unreadable_file_keeps_the_ledger_row(
         action="remove", target="memory", old_text="瞬时不可读句"))).ok is True
     assert _pending_rows(store.database_path)[0][3] == 1
 
-    first = await reprojection.drain_pending(store, markdown, TRUSTED)
+    first = await reprojection.drain_pending(store, markdown)
     assert _pending_rows(store.database_path)[0][3] == 2
-    second = await reprojection.drain_pending(store, markdown, TRUSTED)
+    second = await reprojection.drain_pending(store, markdown)
 
     assert first["remaining"] == 1, first
     assert second["remaining"] == 1, second
@@ -953,7 +952,7 @@ async def test_repeated_drain_against_an_unreadable_file_keeps_the_ledger_row(
     assert rows[0][0] == "memory"
     assert rows[0][3] == 3  # 撤回 1 次 + 两次 drain 各 1 次；行仍在
     assert rows[0][4] == "UnreadableMarkdown"
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "瞬时不可读句"]
 
 
@@ -969,15 +968,15 @@ async def test_reproject_on_a_readable_target_keeps_the_ledger_when_the_other_fi
     """
     store, markdown, _service = await build(tmp_path)
     await store.create(
-        reprojection.draft_for("memory", "孤儿句"), TRUSTED,
+        reprojection.draft_for("memory", "孤儿句"),
         projection_source="tool", projection_target="memory")
-    await store.enqueue_projection(TRUSTED, "memory", "孤儿句")
+    await store.enqueue_projection("memory", "孤儿句")
     monkeypatch.setattr(
         MarkdownMemoryStore, "read_raw_checked",
         _unreadable(markdown.path_for("user")),
     )
 
-    summary = await reprojection.reproject_target(store, markdown, TRUSTED, "memory")
+    summary = await reprojection.reproject_target(store, markdown, "memory")
 
     assert summary["deleted"] == 0, summary
     assert summary["unreadable"] == ["user"], summary  # 归因给真正读不出的文件
@@ -985,5 +984,5 @@ async def test_reproject_on_a_readable_target_keeps_the_ledger_when_the_other_fi
     assert len(rows) == 1, rows
     assert (rows[0][0], rows[0][1], rows[0][4]) == (
         "memory", entry_digest("孤儿句"), "UnreadableMarkdown")
-    assert [record.content for record in await store.list_active(TRUSTED, limit=10)] == [
+    assert [record.content for record in await store.list_active(limit=10)] == [
         "孤儿句"]

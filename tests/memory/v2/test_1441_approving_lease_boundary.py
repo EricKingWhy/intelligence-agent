@@ -21,7 +21,6 @@ from agent_harness.memory.v2._sqlite import stamp
 from agent_harness.memory.v2.commit import build_markdown_commit
 from agent_harness.memory.v2.file_state import write_json
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.memory.v2.write_approval import (
     APPROVING_LEASE,
     AWAITING,
@@ -29,7 +28,6 @@ from agent_harness.memory.v2.write_approval import (
     StagedWriteStore,
 )
 
-LOCAL = TrustedMemoryIdentity(tenant_id="local", user_id="local")
 _FROZEN_NOW = datetime(2026, 10, 19, 12, 0, 0, tzinfo=UTC)
 
 
@@ -63,7 +61,7 @@ async def _staged_awaiting(staged: StagedWriteStore) -> str:
     record = await staged.stage(
         {"target": "memory", "action": "replace",
          "old_text": "alpha preference", "content": "beta preference"},
-        ["alpha preference"], LOCAL)
+        ["alpha preference"])
     path = staged.path_for(record.id)
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload["status"] = AWAITING
@@ -78,8 +76,8 @@ async def test_row_exactly_at_the_cutoff_is_reclaimed(approval, monkeypatch) -> 
     record_id = await _staged_awaiting(approval)
     _claim(approval, record_id, _FROZEN_NOW - APPROVING_LEASE)
 
-    assert record_id in {item.id for item in await approval.pending(LOCAL)}
-    assert (await approval.get(record_id, LOCAL)).status == PENDING
+    assert record_id in {item.id for item in await approval.pending()}
+    assert (await approval.get(record_id)).status == PENDING
 
 
 @pytest.mark.asyncio
@@ -88,5 +86,5 @@ async def test_row_one_second_inside_the_lease_is_kept(approval, monkeypatch) ->
     record_id = await _staged_awaiting(approval)
     _claim(approval, record_id, _FROZEN_NOW - APPROVING_LEASE + timedelta(seconds=1))
 
-    assert record_id not in {item.id for item in await approval.pending(LOCAL)}
-    assert (await approval.get(record_id, LOCAL)).status == AWAITING
+    assert record_id not in {item.id for item in await approval.pending()}
+    assert (await approval.get(record_id)).status == AWAITING

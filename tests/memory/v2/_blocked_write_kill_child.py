@@ -37,7 +37,7 @@ class _Invoker:
             return json.dumps({
                 "decision": "CANDIDATES",
                 "candidates": [{
-                    "kind": "semantic", "tier": "collection", "scope": "user_global",
+                    "kind": "semantic", "tier": "collection",
                     "content": "用户偏好用 pnpm 安装依赖",
                     "payload": {"kind": "semantic", "subject": "包管理器",
                                 "fact": "偏好 pnpm", "category": "preference"},
@@ -51,7 +51,7 @@ class _Invoker:
             return json.dumps({"results": [{
                 "action": "ADD", "target_memory_id": None, "reason_code": "durable_new",
                 "result": {
-                    "kind": "semantic", "tier": "collection", "scope": "user_global",
+                    "kind": "semantic", "tier": "collection",
                     "content": "用户偏好用 pnpm 安装依赖",
                     "payload": {"kind": "semantic", "subject": "包管理器",
                                 "fact": "偏好 pnpm", "category": "preference"},

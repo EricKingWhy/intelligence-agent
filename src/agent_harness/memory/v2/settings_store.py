@@ -33,7 +33,7 @@ from agent_harness.memory.v2.file_state import (
     utc_stamp,
     write_json,
 )
-from agent_harness.memory.v2.types import MemorySettingsV2, TrustedMemoryIdentity
+from agent_harness.memory.v2.types import MemorySettingsV2
 
 #: 四个显式键；顺序即文件里的稳定输出顺序。
 SETTING_KEYS: tuple[str, ...] = (
@@ -44,7 +44,7 @@ SCHEMA_VERSION = 1
 
 
 class FileMemorySettingsStore:
-    """`memory-state/settings.json` 的读写。身份参数只为保持调用面一致，**不参与路由**。"""
+    """`memory-state/settings.json` 的读写。#1495：连形式上的身份形参也已去掉。"""
 
     def __init__(self, root: MemoryStateRoot) -> None:
         self.root = root
@@ -85,7 +85,7 @@ class FileMemorySettingsStore:
         """用户**显式设置过**的键（缺键 = 从未设置）。"""
         return await asyncio.to_thread(self._read_sync)
 
-    async def get(self, trusted: TrustedMemoryIdentity | None = None) -> MemorySettingsV2:
+    async def get(self) -> MemorySettingsV2:
         explicit = await asyncio.to_thread(self._read_sync)
         defaults = MemorySettingsV2()
         return MemorySettingsV2(
@@ -108,9 +108,7 @@ class FileMemorySettingsStore:
             })
             return current
 
-    async def update(
-        self, trusted: TrustedMemoryIdentity | None = None, **changes: bool | None,
-    ) -> MemorySettingsV2:
+    async def update(self, **changes: bool | None) -> MemorySettingsV2:
         """只写非 None 的键；``False`` / ``True`` 都是显式取值。"""
         explicit = {
             key: bool(value) for key, value in changes.items()
@@ -121,7 +119,7 @@ class FileMemorySettingsStore:
             raise TypeError(f"unknown memory setting(s): {', '.join(sorted(unknown))}")
         if explicit:
             await asyncio.to_thread(self._update_sync, explicit)
-        return await self.get(trusted)
+        return await self.get()
 
     # ------------------------------------------------------------------ 诊断
 

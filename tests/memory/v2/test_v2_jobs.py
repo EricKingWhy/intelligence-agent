@@ -17,7 +17,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 
-from agent_harness.memory.v2 import MemoryScope, TrustedMemoryIdentity
 from agent_harness.memory.v2.commit import MemoryCommitError
 from agent_harness.memory.v2.jobs import (
     MemoryJobOutcome,
@@ -26,11 +25,6 @@ from agent_harness.memory.v2.jobs import (
 )
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from tests.memory.v2._records import make_draft
-
-USER_A = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a")
-PROJECT_X = TrustedMemoryIdentity(
-    tenant_id="tenant-a", user_id="user-a", project_id="project-x")
-USER_B = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-b")
 
 T0 = datetime(2026, 9, 24, 12, 0, 0, tzinfo=UTC)
 
@@ -42,9 +36,8 @@ async def jobs(tmp_path) -> MemoryV2JobStore:
     return instance
 
 
-async def _enqueue(store: MemoryV2JobStore, key: str = "session-1",
-                   trusted: TrustedMemoryIdentity = USER_A):
-    return await store.enqueue(idempotency_key=key, trusted=trusted, session_id=key)
+async def _enqueue(store: MemoryV2JobStore, key: str = "session-1"):
+    return await store.enqueue(idempotency_key=key, session_id=key)
 
 
 # --------------------------------------------------------------------------------------
@@ -62,7 +55,6 @@ async def test_enqueue_persists_a_queued_job_with_no_owner(
     assert job.outcome is None and job.reason is None
     assert job.lease_owner is None and job.lease_expires_at is None
     assert job.state == {}
-    assert (job.tenant_id, job.user_id, job.project_id) == ("tenant-a", "user-a", None)
     assert job.session_id == "session-1"
     assert await jobs.get(job.job_id) == job
 
@@ -165,14 +157,18 @@ async def test_protected_extraction_state_and_candidates_are_durable_and_scrubbe
 
 
 @pytest.mark.asyncio
-async def test_a_project_scoped_run_keeps_its_trusted_project(
+async def test_enqueued_job_carries_no_routing_identity(
     jobs: MemoryV2JobStore,
 ) -> None:
-    """项目 id 只能来自可信身份——入队方给不了，也给不错。"""
-    job = await jobs.enqueue(idempotency_key="s", trusted=PROJECT_X, session_id="s")
+    """#1495：job 不再有 tenant/user/project。
 
-    assert job.project_id == "project-x"
-    assert job.trusted == PROJECT_X
+    判别性：`MemoryFormationJob` 是 frozen slots dataclass——旧字段还在的话
+    `hasattr` 为真；去掉了就是 False。
+    """
+    job = await jobs.enqueue(idempotency_key="s", session_id="s")
+
+    for retired in ("tenant_id", "user_id", "project_id", "trusted", "scope"):
+        assert not hasattr(job, retired)
 
 
 @pytest.mark.asyncio
@@ -297,24 +293,6 @@ async def test_claim_skips_terminal_jobs(jobs: MemoryV2JobStore) -> None:
 
 
 @pytest.mark.asyncio
-async def test_jobs_serialize_per_user_while_other_users_proceed(
-    jobs: MemoryV2JobStore,
-) -> None:
-    """R11：同一用户的 job 串行；不同用户互不阻塞。"""
-    await _enqueue(jobs, "a-1", USER_A)
-    await _enqueue(jobs, "a-2", USER_A)
-    await _enqueue(jobs, "b-1", USER_B)
-
-    first = await jobs.claim(worker_id="w1", lease_seconds=3600, now=T0)
-    assert first is not None and first.user_id == "user-a"
-
-    # A 的第二条仍被前一条的在途 lease 挡住，但 B 可以并行推进
-    second = await jobs.claim(worker_id="w2", lease_seconds=3600, now=T0)
-    assert second is not None and second.user_id == "user-b"
-    assert await jobs.claim(worker_id="w3", lease_seconds=3600, now=T0) is None
-
-
-@pytest.mark.asyncio
 async def test_concurrent_claims_have_exactly_one_winner(
     jobs: MemoryV2JobStore,
 ) -> None:
@@ -421,12 +399,12 @@ async def test_the_job_table_coexists_with_record_writes_in_one_database(
     job_store = MemoryV2JobStore(path)
     await job_store.initialize()
 
-    record = await records.create(make_draft(), USER_A)
-    job = await job_store.enqueue(idempotency_key="s", trusted=USER_A, session_id="s")
+    record = await records.create(make_draft())
+    job = await job_store.enqueue(idempotency_key="s", session_id="s")
 
     assert record.id
     assert (await job_store.get(job.job_id)).stage is MemoryJobStage.QUEUED
-    assert (await records.get(record.id, USER_A)).id == record.id
+    assert (await records.get(record.id)).id == record.id
 
 
 # --------------------------------------------------------------------------------------
@@ -453,7 +431,7 @@ async def test_commit_with_outcome_rolls_back_the_work_when_it_raises(tmp_path) 
     records, jobs, claimed = await _claimed_pair(tmp_path)
 
     async def work(connection) -> str:
-        await records.create(make_draft(), USER_A, connection=connection)
+        await records.create(make_draft() , connection=connection)
         raise RuntimeError("side effect failed halfway")
 
     with pytest.raises(RuntimeError):
@@ -462,7 +440,7 @@ async def test_commit_with_outcome_rolls_back_the_work_when_it_raises(tmp_path) 
             work=work)
 
     assert await records.list_active(
-        USER_A, scope=MemoryScope.USER_GLOBAL, limit=10) == []
+        limit=10) == []
     after = await jobs.get(claimed.job_id)
     assert after.stage is not MemoryJobStage.COMPLETED
     assert after.outcome is None and after.reason is None
@@ -475,7 +453,7 @@ async def test_commit_with_outcome_rolls_back_when_before_commit_raises(tmp_path
     published: list[str] = []
 
     async def work(connection) -> str:
-        created = await records.create(make_draft(), USER_A, connection=connection)
+        created = await records.create(make_draft() , connection=connection)
         return created.id
 
     async def before_commit(memory_id: str) -> None:
@@ -489,7 +467,7 @@ async def test_commit_with_outcome_rolls_back_when_before_commit_raises(tmp_path
 
     assert published, "发布必须发生在事务提交前，且看得到 work 的返回值"
     assert await records.list_active(
-        USER_A, scope=MemoryScope.USER_GLOBAL, limit=10) == []
+        limit=10) == []
     after = await jobs.get(claimed.job_id)
     assert after.stage is not MemoryJobStage.COMPLETED
     assert after.outcome is None and after.reason is None

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Brain, ChevronDown, ChevronUp, RefreshCw, Search, Trash2, X } from 'lucide-react';
-import { describeMemoryError, listProjects, MemoryError } from '../lib/api';
+import { describeMemoryError, MemoryError } from '../lib/api';
 import { resolveFocusReturnTarget, restoreFocusTarget } from './focusReturn';
 import {
   bulkDeleteMemoryRecords,
@@ -14,10 +14,8 @@ import {
   type MemoryRecord,
   type MemorySettings,
   type MemoryStatus,
-  type MemoryScopeV2,
   type MemoryFilters,
 } from '../lib/memoryV2Api';
-import type { Project } from '../types';
 import {
   formatMemoryTime,
   MEMORY_MAX_OFFSET,
@@ -44,9 +42,6 @@ const KIND_LABELS: Record<MemoryKind, string> = {
 const STATUS_LABELS: Record<MemoryStatus, string> = {
   active: '有效', superseded: '已替代', invalidated: '已失效', deleted: '已删除',
 };
-const SCOPE_LABELS: Record<MemoryScopeV2, string> = {
-  user_global: '全局', project: '项目',
-};
 const CONTENT_CLAMP_THRESHOLD = 180;
 
 export function MemoryPanel({ open, onOpenChange, focusReturnTargetRef }: Props) {
@@ -71,16 +66,13 @@ function MemoryPanelBody({
   const [queryDraft, setQueryDraft] = useState('');
   const [filters, setFilters] = useState<MemoryFilters>({});
   const memories = useMemories(filters);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [projectsError, setProjectsError] = useState<string | null>(null);
-  const [projectsLoading, setProjectsLoading] = useState(true);
   const [settings, setSettings] = useState<MemorySettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsLoading, setSettingsLoading] = useState(true);
   const [panelError, setPanelError] = useState<string | null>(null);
   const [bulkKind, setBulkKind] = useState<MemoryKind | ''>('');
-  const [bulkPreview, setBulkPreview] = useState<{ count: number; exact: boolean; kind: MemoryKind | null; projectId?: string; projectTitle: string | null } | null>(null);
+  const [bulkPreview, setBulkPreview] = useState<{ count: number; exact: boolean; kind: MemoryKind | null } | null>(null);
   const [bulkToken, setBulkToken] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
   /** #1372 改动 9：未启用态的中性空态给一个去「记忆设置」的入口（面板内既有设置区）。 */
@@ -100,29 +92,6 @@ function MemoryPanelBody({
     });
     return () => { current = false; };
   }, []);
-
-  useEffect(() => {
-    let current = true;
-    void listProjects().then((value) => {
-      if (current) {
-        setProjects(value);
-        setProjectsError(null);
-      }
-    }).catch((error: unknown) => {
-      if (current) setProjectsError(describeMemoryError(error, '加载项目列表失败'));
-    }).finally(() => {
-      if (current) setProjectsLoading(false);
-    });
-    return () => { current = false; };
-  }, []);
-
-  const retryProjects = async () => {
-    setProjectsLoading(true);
-    setProjectsError(null);
-    try { setProjects(await listProjects()); }
-    catch (error) { setProjectsError(describeMemoryError(error, '加载项目列表失败')); }
-    finally { setProjectsLoading(false); }
-  };
 
   const saveSetting = async (key: keyof MemorySettings, value: boolean) => {
     if (settingsBusy || !settings) return;
@@ -161,13 +130,7 @@ function MemoryPanelBody({
     setBulkToken('');
     const kind = bulkKind || null;
     try {
-      const projectId = filters.project_id;
-      setBulkPreview({
-        ...await countMemoryRoots(kind ?? undefined, projectId),
-        kind,
-        projectId,
-        projectTitle: projects.find((project) => project.id === projectId)?.title ?? null,
-      });
+      setBulkPreview({ ...await countMemoryRoots(kind ?? undefined), kind });
     } catch (error) {
       setPanelError(describeMemoryError(error, '读取待删除数量失败'));
     }
@@ -178,7 +141,7 @@ function MemoryPanelBody({
     setBulkBusy(true);
     setPanelError(null);
     try {
-      const result = await bulkDeleteMemoryRecords(bulkPreview.kind, bulkPreview.projectId);
+      const result = await bulkDeleteMemoryRecords(bulkPreview.kind);
       setPanelError(`已删除 ${result.affected_count} 条记忆。`);
       setBulkPreview(null);
       setBulkToken('');
@@ -230,20 +193,6 @@ function MemoryPanelBody({
       </div>
 
       <form className="memory-v2-filters" onSubmit={(event) => { event.preventDefault(); applyFilters(); }}>
-        <label><span className="sr-only">项目范围</span><select
-          aria-label="项目范围"
-          value={filters.project_id ?? ''}
-          disabled={projectsLoading || projectsError !== null}
-          onChange={(event) => {
-            const projectId = event.target.value || undefined;
-            setFilters((prev) => ({ ...prev, project_id: projectId, scope: projectId ? 'project' : undefined }));
-            setBulkPreview(null);
-            setBulkToken('');
-          }}
-        >
-          <option value="">全局记忆</option>
-          {projects.map((project) => <option key={project.id} value={project.id}>{project.title}</option>)}
-        </select></label>
         <label className="memory-v2-search">
           <span className="sr-only">搜索记忆</span>
           <input value={queryDraft} onChange={(event) => setQueryDraft(event.target.value)} placeholder="搜索记忆" />
@@ -255,14 +204,9 @@ function MemoryPanelBody({
         <label><span className="sr-only">状态</span><select aria-label="状态" value={filters.status ?? ''} onChange={(event) => setFilters((prev) => ({ ...prev, status: (event.target.value || undefined) as MemoryStatus | undefined }))}>
           <option value="">全部状态</option><option value="active">有效</option><option value="superseded">已替代</option><option value="invalidated">已失效</option><option value="deleted">已删除</option>
         </select></label>
-        <label><span className="sr-only">范围</span><select aria-label="范围" value={filters.scope ?? ''} onChange={(event) => setFilters((prev) => ({ ...prev, scope: (event.target.value || undefined) as MemoryScopeV2 | undefined }))}>
-          <option value="">全部范围</option><option value="user_global" disabled={Boolean(filters.project_id)}>全局</option><option value="project">项目</option>
-        </select></label>
         <button type="button" className="memory-v2-quiet" onClick={clearFilters}>清除筛选</button>
         <button type="button" className="memory-v2-quiet" onClick={() => void memories.retry()} aria-label="刷新记忆"><RefreshCw size={14} /> 刷新</button>
       </form>
-      {projectsError && <div className="memory-v2-error"><span role="alert">{projectsError}</span><button className="memory-v2-quiet" disabled={projectsLoading} onClick={() => void retryProjects()}>重试</button></div>}
-      {filters.scope === 'project' && !filters.project_id && <p className="memory-v2-hint">选择项目后查看该项目的记忆。</p>}
 
       <section className="memory-v2-bulk" aria-label="批量删除">
         <label>批量删除
@@ -273,7 +217,7 @@ function MemoryPanelBody({
         <button type="button" className="memory-v2-danger" onClick={() => void previewBulkDelete()}>预览删除</button>
         {bulkPreview && <div className="memory-v2-confirm" role="group" aria-label="确认批量删除">
           <p>{bulkPreview.exact
-            ? `将永久删除${bulkPreview.projectTitle ? `全局和“${bulkPreview.projectTitle}”项目中` : '全局范围内'} ${bulkPreview.count} 条${bulkPreview.kind ? `${KIND_LABELS[bulkPreview.kind]}类` : ''}记忆。`
+            ? `将永久删除 ${bulkPreview.count} 条${bulkPreview.kind ? `${KIND_LABELS[bulkPreview.kind]}类` : ''}记忆。`
             : `记录超过可精确统计上限（已确认至少 ${bulkPreview.count} 条），无法安全批量删除。`}</p>
           {bulkPreview.exact && bulkPreview.count > 0 && <>
             <label>输入 DELETE 确认<input aria-label="输入 DELETE 确认" value={bulkToken} onChange={(event) => setBulkToken(event.target.value)} autoComplete="off" /></label>
@@ -321,7 +265,7 @@ function MemoryPanelBody({
             key={record.id}
             record={record}
             pending={memories.pending.has(record.id)}
-            onDelete={() => memories.remove(record.id, record.project_id ?? undefined)}
+            onDelete={() => memories.remove(record.id)}
             onDeleted={() => setPanelError('已删除 1 条记忆。')}
             onNotice={setPanelError}
             onChanged={() => void memories.retry()}
@@ -370,7 +314,7 @@ function MemoryRow({ record, pending, onDelete, onDeleted, onNotice, onChanged }
   const loadHistory = async () => {
     setVersions(null);
     setHistoryError(null);
-    try { setVersions(await getMemoryVersions(record.id, record.project_id ?? undefined)); }
+    try { setVersions(await getMemoryVersions(record.id)); }
     catch (error) { setHistoryError(describeMemoryError(error, '加载版本历史失败')); }
   };
 
@@ -389,7 +333,7 @@ function MemoryRow({ record, pending, onDelete, onDeleted, onNotice, onChanged }
     setEditBusy(true);
     setEditError(null);
     try {
-      await editMemoryRecord(record.id, { expected_version: record.version, content: content.trim(), payload: payload! }, record.project_id ?? undefined);
+      await editMemoryRecord(record.id, { expected_version: record.version, content: content.trim(), payload: payload! });
       setEditing(false);
       onChanged();
     } catch (error) {
@@ -433,11 +377,10 @@ function MemoryRow({ record, pending, onDelete, onDeleted, onNotice, onChanged }
       <div className="memory-v2-meta">
         {record.kind && <span>{KIND_LABELS[record.kind]}</span>}
         {record.status && <span>{STATUS_LABELS[record.status]}</span>}
-        {record.scope in SCOPE_LABELS && <span>{SCOPE_LABELS[record.scope as MemoryScopeV2]}</span>}
         {record.version !== null && <span>v{record.version}</span>}
         {record.tier && <span>{record.tier === 'profile' ? '画像' : '集合'}</span>}
         {record.source_type && <span>{record.source_type}</span>}
-        <span className={`memory-scope${record.scope === 'session' ? ' scope-session' : ' scope-user'}`}>{record.scope === 'session' ? '会话' : record.scope === 'user' ? '用户' : SCOPE_LABELS[record.scope as MemoryScopeV2]}</span>
+        {record.legacy_scope && <span className={`memory-scope${record.legacy_scope === 'session' ? ' scope-session' : ' scope-user'}`}>{record.legacy_scope === 'session' ? '会话' : '用户'}</span>}
         <time className="memory-time" dateTime={record.deleted_at ?? record.created_at}>{formatMemoryTime(record.deleted_at ?? record.created_at)}</time>
         {kind === null && !record.is_tombstone && <span>旧版记忆</span>}
       </div>
@@ -445,7 +388,6 @@ function MemoryRow({ record, pending, onDelete, onDeleted, onNotice, onChanged }
         {record.is_tombstone
           ? <><dt>删除时间</dt><dd>{formatMemoryTime(record.deleted_at ?? record.created_at)}</dd></>
           : <><dt>创建时间</dt><dd>{formatMemoryTime(record.created_at)}</dd><dt>来源</dt><dd>{record.source_type ?? '旧版'}</dd></>}
-        {record.project_id && <><dt>项目 ID</dt><dd>{record.project_id}</dd></>}
         {!record.is_tombstone && record.source_session_id && <><dt>来源会话</dt><dd>{record.source_session_id}</dd></>}
         {!record.is_tombstone && record.source_event_ids.length > 0 && <><dt>来源事件</dt><dd>{record.source_event_ids.join(', ')}</dd></>}
         {!record.is_tombstone && record.payload && Object.entries(record.payload).filter(([key]) => key !== 'kind').map(([key, value]) => <Fragment key={key}><dt>{key === 'category' ? '类别' : key}</dt><dd>{value}</dd></Fragment>)}

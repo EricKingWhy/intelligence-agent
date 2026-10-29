@@ -12,7 +12,6 @@ from agent_harness.memory.v2 import (
     MemoryDraftV2,
     MemoryKind,
     MemoryRecordV2,
-    MemoryScope,
     MemoryStatus,
     MemoryTier,
     ProceduralPayload,
@@ -59,7 +58,6 @@ def make_draft(**overrides) -> MemoryDraftV2:
     values: dict = {
         "kind": kind,
         "tier": MemoryTier.COLLECTION,
-        "scope": MemoryScope.USER_GLOBAL,
         "content": "用户偏好简洁直接的回答",
         "payload": payload_for(kind),
         "importance": 0.8,
@@ -73,8 +71,7 @@ def make_draft(**overrides) -> MemoryDraftV2:
     return MemoryDraftV2(**values)
 
 
-def make_record(*, tenant_id: str = "tenant-a", user_id: str = "user-a",
-                memory_id: str = "mem-1", root_id: str | None = None, version: int = 1,
+def make_record(*, memory_id: str = "mem-1", root_id: str | None = None, version: int = 1,
                 status: MemoryStatus = MemoryStatus.ACTIVE, **draft_overrides) -> MemoryRecordV2:
     """一条完整的信封（类型层测试用；存储层测试应走 draft）。"""
     draft = make_draft(**draft_overrides)
@@ -83,8 +80,6 @@ def make_record(*, tenant_id: str = "tenant-a", user_id: str = "user-a",
         id=memory_id,
         root_id=root_id or memory_id,
         version=version,
-        tenant_id=tenant_id,
-        user_id=user_id,
         status=status,
         created_at=NOW,
         updated_at=NOW,
@@ -94,8 +89,8 @@ def make_record(*, tenant_id: str = "tenant-a", user_id: str = "user-a",
 #: `memory_v2_records` 的完整列序（raw INSERT 用）。列顺序变一次，任何写死的下标
 #: 都会静默对到别的列上——所以列清单与 `raw_row` 只此一份，迁移类用例共用。
 RAW_COLUMN_NAMES = (
-    "memory_id", "schema_version", "root_id", "version", "kind", "tier", "scope",
-    "tenant_id", "user_id", "project_id", "content", "payload", "status", "importance",
+    "memory_id", "schema_version", "root_id", "version", "kind", "tier",
+    "content", "payload", "status", "importance",
     "strength", "source_type", "source_session_id", "source_event_ids", "evidence",
     "valid_at", "invalidated_at", "superseded_by", "created_at", "updated_at",
 )
@@ -103,8 +98,8 @@ RAW_COLUMN_NAMES = (
 
 def raw_row(memory_id: str, content: str, status: str = "active", *, now: str = NOW) -> tuple:
     """一行 `memory_v2_records` 原始值（与 `RAW_COLUMN_NAMES` 逐列对齐）。"""
-    return (memory_id, 2, f"r-{memory_id}", 1, "semantic", "collection", "user_global",
-            "local", "local", None, content, "{}", status, 0.5, 0.5, "model", None, "[]",
+    return (memory_id, 2, f"r-{memory_id}", 1, "semantic", "collection",
+            content, "{}", status, 0.5, 0.5, "model", None, "[]",
             "[]", None, None, None, now, now)
 
 

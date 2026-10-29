@@ -11,7 +11,6 @@ import re
 from typing import Any
 
 from agent_harness.identity import get_identity_context
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.session import (
     RUN_STARTED,
     USER_MESSAGE,
@@ -360,15 +359,14 @@ def has_forget_intent(user_text: str) -> bool:
     return bool(not _FORGET_NEGATION.search(user_text) and clause)
 
 
-def trusted_identity_for_session(
-    session_id: str, workspace_index: Any | None = None,
-) -> TrustedMemoryIdentity:
-    """Resolve owner from authenticated context and project from the session ledger."""
+def authorize_memory_use() -> None:
+    """记忆入口的**授权**判定（#1495：只判定，不再返回路由）。
+
+    原来这里把已认证身份解析成 `TrustedMemoryIdentity`（tenant / user / project），
+    三元键随后被传进每条读写路径当路由。第 6 步把它们全部退役：本机只有一份记忆，
+    没有可分的归属维度。**但授权本身一字未动**——`"user" in scopes` 仍是硬门槛，
+    不满足就 `PermissionError`（web 侧仍是 403，Runtime permission 不受影响）。
+    """
     identity = get_identity_context()
     if "user" not in identity.scopes:
         raise PermissionError("user memory scope is not authorized")
-    project_id = None
-    if workspace_index is not None and session_id:
-        workspace = workspace_index.workspace_of_session(session_id)
-        project_id = workspace.id if workspace is not None else None
-    return TrustedMemoryIdentity(identity.tenant_id, identity.user_id, project_id)

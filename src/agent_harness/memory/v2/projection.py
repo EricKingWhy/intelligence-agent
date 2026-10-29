@@ -19,7 +19,7 @@ hidden reasoning、unrestricted full history。这类约束用"从事件 dict �
 | `current_run` | 本次 run 的 `user/message` / `model/completed` 文本 | `{ref, role, text}` |
 | `earlier_messages` | history 里**最近 8 条**同类消息 | `{ref, role, text}`（`ref` 恒 `None`） |
 | `tool_calls` | `tool/call` 的**工具名** + `tool/result` 的**状态 / 消息 / artifact_ref** | `{ref, name, status, summary, artifacts}` |
-| `similar_memories` | 检索层的 `MemoryRecordV2`，只取 4 个字段 | `{memory_id, kind, scope, content}` |
+| `similar_memories` | 检索层的 `MemoryRecordV2`，只取 3 个字段 | `{memory_id, kind, content}` |
 
 `ref` 就是下面「证据怎么引」那一节讲的运行时别名；`similar_memories` 不带它——记忆不是本轮事件，
 引它构不成 provenance。
@@ -168,7 +168,6 @@ class ProjectedMemory:
 
     memory_id: str
     kind: str
-    scope: str
     content: str
 
 
@@ -220,7 +219,6 @@ class FormationInput:
                 {
                     "memory_id": item.memory_id,
                     "kind": item.kind,
-                    "scope": item.scope,
                     "content": item.content,
                 }
                 for item in self.similar_memories
@@ -400,7 +398,6 @@ def _project_memories(records: Iterable[MemoryRecordV2]) -> list[ProjectedMemory
             ProjectedMemory(
                 memory_id=_safe_identifier(record.id),
                 kind=record.kind.value,
-                scope=record.scope.value,
                 # 存档里已有的脏数据（写入侧本该拒掉，但投影是独立的第二道）也要过扫描器。
                 content=_safe_text(record.content, MAX_MESSAGE_CHARS),
             )

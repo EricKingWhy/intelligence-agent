@@ -154,7 +154,7 @@ async def _import_settings(connection, root, counts: dict[str, Any]) -> bool:
             "resolution": "编辑 memory-state/settings.json 后删除本文件（或旧库）再启动",
         })
         return False
-    await store.update(None, **resolved)
+    await store.update(**resolved)
     counts["settings"] = 1
     return True
 
@@ -218,7 +218,10 @@ async def _import_blocked(connection, root, counts: dict[str, Any]) -> None:
         connection, "SELECT * FROM memory_v2_blocked ORDER BY created_at, id"
     ):
         identity = str(row["identity"])
-        blocked_id = blocked_id_for(identity, str(row["content_hash"]))
+        # #1495：blocked id 只由内容决定（不再带身份前缀）。两条旧身份的同一段内容
+        # 会收敛到同一个 id，下面按状态优先级选一条——本机现在只有一份记忆集合，
+        # 这正是"同一个决定不再被问两遍"的形状。
+        blocked_id = blocked_id_for(str(row["content_hash"]))
         document = {
             "schema": 1,
             "id": blocked_id,

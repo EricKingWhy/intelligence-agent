@@ -3,7 +3,6 @@ import { MemoryError, UnauthorizedError, readErrorDetail } from './api';
 
 export type MemoryKind = 'semantic' | 'episodic' | 'procedural';
 export type MemoryStatus = 'active' | 'superseded' | 'invalidated' | 'deleted';
-export type MemoryScopeV2 = 'user_global' | 'project';
 export type MemoryTier = 'profile' | 'collection';
 export type SemanticCategory = 'preference' | 'profile' | 'project_fact' | 'constraint';
 
@@ -17,7 +16,10 @@ export interface MemoryRecord {
   content: string;
   is_tombstone: boolean;
   deleted_at: string | null;
-  scope: 'user' | 'session' | MemoryScopeV2;
+  /** 只有 **V1 兼容行**才有的归属（`user` / `session`）。#1495 退役的是 V2 的
+   *  `user_global` / `project` 路由；V1 的 scope 属于另一个子系统，不在本票范围，
+   *  所以旧行仍如实显示"用户/会话"。V2 行恒为 `null`。 */
+  legacy_scope: 'user' | 'session' | null;
   metadata: Record<string, unknown>;
   created_at: string;
   root_id: string | null;
@@ -25,19 +27,18 @@ export interface MemoryRecord {
   kind: MemoryKind | null;
   tier: MemoryTier | null;
   status: MemoryStatus | null;
-  project_id: string | null;
   source_type: 'automatic' | 'explicit_command' | 'user_edit' | null;
   source_session_id: string | null;
   source_event_ids: string[];
   payload: MemoryPayload | null;
 }
 
+/** #1495：`scope` / `project_id` 已退役——后端对它们回 400（`memory_routing_retired`），
+ *  前端不再构造这两个参数。留着可选字段只会让人以为还能按归属筛选。 */
 export interface MemoryFilters {
   q?: string;
   kind?: MemoryKind;
   status?: MemoryStatus;
-  scope?: MemoryScopeV2;
-  project_id?: string;
 }
 
 export interface MemorySettings {
@@ -49,7 +50,6 @@ export interface MemorySettings {
 export interface MemoryRecallExplanation {
   memory_id: string;
   kind: MemoryKind;
-  scope: MemoryScopeV2;
   source_type: 'automatic' | 'explicit_command' | 'user_edit';
   version: number;
   source_session_id: string | null;
@@ -75,11 +75,10 @@ const MAX_LIST_OFFSET = 10_000;
 const MEMORY_KINDS: readonly MemoryKind[] = ['semantic', 'episodic', 'procedural'];
 const MEMORY_STATUSES: readonly MemoryStatus[] = ['active', 'superseded', 'invalidated', 'deleted'];
 const MEMORY_TIERS: readonly MemoryTier[] = ['profile', 'collection'];
-const MEMORY_SCOPES: readonly MemoryScopeV2[] = ['user_global', 'project'];
 const SOURCE_TYPES = ['automatic', 'explicit_command', 'user_edit'] as const;
 const RANKING_FIELDS = new Set([
   'ranking_version', 'dense', 'keyword', 'importance', 'strength', 'source_authority',
-  'kind_weight', 'scope_weight', 'age_days', 'decay', 'score',
+  'kind_weight', 'age_days', 'decay', 'score',
 ]);
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -90,10 +89,8 @@ function isOneOf<T extends string>(value: unknown, values: readonly T[]): value 
   return typeof value === 'string' && values.includes(value as T);
 }
 
-function memoryRecordPath(memoryId: string, suffix = '', projectId?: string): string {
-  const path = `/api/memories/${encodeURIComponent(memoryId)}${suffix}`;
-  if (!projectId) return path;
-  return `${path}?${new URLSearchParams({ project_id: projectId })}`;
+function memoryRecordPath(memoryId: string, suffix = ''): string {
+  return `/api/memories/${encodeURIComponent(memoryId)}${suffix}`;
 }
 
 function parsePayload(raw: unknown, kind: MemoryKind, allowDeleted: boolean): MemoryPayload | null {
@@ -132,25 +129,28 @@ function parsePayload(raw: unknown, kind: MemoryKind, allowDeleted: boolean): Me
   };
 }
 
+function legacyScopeOf(raw: Record<string, unknown>): 'user' | 'session' | null {
+  if (raw.scope === 'user') return 'user';
+  if (raw.scope === 'session') return 'session';
+  return null;
+}
+
 function parseMemoryRecord(raw: unknown): MemoryRecord | null {
   if (!isObject(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id) return null;
-  if (!['user', 'session', ...MEMORY_SCOPES].includes(raw.scope as string)) return null;
-  const scope = raw.scope as MemoryRecord['scope'];
   if (raw.status === 'deleted') {
-    const tombstoneFields = ['id', 'root_id', 'scope', 'project_id', 'status', 'deleted_at'];
+    // #1495：墓碑只带 id / root_id / status / deleted_at；多余字段（正文、哈希、
+    // 已退役的 scope / project_id）一律视为形状不符。
+    const tombstoneFields = ['id', 'root_id', 'status', 'deleted_at'];
     if (Object.keys(raw).some((key) => !tombstoneFields.includes(key))
-      || !MEMORY_SCOPES.includes(scope as MemoryScopeV2)
       || typeof raw.root_id !== 'string' || !raw.root_id
-      || (raw.project_id !== null && typeof raw.project_id !== 'string')
-      || ((scope === 'project') !== (typeof raw.project_id === 'string'))
       || typeof raw.deleted_at !== 'string' || !raw.deleted_at) return null;
     return {
       id: raw.id,
       content: '',
       is_tombstone: true,
       deleted_at: raw.deleted_at,
-      scope,
+      legacy_scope: null,
       metadata: {},
       created_at: raw.deleted_at,
       root_id: raw.root_id,
@@ -158,7 +158,6 @@ function parseMemoryRecord(raw: unknown): MemoryRecord | null {
       kind: null,
       tier: null,
       status: 'deleted',
-      project_id: raw.project_id,
       source_type: null,
       source_session_id: null,
       source_event_ids: [],
@@ -172,12 +171,11 @@ function parseMemoryRecord(raw: unknown): MemoryRecord | null {
     content: raw.content,
     is_tombstone: false,
     deleted_at: null,
-    scope,
+    legacy_scope: legacyScopeOf(raw),
     metadata,
     created_at: raw.created_at,
   };
-  const hasV2Shape = MEMORY_SCOPES.includes(scope as MemoryScopeV2)
-    || typeof raw.kind === 'string'
+  const hasV2Shape = typeof raw.kind === 'string'
     || typeof raw.root_id === 'string'
     || typeof raw.version === 'number';
   if (!hasV2Shape) {
@@ -188,7 +186,6 @@ function parseMemoryRecord(raw: unknown): MemoryRecord | null {
       kind: null,
       tier: null,
       status: null,
-      project_id: null,
       source_type: null,
       source_session_id: null,
       source_event_ids: [],
@@ -201,7 +198,6 @@ function parseMemoryRecord(raw: unknown): MemoryRecord | null {
     || !isOneOf(raw.source_type, SOURCE_TYPES)
     || typeof raw.root_id !== 'string' || !raw.root_id
     || typeof raw.version !== 'number' || !Number.isSafeInteger(raw.version) || raw.version < 1
-    || (raw.project_id !== null && typeof raw.project_id !== 'string')
     || (raw.source_session_id !== null && typeof raw.source_session_id !== 'string')
     || !Array.isArray(raw.source_event_ids)
     || !raw.source_event_ids.every((id) => typeof id === 'string')) return null;
@@ -214,7 +210,6 @@ function parseMemoryRecord(raw: unknown): MemoryRecord | null {
     kind: raw.kind,
     tier: raw.tier,
     status: raw.status,
-    project_id: raw.project_id,
     source_type: raw.source_type,
     source_session_id: raw.source_session_id,
     source_event_ids: raw.source_event_ids,
@@ -268,8 +263,6 @@ export async function listMemoryRecords(
   if (query) params.set('q', query);
   if (filters.kind) params.set('kind', filters.kind);
   if (filters.status) params.set('status', filters.status);
-  if (filters.scope) params.set('scope', filters.scope);
-  if (filters.project_id) params.set('project_id', filters.project_id);
   const response = await memoryRequest(`/api/memories?${params}`);
   await requireOk(response, '加载记忆失败');
   const body: unknown = await response.json();
@@ -281,17 +274,15 @@ export async function listMemoryRecords(
     : [];
 }
 
-export async function getMemoryRecord(memoryId: string, projectId?: string): Promise<MemoryRecord> {
+export async function getMemoryRecord(memoryId: string): Promise<MemoryRecord> {
   return requireRecord(
-    await memoryRequest(memoryRecordPath(memoryId, '', projectId)),
+    await memoryRequest(memoryRecordPath(memoryId)),
     '读取记忆失败',
   );
 }
 
-export async function getMemoryVersions(memoryId: string, projectId?: string): Promise<MemoryRecord[]> {
-  const response = await memoryRequest(
-    memoryRecordPath(memoryId, '/versions', projectId),
-  );
+export async function getMemoryVersions(memoryId: string): Promise<MemoryRecord[]> {
+  const response = await memoryRequest(memoryRecordPath(memoryId, '/versions'));
   await requireOk(response, '加载记忆版本失败');
   const body: unknown = await response.json();
   if (!Array.isArray(body)) throw new Error('记忆版本响应形状不符');
@@ -304,10 +295,9 @@ export async function getMemoryVersions(memoryId: string, projectId?: string): P
 export async function editMemoryRecord(
   memoryId: string,
   request: MemoryEditRequest,
-  projectId?: string,
 ): Promise<MemoryRecord> {
   return requireRecord(
-    await memoryRequest(memoryRecordPath(memoryId, '', projectId), {
+    await memoryRequest(memoryRecordPath(memoryId), {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
@@ -316,8 +306,8 @@ export async function editMemoryRecord(
   );
 }
 
-export async function deleteMemoryRecord(memoryId: string, projectId?: string): Promise<boolean> {
-  const response = await memoryRequest(memoryRecordPath(memoryId, '', projectId), {
+export async function deleteMemoryRecord(memoryId: string): Promise<boolean> {
+  const response = await memoryRequest(memoryRecordPath(memoryId), {
     method: 'DELETE',
   });
   await requireOk(response, '删除记忆失败');
@@ -327,12 +317,8 @@ export async function deleteMemoryRecord(memoryId: string, projectId?: string): 
 
 export async function bulkDeleteMemoryRecords(
   kind: MemoryKind | null,
-  projectId?: string,
 ): Promise<{ affected_count: number; deleted_version_count: number }> {
-  const path = projectId
-    ? `/api/memories/bulk-delete?${new URLSearchParams({ project_id: projectId })}`
-    : '/api/memories/bulk-delete';
-  const response = await memoryRequest(path, {
+  const response = await memoryRequest('/api/memories/bulk-delete', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ kind, confirmation: 'DELETE' }),
@@ -352,22 +338,15 @@ export async function bulkDeleteMemoryRecords(
 
 export async function countMemoryRoots(
   kind?: MemoryKind,
-  projectId?: string,
 ): Promise<{ count: number; exact: boolean }> {
   const roots = new Set<string>();
-  const contexts = projectId ? [undefined, projectId] : [undefined];
-  for (const context of contexts) {
-    for (let offset = 0; ; offset += PAGE_LIMIT) {
-      const page = await listMemoryRecords(PAGE_LIMIT, offset, {
-        ...(kind ? { kind } : {}),
-        ...(context ? { project_id: context } : {}),
-      });
-      for (const record of page) {
-        if (record.kind !== null && record.root_id !== null) roots.add(record.root_id);
-      }
-      if (page.length < PAGE_LIMIT) break;
-      if (offset >= MAX_LIST_OFFSET) return { count: roots.size, exact: false };
+  for (let offset = 0; ; offset += PAGE_LIMIT) {
+    const page = await listMemoryRecords(PAGE_LIMIT, offset, kind ? { kind } : {});
+    for (const record of page) {
+      if (record.kind !== null && record.root_id !== null) roots.add(record.root_id);
     }
+    if (page.length < PAGE_LIMIT) break;
+    if (offset >= MAX_LIST_OFFSET) return { count: roots.size, exact: false };
   }
   return { count: roots.size, exact: true };
 }
@@ -410,7 +389,6 @@ function parseRecallExplanation(raw: unknown): MemoryRecallExplanation | null {
   if (!isObject(raw)
     || typeof raw.memory_id !== 'string'
     || !isOneOf(raw.kind, MEMORY_KINDS)
-    || !isOneOf(raw.scope, MEMORY_SCOPES)
     || !isOneOf(raw.source_type, SOURCE_TYPES)
     || typeof raw.version !== 'number'
     || !Number.isSafeInteger(raw.version)
@@ -430,7 +408,6 @@ function parseRecallExplanation(raw: unknown): MemoryRecallExplanation | null {
   return {
     memory_id: raw.memory_id,
     kind: raw.kind,
-    scope: raw.scope,
     source_type: raw.source_type,
     version: raw.version,
     source_session_id: raw.source_session_id,
