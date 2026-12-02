@@ -131,3 +131,180 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
   - 指派 owner / 跟踪票：
 - **状态**：<已准入 / 待补证据 / 已移出必需路径>
 ```
+
+---
+
+## 7. 既有红观测记录（**不是 flake 登记**）
+
+> 本节的条目**不构成准入**：它们是 F4 判为「基线同签名红」的观测，按 §2 第 1 条应走
+> 「既有红 waive + 开票」，而**开票不在执行器权限内**（#1500 任务书第 3 步：开票走双路票面审查）。
+> 放在这里只为把读数落盘、让协调员按 F1–F5 的形状接手；**不得**把本节读成「已登记 flake、
+> 可放上必需路径」。两条 spec 均**不在** PR 车道（`docs/agents/e2e_scope_map.tsv` 未收）。
+> **读数与探针落盘位置**：`~/1500-evidence/`（在协作机 home 下，**不入库**）—— 原始 JSON
+> `e2e-base-1500.json` / `1500-e2e-full2.json`、隔离复跑 `iso-1500.log` / `iso2.log`、
+> 探针 `1500-probe.log` + `1500-probe.spec.ts`（Probe A/B 各 6 次）、
+> 截图 `probe-smem-z.png`。正文提到的路径都指这个目录。
+
+### 7.1 `web/e2e/design-tokens.spec.ts:127`（焦点环宽度量到 3px）
+
+- **F1 名称 / 签名 / 触发命令 / 树**
+  - 名称：`design-tokens.spec.ts` → `#1364 截图：会话列表 + 顶栏（dark/light）` 的焦点环断言（`:127`）。
+  - 签名：`expect(ring.width).toBe('2px')` 实得 `"3px"`，同一次失败里 `outline-color` 与
+    `--focus-ring` 都正确（`[dark] focus ring = 3px solid rgb(154, 139, 255)`）；**非确定性**。
+  - 触发命令（`web/`）：`node node_modules/@playwright/test/cli.js test design-tokens.spec.ts --workers=2`
+  - 树：`a5250089f`（tree `5c8ca801`）与旧绿 nightly 树 `e9a259f7`（tree `8843b789`）。
+  - 读数：基线全量 2026-11-18T02:25Z 红 1 次；同树隔离复跑 6 次红 1 次
+    （`~/1500-evidence/iso2.log` 段 D：run 3 红，其余 6 passed）；旧树 `e9a259f7` 3 次复跑
+    **3 次全红**（`~/1500-evidence/iso-1500.log` 段 C）。
+- **根因（机械，不是猜测）**：`web/src/index.css:592–598` 的
+  `@media (prefers-reduced-motion: reduce)` 给 `*` 加 `transition-duration: 0.01ms !important`，
+  而 `transition-property` 初始值就是 `all` ⇒ `outline-width` / `outline-offset` / `outline-color`
+  从聚焦前的值开始过渡。页内 rAF 时间线（`~/1500-evidence/1500-probe.log` Probe A，6 次重放）：
+  **5/6 次首帧（t=4~21ms）读到 `w:"3px", off:"0px"`**（第 5 次首帧 t=19ms 已是 `2px/2px`）；
+  其中 **4 次**（第 1、2、4、6 次）首帧同帧挂着 `outline-*:running` 过渡，第 3 次首帧（t=4ms）
+  过渡尚未注册、第二帧（t≈23ms）才出现。**各次最迟在 t≈44ms 收敛到 `w:"2px", off:"2px"` 且
+  无过渡**（收敛帧：第 1/2/4/6 次为第二帧 t=33~41ms，第 3 次为第三帧 t=44ms，第 5 次首帧
+  t=19ms 即已收敛 —— 不是「第二帧起恒为 2px」）。
+  spec 在**首帧**取 `getComputedStyle` ⇒ 读到过渡起点。产品的稳态值确实是 2px
+  （`:focus-visible { outline: 2px solid var(--focus-ring) }`）。
+- **F2 同树隔离重跑**：tree `5c8ca801` 上 6 次里 5 次全绿（每次 6 passed）⇒ 有 ≥2 次全绿读数，
+  但**同签名在同树再现 2 次**（基线 + 第 3 次复跑）⇒ 按 §2 第 1 条**不得**登记为 flake。
+- **F3 零文件交集**：`git diff --name-only a5250089f..cc4cee6aa`（**钉住实测时点的分支 tip
+  `cc4cee6aa`**；此前写作「8 个文件」是 `2ad973f32` 时点的数）实查 **13 个文件**，逐名：
+  `.github/workflows/e2e-smoke.yml`、`docs/agents/e2e_scope_map.tsv`、
+  `docs/agents/verification.md`、`docs/flake-ledger.md`、`docs/gate/35643a797….json`、
+  `docs/gate/dfc8f9ffe….json`、`docs/gate/f453bfd71….json`、
+  `docs/review_ledger.d/t1500-e2e-scope-expansion-mechanical.tsv`、
+  `docs/review_ledger.d/t1500-r1-fix-mechanical.tsv`、
+  `docs/review_ledger.d/t1500-r1-pin-mechanical.tsv`、`scripts/e2e_scope.py`、`scripts/gate0.py`、
+  `tests/tooling/test_e2e_scope.py`。与 `web/e2e/design-tokens.spec.ts` 及
+  `web/src/index.css` **交集为空**。其后的收据提交只加 `docs/gate/*.json`，不改变零交集结论。
+- **F4 基线对照**：**同签名红**（旧树 3/3、当前树 2/7）⇒ 这是**既有红**，不是本分支引入。
+- **F5 处置（待协调员）**：未开票（执行器无开票授权）；该 spec 未进 PR 车道，故不阻塞任何 PR。
+  建议：修 spec 的采样时机（等 `transitionend` / `expect.poll` 到 2px），**不要**改断言值、
+  也不要动 `prefers-reduced-motion` 块（那是无障碍必需项）。
+
+### 7.2 `web/e2e/s-memories.spec.ts:309`（关掉命令面板后 `.palette-input` 仍在）
+
+- **F1 名称 / 签名 / 触发命令 / 树**
+  - 名称：`s-memories.spec.ts` → `focus: selecting an already open panel does not leak its opener to the next panel`（`:309`，失败断言在 `:328`）。
+  - 签名：`expect(page.locator('.palette-input')).toHaveCount(0)` 实得 **1**（命令面板没关）。
+  - 触发命令（`web/`）：`node node_modules/@playwright/test/cli.js test s-memories.spec.ts --workers=1 --project=chromium-1920`
+  - 树：`a5250089f`（tree `5c8ca801`）。
+  - 读数：整文件 3 次里红 2 次（每次 `29 passed / 1 failed`，`~/1500-evidence/iso-1500.log` 段 A）；
+    单用例 6 次里红 1 次（同文件段 B）；`~/1500-evidence/iso2.log` 段 E 单用例 6 次里红 1 次。
+    早期两次「整页卡住」探针（12 次里 4 次、14 次里第 2 次）**过程日志未落盘**，故只当过程观察；
+    可复现的机械证据是下面 Probe B 的 6 次重放。
+- **根因（机械，指向产品面）**：`.palette-content` 与 `.memory-panel` **同为 `position: fixed; z-index: 51`**，
+  且都是 Radix portal 追加到 `body`；记忆面板的 portal 更晚建立 ⇒ **记忆面板盖在命令面板上**。
+  页内实测（`~/1500-evidence/1500-probe.log` Probe B，6 次重放）：
+  `document.elementFromPoint(命令项中心)` **6/6 次**恒为 `DIV.project-dialog-head`（记忆面板头部）；
+  不加 `force` 的真实点击 **6/6 次被 2s 超时拦下**，此后 `.palette-input` 仍为 1（面板没关）。
+  spec 用 `page.locator('.palette-item').click({ force: true })` ⇒ 点击被派发给覆盖元素，
+  命令面板的 `onClick` 不触发、面板不关 —— 卡住与否取决于命中测试的时序竞争。
+- **F2/F4**：同签名同树再现（2/3 整文件）⇒ §2 第 1 条排除 flake；且基线树即红 ⇒ 既有红。
+- **F3 零文件交集**：同上（`a5250089f..cc4cee6aa` 的 13 个文件均与该 spec、与 `App.tsx` /
+  `CommandPalette.tsx` 零交集；其后的收据提交只加 `docs/gate/*.json`，不改变该结论）。
+- **F5 处置（以下为 #1706 修复前的历史记录）**：**按 #1500 任务书第 3 步「隔离证据指向真产品缺陷
+  ⇒ 停下报协调员、不许自己开票」处理**：未开票、未登记为 flake；该 spec 已从 PR 车道映射表排除
+  （见 §7.2 的 `e2e_scope_map.tsv` 说明）。
+  建议方向（留给协调员/后续票）：命令面板与记忆面板同时打开时的层级/互斥（打开面板时关闭面板，
+  或给命令面板更高层级），并去掉 spec 里的 `force: true`（它掩盖了「用户点不到」这一事实）。
+  > 上面这段记录了**当时的**处置与建议；其中「已从 PR 车道排除」「建议去掉 `force: true`」
+  > 两条在 #1706 之后都不成立，现状见下一条。
+- **2026-11-21 关闭（#1706）**
+  - **根因（两层）**：① DOM 顺序——`.palette-content` 与 `.memory-panel` 同为 fixed/51，Radix
+    portal 都 append 到 body，退出动画（`--dur-out` 150ms）未结束时重开使 `Presence` 复用旧节点
+    ⇒ 命令面板仍排在记忆面板之前；② Radix `DismissableLayer` 按**图层注册顺序**（插入序 Set）
+    判顶层 ⇒ 旧节点让记忆面板仍被视为顶层模态，把「点在命令面板里」判成 outside 而**关掉自己**。
+  - **修法**：`CommandPalette` 按打开周期重挂载（换 `Dialog.Root` key，节点重新 append、图层
+    重新入栈）；仅本组件的 Overlay/Content 加修饰类抬到 52/53（裸 `.palette-overlay` 被全仓
+    13+ 处 Dialog 共用，不动其数值——#203）。
+  - **`force: true` 已删除**（`s-memories.spec.ts` 的 `:309` 用例改为真实点击）。
+  - **`s-memories.spec.ts` 已进 PR 车道映射表**（`docs/agents/e2e_scope_map.tsv` 新增
+    `CommandPalette.tsx` 与 `s-memories.spec.ts` 两行，撤销排除项 e.）。
+  - **读数**：`:309` 单跑 **6/6** 通过；`s-memories.spec.ts` 两视口（chromium-1280 + 1920、
+    `--workers=2`）**40/40** 通过。
+  - **base 反向对照**（产品代码回退到 `d554cbf28`）：三条缺陷时序用例 **4/4 红**——
+    AC1① 命中 `DIV.project-dialog-head`、AC1② `.palette-input` 计数 1≠0、
+    AC1③ 与 AC4③ 面板被自关（`element(s) not found`）。
+    读数：`~/workspace/ticket-takeover-drafts/evidence-1706/spec-defect-timing-*.log`。
+
+---
+
+### 7.3 `tests/live_gate/test_live_gate_runner.py` 五条节点（teardown 卫生失败）
+
+- **F1 名称 / 签名 / 触发命令 / 树**
+  - 名称（五条，都在同一文件、同一 blob）：`test_stub_scenario_is_a_seam_and_forbids_pass`（A）、
+    `test_run_failure_keeps_running_the_remaining_attempts`（B）、
+    `test_three_passes_produce_pass_and_evidence_under_out_dir`（C）、
+    `test_injected_failure_caps_verdict_at_fail_and_keeps_other_attempts`（D）、
+    `test_host_paths_are_redacted_and_traces_still_validate`（E）。
+  - 签名：`attempts` 列表**某一次 attempt** 的判定为 FAIL 而期望 PASS ——
+    `At index <N> diff: <Verdict.FAIL: 'FAIL'> != <Verdict.PASS: 'PASS'>`（A/B/D），
+    或总判定 `assert <Verdict.FAIL: 'FAIL'> is <Verdict.PASS: 'PASS'>`（C，`:214`），
+    或 `assert ['sandbox_deleted'] in ([], ['worktree_clean'])`（E，`:502`）。`N` 实测 0/1/2 都出现过。
+    11 份红 run 里 7 份是同一次全量里多条节点同时红（最多 5 条），4 份只有 1 条；每个 run 只有一条 pytest 汇总行（不是重跑叠加）。
+  - 触发命令：CI 侧为 nightly `gate-nightly` 与 `gate1` 的 pytest-full + coverage 车道，以及 PR 侧
+    `coverage-ratchet`（`src/**` 改动时触发，非必需检查；同族红已两次：41536257217 attempt1、42674181715 attempt1）；
+    单文件隔离跑为 `cd <repo> && PYTHONPATH=src .venv/bin/python -m pytest tests/live_gate/test_live_gate_runner.py -q -p no:randomly`
+    （隔离跑通常全绿，19 用例通过；同目录 287 用例）。
+  - 树（失败树，`tests/live_gate/test_live_gate_runner.py` blob 全为 `16682dcb7b…`、
+    `evaluation/live_gate/runner.py` 全为 `46811a66bd…`、`evaluation/live_gate/workspace.py` 全为 `6f2bd6c0f3…`）：
+    `ae4b8de7c`（2026-10-26）、`2b04fa767`（2026-10-29..11-01）、`6734c369a`（11-03）、`b39f44ba9`（11-03..11-05）、
+    `2468e5af4`（11-08）、`fb6b37f4e`（11-09）、`69e33fe1b`（11-09..11-13）、`4ec0d9f7f`（11-14）、
+    `d554cbf28`（11-20）、`43ae25fb1`（11-22）。
+  - 读数落盘：`~/workspace/ticket-1656/junit/pytest-<run>.xml`（11 份红 run 里 10 份有 junit；40383559809 的 junit 已被 GitHub 过期，
+    改用 `junit/run-40383559809-excerpt.txt` 的 `--log` 原文）、`evidence/pytest-42565212662.xml`、
+    逐条核对在 `~/workspace/ticket-1656/evidence-check.md`（在协作机 home 下，**不入库**）。
+    ⚠ junit **不含** `system-out`（0 个 `<system-out` 元素），`board_projection` 的 traceback 只能从 `gh run view --log` 取。
+- **根因（部分机械、部分未 pin）**
+  - 机械部分（实读代码）：`evaluation/live_gate/runner.py:409` 的
+    `status=Verdict.PASS if (outcome.ok and not hygiene) else Verdict.FAIL`，`hygiene` 非空 ⇔
+    `workspace.teardown()` 后 `root.exists()` 仍为真（`workspace.py:102-122`）；
+    `_force_remove`（`workspace.py:65-91`）逐项吞 `OSError`，最后只以 `root.exists()` 为判据，
+    **没有任何「等后台写者结束」的步骤**；证据级 `deleted=all(...)`（`runner.py:593`）使任一次 attempt 的残留
+    直接翻掉整份证据，validator 因此报 `sandbox_deleted` FAIL（`validator.py:296-305`）。
+    替身场景 `run_failures=()` 时三次 `outcome.ok` 全 True，且失败行号落在 attempts 列表断言 / 总判定断言上
+    （只有 B 的 `stub.ran`（`:328`）在失败行（`:329`）之前；A `:273` / C `:217` / D `:246` 的 `stub.ran` 在失败断言之后，执行不到），
+    ⇒ 在本轮现场里，失败只来自「一次性临时根目录没删干净」。
+  - 候选写者：`src/agent_harness/session/session.py:988-1007` 的 `_defer_board_projection` 用
+    `loop.run_in_executor(None, …)` **fire-and-forget**（不 await、无 barrier）；
+    `board_projection.py:799` 的 `path.parent.is_dir()` 与 `:812` `mkstemp` 之间是 TOCTOU，
+    `:821` `os.replace` 在目录被删后抛 `FileNotFoundError`（现场：`-a3-` / `-a2-` 的 session 目录）。
+  - **未 pin**：具体是哪条线程/哪一步留下残留未证实；11 份红 run 里**有 4 份完全没有 sidecar 报错**
+    （41336038410 / 43646631860 / 45065210687 / 42565212662，后者四节点同红却零报错）
+    ⇒ sidecar 写者既不能排除、也不能单独确认为充分原因。`_STAT_POOL`（`store.py:222-233`）只做 `os.stat`、不写盘，
+    已机械排除。残留形态（tempfile 残留 vs 重建目录）亦未证实。
+  - 跟踪票：**#1713**（P2 bug 票，与本条目同批落，2026-11-28 已开票）。
+  - 频次（口径 C，11 份红 run）：A 6 / B 5 / C 5 / D 7 / E 6；本条目五条节点在 6 臂（#1648 的 A/B）之外另计。
+  - 本条是 **pytest 节点**，不是 e2e spec；§7 抬头「两条 spec 均不在 PR 车道」只描述 §7.1/§7.2。
+    本条节点确实在 PR 侧 `coverage-ratchet`（**非必需检查**）里跑，且已两次在该车道红
+    （run 41536257217 attempt1、42674181715 attempt1）。读数落盘位置也见本条目 F1，不适用抬头的 `~/1500-evidence/`。
+- **F2 同树隔离重跑 ≥2 次全绿**
+  - 历史上 #1648 轮在终态 HEAD、venv bin 前置 PATH 下隔离重跑 **≥10 轮全绿（每轮 287 passed）**
+    （`~/workspace/ticket-1648/logs/1648-phaseB-lgloop.log` 逐轮 `N/N: 287 passed`）；
+    本轮未重跑（任务书禁止跑全量/自研探针）。
+  - 注意：F2 只是「能复跑成绿」，**不能**用来否定 §2 第 1 条 —— 同树也有红读数。
+- **F3 零文件交集**
+  - `git diff --name-status` 与本条目五条节点相关提交无交集不适用（本条不是由某张 PR 引入的）；
+    可机械给出的等价证明是 blob 恒等：`tests/live_gate/test_live_gate_runner.py` 在全部失败树 + `origin/main`
+    都是 `16682dcb7b…`，`evaluation/live_gate/runner.py` 都是 `46811a66bd…`，`workspace.py` 都是 `6f2bd6c0f3…`
+    ⇒ 这些节点在整段观测窗口内**代码未变**，失败不是某个分支的 diff 引起的。
+- **F4 基线对照**
+  - 基线同签名红：**是**。C `:214` 在 `2b04fa767`（`#1643` 的 pre-fix base，2026-10-29）上就红
+    （run 41336038410，2026-11-01）；更早的红在 `ae4b8de7c`（2026-10-27，run 40383559809）。
+    `git merge-base --is-ancestor 5449a9e62 <该树>` 均为**非零** ⇒ `#1643` 的串行化改动当时尚未合入，
+    `board_projection` 的 `FileNotFoundError` 早于它存在。
+  - ⇒ `#1643` **不是引入者**（已 merged 2026-11-02），本条目**不阻塞** #1643。
+- **F5 处置**
+  - **§2 第 1 条命中**：同签名（C `:214`）**同树 `69e33fe1b` 上 3 次内再现 2 次**
+    （42716144174 / 42894620989），同树另有 2 次 live_gate 0 失败（43302998763 / 43501307727，
+    这两个 run 的 conclusion 仍是 failure，红在 `playwright e2e（Chromium）` job）。
+    ⇒ 按 §2 第 1 条**不得登记为 flake**；同签名累计：C 5 次 / A 6 次 / D 7 次 / B 5 次 / E 6 次（11 份红 run）
+    ⇒ 按 F5 应开票指派 owner。
+  - 本轮结论：**不登记为 flake、不移出必需路径**；按「既有红 + 真 bug」承接，P2 bug 票 **#1713** 跟踪根因。
+  - 用户裁决：2026-11-27 13:35 选**选项 1**（改按 flake 立案记录 + 同步开 P2 bug 票）；
+    按该裁决开票（本条目由 #1656 派工落地）。
+  - **该条不构成准入**：本节沿用 §7 开头的口径 —— 本节条目只把读数落盘、供协调员按 F1–F5 接手，
+    **不得**读成「已登记 flake、可放上必需路径」。

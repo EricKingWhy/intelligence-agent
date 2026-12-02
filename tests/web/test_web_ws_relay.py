@@ -21,6 +21,7 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 
 from tests.scripted_model import ScriptedModel
+from tests.web import _harness as harness
 
 
 class _OneTurnModel(ScriptedModel):
@@ -87,43 +88,17 @@ async def _start_server(tmp_path, monkeypatch, model_factory=None):
     """启动真实 uvicorn 服务器，返回 (server, serve_task, port, app)。
 
     app 供测试直接检查 RunManager 内部状态（subscribers 清理验证）。
-    """
-    import uvicorn
-
-    from agent_harness.config import Settings
-    from agent_harness.web.app import create_app
-
+    起服务统一走 `tests/web/_harness.py`（#1534）。"""
     if model_factory is None:
         model_factory = lambda config, **kw: _OneTurnModel()
-    monkeypatch.setattr(
-        "agent_harness.assembly.create_chat_model", model_factory
+    return await harness.start_test_server(
+        tmp_path, monkeypatch, model_factory=model_factory,
     )
-    app = create_app(Settings(
-        _env_file=None, workspace_dir=str(tmp_path),
-        model_api_key="sk-test", enable_cors=False,
-    ),
-    allow_testserver=True,
-    )
-    uv_config = uvicorn.Config(app, host="127.0.0.1", port=0,
-                               log_level="error", lifespan="on")
-    server = uvicorn.Server(uv_config)
-    serve_task = asyncio.create_task(server.serve())
-    for _ in range(100):
-        if server.started:
-            break
-        await asyncio.sleep(0.05)
-    assert server.started
-    port = server.servers[0].sockets[0].getsockname()[1]
-    return server, serve_task, port, app
 
 
 async def _shutdown(server, serve_task) -> None:
-    server.should_exit = True
-    serve_task.cancel()
-    try:
-        await serve_task
-    except asyncio.CancelledError:
-        pass
+    """薄 wrapper：拆服务统一走 `tests/web/_harness.py`（#1534）。"""
+    await harness.shutdown_test_server(server, serve_task)
 
 
 async def _create_session(port: int, task: str, cwd: str | None = None) -> str:
@@ -174,13 +149,35 @@ async def _start_run_get_session_id(port: int, task: str) -> str:
     raise AssertionError("首帧未带 session_id")
 
 
-async def _recv_until(ws, predicate, timeout: float = 8.0) -> list[dict]:
-    """持续收 WS 文本帧直到 predicate(累计帧列表) 为真或超时。"""
+async def _recv_until(
+    ws,
+    predicate,
+    timeout: float = 8.0,
+    *,
+    partial_ok: bool = False,
+) -> list[dict]:
+    """持续收 WS 文本帧直到 ``predicate(累计帧列表)`` 为真；超时**默认失败**。
+
+    #1514（原 #1514 验收框 ①）：超时后吞掉 ``TimeoutError`` 返回半截帧，等于把
+    "等待失败"伪装成"收齐了"，调用方拿到空列表还以为链路正常——失败点无法归因。
+    所以默认超时抛 ``AssertionError``，并报出**等待点**（predicate 源码）、已收帧数
+    和已收帧类型。
+
+    两处例外照旧保留（`partial_ok=True` 显式声明）：
+    - 用短窗口断言"**没有**帧"（截断后不得再推、退订后不得再收）——那里"超时"
+      正是期望结果，不是失败；
+    - 任何确实要靠"收满 N 秒再说"的判据，调用方自己写清楚。
+
+    单次 ``receive_text`` 自带 ``timeout``（httpx2 的签名），外层 ``wait_for`` 只是
+    兜底：两者都给界，才不会出现"外层算着 8s、单次 receive 却永不返回"。
+    """
+    import inspect
+
     frames: list[dict] = []
 
     async def _drain() -> None:
         while True:
-            raw = await ws.receive_text()
+            raw = await ws.receive_text(timeout=timeout)
             frames.append(json.loads(raw))
             if predicate(frames):
                 return
@@ -188,7 +185,16 @@ async def _recv_until(ws, predicate, timeout: float = 8.0) -> list[dict]:
     try:
         await asyncio.wait_for(_drain(), timeout=timeout)
     except TimeoutError:
-        pass
+        if not partial_ok:
+            try:
+                where = inspect.getsource(predicate).strip().splitlines()[0]
+            except (OSError, TypeError):  # pragma: no cover - C 层 lambda 等
+                where = repr(predicate)
+            raise AssertionError(
+                f"等 WS 帧超时（{timeout:g}s）：predicate 始终不成立"
+                f"（等待点：{where}；已收 {len(frames)} 帧，"
+                f"类型 {[f.get('type') for f in frames]}）"
+            ) from None
     return frames
 
 
@@ -863,9 +869,11 @@ async def test_ws_truncation_on_active_run_leaves_no_subscriber(tmp_path, monkey
                 "超限分支不得留下订阅者——客户端会断开去重建，没人消费这些队列"
 
             # 旁证（用户可见后果）：这条连接上不该再有 event 帧——relay 没起。
+            # 这里"超时"就是期望结果 ⇒ 显式 opt-in 要半截帧。
             after = await _recv_until(
                 ws, lambda fs: any(f.get("type") == "event" for f in fs),
                 timeout=0.5,
+                partial_ok=True,
             )
             assert not [f for f in after if f.get("type") == "event"], \
                 "截断后不得继续推增量事件（客户端已去重建）"

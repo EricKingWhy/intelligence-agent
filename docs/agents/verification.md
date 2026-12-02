@@ -76,6 +76,8 @@ python scripts/gate0.py          # 或让 .githooks/pre-push 自动跑
   失败签名；CI 的检出里没有那两棵树 ⇒ 只有建过安装包的机器会踩到。
   判据：`tests/tooling/test_pytest_root_scope.py`（#856）。
 
+**历史 Gate 收据对象前置（#1517）**：完整克隆仍可能缺少未被分支或标签引用的历史提交。运行 `python scripts/fetch_gate_receipts.py` 从 `origin` 获取缺失对象并保留到 `refs/gate-evidence/`；失败时按错误中的 SHA 检查远端和访问权限，不能跳过收据校验。运行 `pytest tests/test_1353_ac11_gate_evidence.py` 仍须核对每张收据的真实 tree 和唯一批准的历史例外。离线交接先执行该脚本，再用 `git bundle create evidence.bundle --all` 打包所有引用；接收端先克隆 bundle，在克隆出的仓库内执行 `git bundle verify <bundle 的绝对路径>`，然后执行 `git fetch origin 'refs/gate-evidence/*:refs/gate-evidence/*'` 导入证据引用，再运行原测试；否则克隆未保留的对象可能被 Git 垃圾回收。远端已无法提供的对象仍需从有该对象的可信仓库获取，不能视为有效证据。
+
 ### ③ 后端全量（本机沙箱绕行）
 
 - 命令：`./scripts/run_tests_clean.sh [target]`
@@ -116,13 +118,14 @@ python scripts/gate0.py          # 或让 .githooks/pre-push 自动跑
 - 期望证据：退出 0、无输出。**验证规则本身有效**：往任一 CSS 塞 `#123456` 必须退出 2（否则
   规则可能被写成 no-op，全仓仍绿）。
 
-### ⑦ 机械守卫（生成物同步 + 验证映射 + 索引可执行位）
+### ⑦ 机械守卫（生成物同步 + 验证映射 + 索引可执行位 + 收据锚点 + e2e 选测）
 
 - 命令：`PYTHONUTF8=1 PYTHONPATH= .venv/Scripts/python.exe -m pytest
   tests/test_event_types_generated.py tests/test_event_vocabulary_generated.py
   tests/test_verification_map.py tests/test_exec_bit_matches_shebang.py
+  tests/tooling/test_gate0_bootstrap_anchor.py tests/tooling/test_e2e_scope.py
   -q -p no:randomly -p no:cacheprovider`
-- 守卫对象（三类；**清单的唯一真值是 `scripts/gate0.py::GUARD_TESTS`**；「（N 文件）」这个计数
+- 守卫对象（五类；**清单的唯一真值是 `scripts/gate0.py::GUARD_TESTS`**；「（N 文件）」这个计数
   在车道描述与本文两侧都有，由 `tests/test_exec_bit_matches_shebang.py` 一处断言对账 ⇒ 改一处
   忘另一处会红）：
   1. **生成物同步**：`src/agent_harness/session/event.py`（词汇**唯一真值**）→ 生成物
@@ -131,7 +134,7 @@ python scripts/gate0.py          # 或让 .githooks/pre-push 自动跑
      tui 包内以满足 `rootDir: "."`）与 `docs/EVENT_VOCABULARY.md`
      （`scripts/gen_event_vocabulary.py`）。
   2. **验证映射**：见 §2 ⑭。
-  3. **索引可执行位 ⇔ shebang**（P0-2）—— **本条是这四文件里机制叙述的权威处**，判据
+  3. **索引可执行位 ⇔ shebang**（P0-2）—— **本条是这六文件里机制叙述的权威处**，判据
      `scripts/check_exec_bit.py`（判据脚本与用例只写操作约束 + 指回本处）：
      - **它补的是 `ruff` 的 `EXE001`**（`Shebang is present but file is not executable`）：那条
        规则只在 Unix 生效，而本仓 `core.filemode=false` ⇒ 本地 `ruff check .` **看不见**
@@ -165,6 +168,22 @@ python scripts/gate0.py          # 或让 .githooks/pre-push 自动跑
        **解除条件**：要把 `guards` 升进「每行必列」集合（现为 `diff-check` + `coverage`，见
        `verification.map.tsv` 表头）需一并改整张映射表 + `tests/test_verification_map.py`
        的必列断言 + 本节 —— 那是「哪些车道无条件恒跑」的**规格级**选择，**未获批不做**。
+  4. **收据锚点**（#1662）：`_RECEIPT_BOOTSTRAP_SHA` 必须解析得出、是 HEAD 的祖先，且**每一棵
+     带着这个常量的树都拿得到该锚点**（常量与锚点一起传播）。理由：`receipt_present_check` 把
+     `merge-base --is-ancestor <bootstrap> <c>` 失败一律读作「早于锚点 ⇒ 范围外」，锚点若不在某
+     棵树的历史里，那棵树范围内**全部**提交都被机械豁免——判据看着还在、实际被挖空。第 3 条断言
+     同时是「锚须落在**共享**历史里」的一般形式：锚点随合并进 `origin/main` 后，origin/main 与
+     从它切出的分支都带该常量 ⇒ 自动被要求「锚点是它们的祖先」；合并前锚点按 #1662 裁决 A 是
+     分支私有的，故不另写只认 origin/main 的断言（那在合并前必然红）。
+     变异（按断言身份记，不引行号）：常量改成可解析但非祖先的 sha（`2b04fa767…`）⇒ 第 2 条**且**
+     第 3 条红（未提交时第 2 条红 + 「没有任何树含锚点」前置红）；拼成仓里不存在的 sha（`…dda8a`）
+     ⇒ 第 1 条**且**第 3 条红（未提交时连带同一前置红；第 2 条在该用例里不会被求值）；唯一单条红
+     是「另造一个带常量、无锚点的**非 HEAD** ref」⇒ 第 3 条单独红（offenders 指名该 ref，第 2 条
+     仍绿）。实测明细见 `tests/tooling/test_gate0_bootstrap_anchor.py` 模块 docstring。
+  5. **PR e2e 选测**（#1500）：`scripts/e2e_scope.py` 的选测口径与 `e2e-smoke.yml` 的接线。守
+     「常驻 14 支不因相关性算法消失（`ALWAYS` 行）」「`web/src/**` 的未映射**非测试**文件
+     fail-closed（退出 2、不打印 `SPECS:`）；其余未映射 `web/**` 只 warning + 常驻 14」「表里
+     点名的 spec 都在盘上」「workflow 不写死 spec 且保留 `paths-ignore: ['docs/**']`」。
 - **同一车道另含 `receipt-present` 收据在场子检查**（issue #1338 改动 3）：guards 全绿后，对本 PR
   `merge-base(origin/main,HEAD)..HEAD` 的每笔非纯 docs / 非纯收据落盘提交，要求 HEAD 树里有可用 `docs/gate/<被测树 sha>.json`（§8.1 传递亦可）；首周 warn-only。
   读失败日志**别只 grep `missing receipt`**：warn-only（首周宽限）期该子检查的违规行带
@@ -179,8 +198,9 @@ python scripts/gate0.py          # 或让 .githooks/pre-push 自动跑
   tail 之前被回滚掉，净效果不在被测树内 —— ④ 认的是**提交图关系**，不是**内容包含**。
   ⚠ fail-closed 边界：`t..HEAD` **逐笔**判，任一笔含代码（哪怕是"加了又删"）⇒ ④ 对该 `t` 不成立；
   空提交同样不成立（该 `t` 的 ④ 整体失效，不是"多跑一次全量"）。
-- 期望证据：`6 passed`（生成物 2 文件）+ `22 passed`（验证映射守卫，见 §2 ⑭）+
-  `12 passed`（索引可执行位守卫）= **`40 passed`（4 文件）**。
+- 期望证据：`7 passed`（生成物 2 文件）+ `22 passed`（验证映射守卫，见 §2 ⑭）+
+  `12 passed`（索引可执行位守卫）+ `2 passed`（收据锚点守卫，2026-11-01 #1662 实测）+
+  `15 passed`（e2e 选测守卫，#1500） = **`58 passed`（6 文件）**。
 - 实测（2026-09-27，本机）：4 文件 38 例；索引可执行位守卫自带的**两次真子进程**跑 CLI 是
   该文件的主要成本（`--durations` 实测：`test_cli_refuses_an_unmerged_index` 要真造一次
   三方冲突 ⇒ **9.98s**，是本车道最大单项；次之 `test_cli_flags_the_incident_shape_in_a_real_repo`
@@ -531,3 +551,117 @@ F1–F5 补齐证据）。
 的隔离要求）。⇒ 本票的 Gate-0 读数只覆盖 `diff-check` / `ruff` / `guards` / `coverage` 四条，
 `oxlint` / `tsc` **如实标注 blocked（本机无 `web/node_modules`）**，由协调员在云端沙箱补跑
 （`docs/agents/verification.md` §5 的沙箱说明）。本节只记这一次的事实，不改任何门禁口径。
+
+---
+
+## 7. 单测超时（#1514，并入 #1515）
+
+**机制**：不装 `pytest-timeout`（票面禁自动新增依赖；已查未装）。用 stdlib
+看门狗：`tests/conftest.py::pytest_runtest_protocol` 包住 setup+call+teardown，
+每用例起一个 `threading.Timer`；到点写 nodeid + 全线程栈（`faulthandler`）
+到真实 stderr fd（`os.dup` 的副本，因 pytest 做 fd 级 capture），然后
+`os._exit(1)`。语义 = `pytest-timeout` 的 `thread` 方法：**超时终止整个进程，
+teardown 可能不跑，后续用例不继续**；换来的是“退出码可靠非零 + 立即归因”。
+不要把这条理解成“超时后 suite 照常继续”——那是 `signal` 方法的语义，
+本机制不承诺。
+
+**平台适配（#1515 AC1）**：`signal` 方法依赖 `signal.setitimer` + `SIGALRM`，
+二者在 Windows 上**不存在**（Python 文档：`SIGALRM` 仅 Unix）⇒ 要在 Windows
+开发者机上同样生效，只能选 **Timer 线程**法（本机制），这是选型的硬约束，
+不是风格偏好。代价是超时点只能终止整个进程（见上段），无法像 signal 法那样
+只打断当前用例。
+
+Windows 可复跑命令（PowerShell，仓库根；`.venv\Scripts\python.exe`）：
+`$env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py -q -p no:randomly --basetemp=$env:TEMP\pptt`
+期望 **14 passed**（`tests/test_per_test_timeout.py` 13 + `tests/test_pytest_deadline.py` 1；Linux 实测，Windows 未取证）；超时归因探针在输出里给出 `[test-timeout] <nodeid> 超过 Ns 未返回（reason）`。
+**读数状态：无 Windows 落盘读数**——本仓 Windows 作业（`mm08-windows-verify.yml`
+等）不跑后端 pytest，该命令只有在 Windows 机上手工执行才能取证。
+
+**不可共存**：本机制名义上复用 pytest-timeout 的 ini/marker 名（`test_timeout`），
+二者不可共存——`parser.addini` 重复注册是静默覆盖、无告警；装 pytest-timeout
+前须先移除本机制。
+
+**孤儿子进程（#1702，登记制）**：`os._exit` 不跑 teardown，所以超时点必须在
+退出前自己收拾已登记的外部子进程，不能指望 teardown 或 CI job 兜底。机制在
+`tests/conftest.py`：`_SubprocessTable` + `track_subprocess` 夹具 + `_abort` 里的
+终止调用。边界与数值如下。
+
+- **只管已登记项**：注册表只记测试代码显式登记过的 `Popen`；未登记进程一律不碰，
+  也不做进程树扫描。这是刻意的范围收敛，不是遗漏。
+- **spawn 前置契约**：POSIX 上子进程必须 `start_new_session=True` 启动（自成会话 /
+  进程组）。登记时读 `os.getpgid(pid)`；若它等于 pytest 自身的组（`os.getpgid(0)`），
+  **拒绝登记**并往真实 stderr fd 写一条 `[test-subprocess] 拒绝登记 …` 告警——
+  对同组 pid 做 `killpg` 会把 runner 自己一起杀掉。既有反例
+  `tests/host_service/test_serve_subprocess.py::_spawn_serve`（不带 `start_new_session`）
+  因此**不能**登记，仍走它自己的 `_terminate`。
+- **登记表生命周期**：`pytest_runtest_protocol` 进入时换新表，正常结束（含失败、
+  skip）只清空不终止。跨用例不串扰：前一用例的登记项不会活到后一用例的 abort。
+- **终止语义**：POSIX 先 `killpg(pgid, SIGTERM)`，宽限 **2.0s**（轮询 `poll()`），
+  宽限后**不以 leader 是否存活为条件**——只要 `killpg(pgid, 0)` 探测到组内还有成员
+  （忽略 SIGTERM 的后代常见于此）就补 `killpg(pgid, SIGKILL)`，再等 **1.0s** 回收；
+  按组收，所以**同一进程组内的后代一并终止**。Windows 走 `taskkill /T /F /PID`
+  （`subprocess.run`，timeout 取 `min(10, 剩余预算)`），rc≠0 且进程仍存活、或抛
+  `OSError`/超时，都记 `[test-subprocess]` 日志并回退 `process.kill()`，随后同样等
+  `min(1.0s, 剩余预算)` 回收。
+- **有界与 best-effort**：整张表的总预算是 **5.0s**，到点放弃剩余条目并记日志；
+  单条内的每次等待都按剩余预算截断，所以 Windows 分支也不会单条突破总预算。任何
+  `ProcessLookupError` / `PermissionError` / 超时都只往真实 stderr fd 写一条
+  `[test-subprocess]` 日志（带 nodeid 与失败原因），继续处理下一个，绝不抛出，
+  也绝不阻止 `finally` 里的 `os._exit(1)`。已退出 / 查无此进程视为成功。
+  登记侧同样可归因：pid 非法、进程已退出、读进程组失败、与 pytest 同组，四种拒绝
+  各写一条 `[test-subprocess] 拒绝登记 …`。
+- **顺序**（AC1）：写 nodeid + `faulthandler` 全线程栈 → 终止登记表内全部子进程 →
+  `finally: os._exit(1)`。
+- **不承诺**：`setsid` 另起会话、脱离进程组的后代（#549 SB-02 的 killpg 盲区）不在
+  本机制承诺内；根治需要 cgroup / namespace，另票评估。xdist 下每个 worker 进程
+  有自己的注册表，语义不变。
+- **与 #1534 的分工**：#1534 只做 fixture 自身的 teardown 回收（正常返回 / 启动失败 /
+  端口占用路径）；超时触发后 watchdog abort 路径的回收归 #1702，即本节。
+
+回归锁：`tests/test_per_test_timeout_subprocess.py`（孤儿终止、同组后代、忽略 SIGTERM
+的后代、注册/注销、重复终止幂等、未登记不受影响、跨用例不串扰、正常结束只清表不杀、
+并发登记/注销、同组
+拒绝登记），全部
+走父进程 harness——触发超时的进程已被 `os._exit(1)` 打死，进程内断言没有意义。
+
+Windows 手工复跑（PowerShell，仓库根；`.venv\Scripts\python.exe`）：
+`$env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py tests\test_per_test_timeout_subprocess.py -q -p no:randomly --basetemp=$env:TEMP\pptt`
+期望 `13 + 1 + 10 = 24 passed`。其中「同组后代」「忽略 SIGTERM 的后代」「拒绝登记」
+三条用例带 `sys.platform == "win32"` 早退（Windows 无 POSIX 进程组语义）；Windows
+侧的终止主路径是 `taskkill /T /F`，需真机取证后才能把本节从「未取证」改成实测。
+**读数状态：无 Windows 落盘读数**。
+
+**默认值**：`pyproject.toml` `[tool.pytest.ini_options]` 里 `test_timeout = "300"`。
+实测依据（2026-11-07，Gate-1 与 Windows venv；2026-11-09 补本机 Linux 读数）：
+- Gate-1 run `42253777049` 的 JUnit 报告覆盖 10,018 个测试；最长单条 91.12s，次长 26.16s。
+- **本机 Linux 慢盘同一用例实测 427–556s（3 次有落盘日志，2026-11-09/11-14，
+  `--durations=1`）：426.93s / 468.36s / 555.78s** ⇒ 默认 300s 在慢盘上**会误杀**该用例，
+  600s 例外确有必要；但按最慢的 555.78s 算余量只有约 **1.08×**（按 426.93s 算约 1.4×）——
+  **600s 在慢盘上只是勉强够用**，没有安全余量，再慢就会触发看门狗整场终止。
+  只引用有日志的读数：此前的 409.31s / 418.11s 无落盘日志，已删。
+- Windows 上 295.12s 为**单机手测读数、无落盘日志**（`grep -rn 295.12` 只命中散文），
+  600s 相对它是约 2 倍余量。
+- 默认 300s 约为 Gate-1 最长单条的 3.3 倍（CI 机器口径；不要把它当成所有机器都成立）。
+复跑命令（重测耗时）：`pytest --durations=10`（全量）或
+`pytest tests/workspace/test_workspace_index.py --durations=5`。
+
+**例外**：逐用例放宽使用 `@pytest.mark.test_timeout(seconds, reason=...)`。`seconds` 必须是正有限数，`reason` 必须非空；不允许用 `0` 或无穷值关闭看门狗。
+**ini 键同样被拒**：`-o test_timeout=0` / `inf`（及 `nan`、负数）在收集期报
+`UsageError: … test_timeout 必须是正有限数`，rc=4，**整个 session 收集失败**而不是单条失败——
+这是对旧语义（`0 = 不设上限`）的有意反转（向后不兼容，已登记于 PR 的 Merge Danger）。
+非数字（如 `-o test_timeout=abc`）报「秒数必须是数字」。两条都有探针锁住
+（`tests/test_per_test_timeout.py::test_ini_zero_or_inf_cannot_disable_the_watchdog` 等）。
+**反选 / 跳过不豁免**：`_effective_timeout` 在 `pytest_collection_modifyitems` 里对**全部**
+已收集条目预校验，因此 `-m "not integration"` 反选的条目若 marker 写坏照样 rc=4
+（fail-closed：marker 写错就是代码缺陷）。回归锁：
+`tests/test_per_test_timeout.py::test_bad_marker_is_rejected_even_when_deselected`。
+`@pytest.mark.skip` 的条目仍会被 `pytest_runtest_protocol` 求值（skip 在 setup 期发生），
+故没有单独的收集期探针。
+正常慢用例（fsync 密集、Windows、真实容器）按基线加理由放宽，**不为过门削弱
+持久化断言**；不得批量放宽。
+当前 `tests/workspace/test_workspace_index.py::TestHeaderReader::test_does_not_read_event_bodies` 使用 600s 例外：
+本机 Linux 慢盘 426.93s（2026-11-09 实测）、Gate-1 Linux 91.12s、Windows 手测 295.12s（无落盘），理由写在 marker 中。新增例外时同步更新本节。
+
+**与 CI job 30 分钟上限的区别**：job 上限只保证“整套最终会结束”，挂死的
+单测要等 30 分钟才收场且无法归因到 nodeid。单测超时把归因点提前到具体
+nodeid（超时点即打印 nodeid + 全线程栈），不等 job 上限。

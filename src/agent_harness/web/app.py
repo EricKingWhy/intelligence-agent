@@ -107,6 +107,7 @@ from agent_harness.sandbox import (
     default_backend_for_platform,
     probe_all_capabilities,
 )
+from agent_harness.sandbox.docker import SandboxHardeningError
 from agent_harness.session import JsonlSessionStore, SessionEvent
 from agent_harness.session.board_projection import get_board_projection_store
 from agent_harness.session.cwd import session_cwd
@@ -184,6 +185,7 @@ from agent_harness.web.domain_errors import (
     MEMORY_REASON_CODE_HEADER,
     http_error,
     model_http_error,
+    sandbox_hardening_http_error,
     sandbox_unavailable_http_error,
     storage_http_error,
     storage_http_status,
@@ -646,8 +648,8 @@ class CreateSessionRequest(_AmendValueValidators):
     # 显式 auto_approve=true 仍走 auto-approve（向后兼容）。
     auto_approve: bool = False
     # #363 / W-19：显式选择的 sandbox 后端（"local" | "docker"）；None ⇒ 部署默认
-    # （按平台：Windows ⇒ docker，否则 local，见 `create_app` 的
-    # `default_backend_for_platform()`）。未知值 → 422（字段校验器响亮拒绝）。
+    # （`AppState.__init__` 注入的 `default_backend_for_platform()`，自 #1644 起
+    # 恒为 local，含 Windows）。未知值 → 422（字段校验器响亮拒绝）。
     # docker 不可用 → 409 SandboxUnavailableError（结构化诊断，绝不静默降级）。
     sandbox_backend: str | None = None
     # amend contract fields（Phase 5 staged → RUNTIME 子批次全部消费：reasoning_effort
@@ -1388,10 +1390,11 @@ class AppState:
         self.delegation_tree_ledger = SqliteDelegationTreeLedger(self.harness_db)
         self.workspace_registry = WorkspaceRegistry(
             root=Path(settings.workspace_dir),
-            # #1048 AC1：部署默认按平台解析——受影响（Windows/NTFS）平台默认
-            # docker（不可用即 409 fail-closed，绝不回落 local/PSEC）；其余平台
-            # 默认 local（无 NTFS hard link 对象身份问题）。显式 `sandbox_backend`
-            # 仍优先于本默认（registry 的「显式 > 部署默认」）。
+            # #1644（2026-10-28 用户裁决）：部署默认恒 local（含 Windows）——
+            # 没有 docker 的安装（打包安装器不带 docker wheel）也能建会话。
+            # #1048 的 NTFS 硬链接边界事实不变，风险由用户明示接受（ADR-0054
+            # 2026-10-28 补注）。docker 为显式可选：显式 `sandbox_backend="docker"`
+            # 仍优先于本默认，不可用即 409 fail-closed（registry 的「显式 > 部署默认」）。
             backend=default_backend_for_platform(),
         )
         # WS-2 / ADR-0025：项目实体 + 有序会话账本（同 harness.db 的另 5 张表）。
@@ -1749,12 +1752,17 @@ def _registered_tool_names_provider(
     / workspace_registry——否则会在归属对账之前对 workspace `mkdir`。
     存为 `AppState.registered_tool_names` 成员——`session_service()` 与其他
     collaborator 一样**原样搬入**领域层。CLI 侧复用同一容器，两条入口同一判据。
+
+    注册集合使用完整根工具口径 `(True, True)`（Issue #1503 Q2 A），理由与票面验收
+    见 Issue #1503。注册名必须覆盖任一入口 validator 接受的根工具，避免清理合法 ceiling。
     """
 
     async def _names(session_id: str) -> frozenset[str]:
         _, wiring = await get_wiring()
         return root_registry_tool_names(
             settings, wiring, session_id=session_id, session_store=store,
+            include_constraint_tools=True,
+            include_constraint_resolution_tool=True,
         )
 
     return _names
@@ -2741,6 +2749,20 @@ def create_app(
     # 此处将其接入全局异常处理，使所有写磁盘的 API 路径（会话创建、事件落盘、
     # artifact 写入等）都能返回明确的 503 而非泛化的 500。未识别的 OSError /
     # sqlite3.Error 交还通用 500 处理（不洗成 4xx/5xx 的误报）。
+    # #1647：沙箱降权失败的全局出口。注意这里**必须**留服务端日志：它替换掉的是
+    # `_unhandled_exception_to_json` 那条 ERROR + 完整 traceback 的通道，而 `str(exc)`
+    # 里装着运维最需要的那串东西（`卷 agent-harness-X 属主迁移失败（exit=96）：
+    # MIGRATE_FATAL rollback failed`）。`model/failure.py` 对用户承诺「完整原始信息见
+    # 后端日志」，handler 不记日志就等于这条承诺对这一类异常失效。
+    # 日志面与响应面严格分开：原文只进日志，响应体仍是下面这四字段合成体。
+    @app.exception_handler(SandboxHardeningError)
+    async def _sandbox_hardening_error(request: Any, exc: SandboxHardeningError):
+        logging.getLogger("agent_harness.web").exception(
+            "沙箱降权失败（reason=%s）：%s %s", exc.reason, request.method, request.url.path
+        )
+        error = sandbox_hardening_http_error(exc)
+        return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+
     @app.exception_handler(OSError)
     async def _oserror_to_storage_status(request: Any, exc: OSError):
         status = storage_http_status(exc)
@@ -3846,6 +3868,7 @@ def create_app(
         陈旧键，**不动**消耗事实表 `tool_calls_by_tool` / `tool_attempts_by_tool`，
         也**不落** typed SessionEvent（预算变更本就不进会话真相，不变量 #16/#22）；清除
         痕迹只落一条 `session_budget_events(kind="tool_limits_purged")` 审计并 bump version。
+        根 registry 的工具集合按 Issue #1503 Q2 A 覆盖 Web 根工具，避免清理合法名称的 ceiling。
 
         可选 query `?tool=<name>` 收窄到单名（对应 CLI `--tool`）：服务端仍按根 registry
         权威判 stale，点名**正常注册名 / 从未存在名**都是安全 no-op，只有点名**确实陈旧**
