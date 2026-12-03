@@ -441,7 +441,7 @@ async def _run(env: Env, invoker, *, job: MemoryFormationJob | None = None, **kw
 
 
 async def _active(env: Env) -> list:
-    return await env.store.list_active(limit=50)
+    return await env.store.active_records()
 
 
 # --------------------------------------------------------------------------------------
@@ -1359,7 +1359,7 @@ async def test_project_fact_is_written_without_any_routing_context_in_the_prompt
     assert all("project-x" not in json.dumps(call.payload, ensure_ascii=False)
                for call in invoker.calls)
     assert all("trusted_context" not in call.payload for call in invoker.calls)
-    project_memories = await env.store.list_active(limit=10)
+    project_memories = await env.store.active_records()
     assert [record.content for record in project_memories] == ["项目使用 pnpm 安装依赖"]
 
 
@@ -1388,7 +1388,7 @@ async def test_candidate_carrying_a_retired_scope_field_never_reaches_adjudicati
     assert [call.stage for call in invoker.calls] == [
         MemoryModelStage.FORMATION, MemoryModelStage.FORMATION,
     ]
-    assert await env.store.list_active(limit=10) == []
+    assert await env.store.active_records() == []
 
 
 @pytest.mark.asyncio
@@ -1430,7 +1430,7 @@ async def test_adjudication_cannot_change_candidate_classification(
         if name == "schema" and data.get("schema_valid") is False
     )
     assert schema_failure["reason_code"] == "adjudication_classification_mismatch"
-    assert await env.store.list_active(limit=10) == []
+    assert await env.store.active_records() == []
 
 
 @pytest.mark.asyncio
@@ -1456,7 +1456,7 @@ async def test_adjudication_cannot_reintroduce_the_retired_scope_field(env: Env)
     assert result is not None and result.stage is MemoryJobStage.DEGRADED
     assert result.reason == DegradedReason.INVALID_MODEL_OUTPUT.value
     assert result.written == ()
-    assert await env.store.list_active(limit=10) == []
+    assert await env.store.active_records() == []
 
 
 # --------------------------------------------------------------------------------------

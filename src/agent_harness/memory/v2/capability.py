@@ -596,9 +596,6 @@ class MemoryV2Service:
                 return record
         return None
 
-    async def current_ids(self) -> set[str]:
-        return {record.id for record in await self.current_records()}
-
     async def list_records(
         self, *, query: str | None = None,
         kind: MemoryKind | None = None, status: MemoryStatus | None = None,
@@ -616,8 +613,7 @@ class MemoryV2Service:
         else:
             # 历史查询（superseded / invalidated）：那些行本来就不是当前事实，
             # 只能从派生历史层取，且**不用**与文件求交。
-            candidates = await self._store.list_records(
-                status=status, limit=1_000_000, offset=0)
+            candidates = await self._store.list_records(status=status, limit=None)
         if kind is not None:
             candidates = [record for record in candidates if record.kind is kind]
         if query:

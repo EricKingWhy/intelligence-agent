@@ -97,7 +97,7 @@ def test_reproject_entry_drains_duplicates_and_restores_the_unique_index(
 async def _active_contents(db_path: Path) -> list[str]:
     return [
         record.content
-        for record in await SqliteMemoryV2Store(db_path).list_active(limit=10)
+        for record in await SqliteMemoryV2Store(db_path).active_records()
     ]
 
 

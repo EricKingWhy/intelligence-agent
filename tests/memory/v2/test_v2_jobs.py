@@ -439,8 +439,7 @@ async def test_commit_with_outcome_rolls_back_the_work_when_it_raises(tmp_path) 
             job_id=claimed.job_id, worker_id="w1", outcome=MemoryJobOutcome.COMMITTED,
             work=work)
 
-    assert await records.list_active(
-        limit=10) == []
+    assert await records.active_records() == []
     after = await jobs.get(claimed.job_id)
     assert after.stage is not MemoryJobStage.COMPLETED
     assert after.outcome is None and after.reason is None
@@ -466,8 +465,7 @@ async def test_commit_with_outcome_rolls_back_when_before_commit_raises(tmp_path
             work=work, before_commit=before_commit)
 
     assert published, "发布必须发生在事务提交前，且看得到 work 的返回值"
-    assert await records.list_active(
-        limit=10) == []
+    assert await records.active_records() == []
     after = await jobs.get(claimed.job_id)
     assert after.stage is not MemoryJobStage.COMPLETED
     assert after.outcome is None and after.reason is None

@@ -171,7 +171,7 @@ async def test_at_most_one_active_version_per_logical_memory(
     second = await store.update(first.id, make_draft(content="v2"))
     third = await store.update(second.id, make_draft(content="v3"))
 
-    actives = await store.list_active(limit=50)
+    actives = await store.active_records()
 
     assert [record.id for record in actives] == [third.id]
 
@@ -252,7 +252,7 @@ async def test_invalidate_removes_from_active_but_keeps_history(
 
     assert invalidated.status is MemoryStatus.INVALIDATED
     assert invalidated.invalidated_at is not None
-    assert await store.list_active(limit=50) == []
+    assert await store.active_records() == []
     assert (await store.get(created.id)).content == "后来不再成立"
 
 
@@ -277,10 +277,10 @@ async def test_automatic_evidence_cannot_invalidate_a_user_edited_memory(
 
 
 @pytest.mark.asyncio
-async def test_list_active_returns_every_active_record_without_routing_filters(
+async def test_active_records_returns_every_active_row_without_routing_filters(
     store: SqliteMemoryV2Store,
 ) -> None:
-    """#1495：`list_active` 是纯派生态投影，不再按归属过滤。
+    """#1495：store 的 active 读面是纯派生态投影，不再按归属过滤。
 
     是不是**当前事实**由 `MemoryV2Service.current_records` 对着两个内容文件判定；
     把归属过滤留在 store 会让"库里有、文件里没有"的旧行继续冒充当前。
@@ -288,20 +288,20 @@ async def test_list_active_returns_every_active_record_without_routing_filters(
     first = await store.create(make_draft(content="全局偏好"))
     second = await store.create(make_draft(content="项目事实"))
 
-    visible = await store.list_active(limit=50)
+    visible = await store.active_records()
 
     assert [record.id for record in visible] == [second.id, first.id]
 
 
 @pytest.mark.asyncio
-async def test_list_active_does_not_accept_identity_or_scope_arguments(
+async def test_active_records_does_not_accept_identity_or_scope_arguments(
     store: SqliteMemoryV2Store,
 ) -> None:
     """旧调用点必须得到 `TypeError`，而不是被静默降级成全局查询。"""
     await store.create(make_draft())
 
     with pytest.raises(TypeError):
-        await store.list_active(limit=50, identity=object())  # type: ignore[call-arg]
+        await store.active_records(identity=object())  # type: ignore[call-arg]
 
 
 @pytest.mark.asyncio
@@ -312,7 +312,7 @@ async def test_profile_tier_roundtrips_through_the_store(store: SqliteMemoryV2St
 
     assert created.tier is MemoryTier.PROFILE
     assert (await store.get(created.id)).tier is MemoryTier.PROFILE
-    assert [record.tier for record in await store.list_active(limit=50)] == [
+    assert [record.tier for record in await store.active_records()] == [
         MemoryTier.PROFILE,
     ]
 
@@ -419,7 +419,7 @@ async def test_concurrent_updates_leave_exactly_one_active_version(
 
     winner = winners[0]
     assert winner.version == 2
-    assert [record.id for record in await store.list_active(limit=50)] == [winner.id]
+    assert [record.id for record in await store.active_records()] == [winner.id]
 
     history = await store.list_versions(first.root_id)
     assert [(record.version, record.status) for record in history] == [
@@ -509,7 +509,7 @@ async def test_initialize_upgrades_a_pre_1495_database_off_identity_routing(
             columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
             assert not columns & {"tenant_id", "user_id", "scope", "project_id"}, (table, columns)
 
-    [record] = await upgraded.list_active(limit=10)
+    [record] = await upgraded.active_records()
     assert (record.id, record.content, record.version) == ("m-1", "部署环境是 Ubuntu 24.04", 1)
 
     # FTS 仍按 rowid 指向**同一行**：遗留 rowid 空洞在新表里必须原样保留，
@@ -525,3 +525,72 @@ async def test_initialize_upgrades_a_pre_1495_database_off_identity_routing(
             for change in await upgraded.pending(limit=10)] == [("m-1", "upsert")]
     assert [(row["target"], row["content"], row["attempts"])
             for row in await upgraded.pending_projections()] == [("memory", "待投影的正文", 2)]
+
+
+#: #1495 P1-1：旧库的 projection_pending 主键是 (tenant, user, target, digest)，新表是
+#: (target, digest)。多身份部署里同一段正文可以有两个待投影行——按内容合并后主键会撞，
+#: 迁移必须先去重（保留重试次数最多的那条），否则 initialize 抛 IntegrityError、
+#: memory 能力永久 INIT_FAILED。
+_LEGACY_CROSS_IDENTITY_PENDING_DDL = """
+CREATE TABLE memory_v2_records (
+    memory_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
+    root_id TEXT NOT NULL, version INTEGER NOT NULL,
+    kind TEXT NOT NULL, tier TEXT NOT NULL, scope TEXT NOT NULL,
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, project_id TEXT,
+    content TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
+    importance REAL NOT NULL, strength REAL NOT NULL,
+    source_type TEXT NOT NULL, source_session_id TEXT,
+    source_event_ids TEXT NOT NULL, evidence TEXT NOT NULL,
+    valid_at TEXT, invalidated_at TEXT, superseded_by TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(root_id, version)
+);
+CREATE TABLE memory_v2_outbox (
+    memory_id TEXT PRIMARY KEY, revision TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    scope TEXT NOT NULL, project_id TEXT
+);
+CREATE TABLE memory_v2_projection_pending (
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    target TEXT NOT NULL CHECK (target IN ('memory','user')),
+    content_digest TEXT NOT NULL, content TEXT NOT NULL,
+    session_id TEXT, event_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, user_id, target, content_digest)
+);
+INSERT INTO memory_v2_projection_pending VALUES
+    ('tenant-a', 'user-a', 'memory', 'digest-dup', '同一段正文', 'sess-1', 'evt-1', 1, NULL,
+     '2026-10-01T00:00:00+00:00');
+INSERT INTO memory_v2_projection_pending VALUES
+    ('tenant-a', 'user-b', 'memory', 'digest-dup', '同一段正文', 'sess-2', 'evt-2', 3, 'busy',
+     '2026-10-02T00:00:00+00:00');
+"""
+
+
+@pytest.mark.asyncio
+async def test_initialize_merges_cross_identity_pending_rows_with_the_same_content(
+    tmp_path,
+) -> None:
+    """P1-1：跨身份同名待投影行按内容合并成一条，initialize 不抛 IntegrityError。
+
+    合并语义：同 target + 同正文 digest 就是同一条待办，保留重试次数最多的那条
+    （attempts DESC，其次 updated_at DESC）——丢掉重试次数高的行会把"还没投影出去"
+    的账本降级。
+    """
+    database = tmp_path / "legacy-dup.db"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(_LEGACY_CROSS_IDENTITY_PENDING_DDL)
+
+    upgraded = SqliteMemoryV2Store(database)
+    await upgraded.initialize()
+    # 可重入：同一棵旧库上的第二次启动也必须收敛（不能第一次留下半迁移状态）。
+    await upgraded.initialize()
+
+    rows = list(await upgraded.pending_projections())
+    assert [(row["target"], row["content"], row["attempts"], row["event_id"])
+            for row in rows] == [("memory", "同一段正文", 3, "evt-2")]
+    with sqlite3.connect(database) as connection:
+        columns = {row[1] for row in connection.execute(
+            "PRAGMA table_info(memory_v2_projection_pending)")}
+    assert not columns & {"tenant_id", "user_id", "scope", "project_id"}, columns

@@ -70,7 +70,10 @@ logger = logging.getLogger(__name__)
 #: `_migrate_derived_schema` 原地重建这三张表（保留版本链），不做整库丢弃。
 _LEGACY_ROUTING_COLUMNS = ("tenant_id", "user_id", "scope", "project_id")
 
-_SCHEMA = """
+#: 三张派生表的建表语句。迁移重建某张表时**按 key 取 DDL**，不再对 `_SCHEMA`
+#: 做子串匹配（改一处格式就会静默取错语句，审查 P4-4）。`_SCHEMA` 由它拼装。
+_TABLE_DDL = {
+    "memory_v2_records": """
 CREATE TABLE IF NOT EXISTS memory_v2_records (
     memory_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
     root_id TEXT NOT NULL, version INTEGER NOT NULL,
@@ -84,21 +87,13 @@ CREATE TABLE IF NOT EXISTS memory_v2_records (
     projection_source TEXT NOT NULL DEFAULT 'service',
     projection_target TEXT,
     UNIQUE(root_id, version)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS memory_v2_one_active
-    ON memory_v2_records(root_id) WHERE status = 'active';
--- #1437 F-06b：投影对账键上的部分唯一索引——**不在这里建**。它引用
--- `projection_source`，而旧库要等 `initialize()` 补列之后才有这一列；写进 `_SCHEMA`
--- 会让 `executescript` 在 ALTER 之前就炸（审查 Corr N1）。建索引的正文与键形状
--- 论证在 `_TOOL_PROJECTION_INDEX`。
+);""",
+    "memory_v2_outbox": """
 CREATE TABLE IF NOT EXISTS memory_v2_outbox (
     memory_id TEXT PRIMARY KEY, revision TEXT NOT NULL,
     operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete'))
-);
--- #1437 F-06：write-ahead 待投影账本。"markdown 已提交、记录还不存在"这个状态
--- `memory_v2_outbox` 表达不了（outbox 行恒与记录行同事务写），所以单列一张表。
--- 存 content 全文而不是只存摘要：drain 时 markdown 可能已被 replace/remove，
--- 账本必须记得"当初想投影什么"，再拿它去当前条目里核对。
+);""",
+    "memory_v2_projection_pending": """
 CREATE TABLE IF NOT EXISTS memory_v2_projection_pending (
     target    TEXT NOT NULL CHECK (target IN ('memory','user')),
     content_digest TEXT NOT NULL,
@@ -109,7 +104,21 @@ CREATE TABLE IF NOT EXISTS memory_v2_projection_pending (
     last_error TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (target, content_digest)
-);
+);""",
+}
+
+#: 建表之外的部分：一个索引 + FTS5 虚表。顺序无关（都引用 `_TABLE_DDL` 里的表）。
+_SCHEMA_REST = """
+CREATE UNIQUE INDEX IF NOT EXISTS memory_v2_one_active
+    ON memory_v2_records(root_id) WHERE status = 'active';
+-- #1437 F-06b：投影对账键上的部分唯一索引——**不在这里建**。它引用
+-- `projection_source`，而旧库要等 `initialize()` 补列之后才有这一列；写进 `_SCHEMA`
+-- 会让 `executescript` 在 ALTER 之前就炸（审查 Corr N1）。建索引的正文与键形状
+-- 论证在 `_TOOL_PROJECTION_INDEX`。
+-- #1437 F-06：write-ahead 待投影账本。"markdown 已提交、记录还不存在"这个状态
+-- `memory_v2_outbox` 表达不了（outbox 行恒与记录行同事务写），所以单列一张表。
+-- 存 content 全文而不是只存摘要：drain 时 markdown 可能已被 replace/remove，
+-- 账本必须记得"当初想投影什么"，再拿它去当前条目里核对。
 -- #1353 §5：词法检索腿的 FTS5 虚表（rowid = memory_v2_records.rowid）。
 -- 只收 content：`keyword_search` 的语义就是"只搜规范内容"，不搜 payload/evidence。
 -- 刻意**不是** `content='memory_v2_records'` 的外部内容表：CJK 需要逐字切分才能命中
@@ -117,6 +126,8 @@ CREATE TABLE IF NOT EXISTS memory_v2_projection_pending (
 -- ——写路径只有 `_insert` / `_delete_root_in` 两处，都在本模块内。
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_v2_fts USING fts5(content);
 """
+
+_SCHEMA = "".join(_TABLE_DDL.values()) + _SCHEMA_REST
 
 #: #1437 F-06b：投影对账键上的部分唯一索引。键形状 = (tenant, user, content)——
 #: **不带 target**：一条工具行可以同时服务 MEMORY.md 与 USER.md 里的同一段文本
@@ -337,6 +348,13 @@ async def _migrate_derived_schema(connection) -> None:
     （它们只在只读映射档案里作为来源标签，见 #1493）。`rebuildable` 的代价是
     outbox 可以整表重建（`enqueue_active_index_rebuild` 是它的正式入口），
     projection_pending 的未决行按内容保留，避免一次升级丢掉待收敛的账本。
+
+    旧 `projection_pending` 的主键是 `(tenant, user, target, digest)`，新表是
+    `(target, digest)`：多身份部署下同一段正文可以有两个待投影行，直接 `INSERT …
+    SELECT` 会撞新主键。所以按内容合并——同 target + 同 digest 本就是**同一条待办**，
+    保留重试次数最多的那条（`attempts DESC, updated_at DESC` 取 rn=1），失败信息随之
+    保住（审查 P1-1）。三张表各自一个事务：任一表中途失败只回滚该表，下次 `initialize()`
+    从旧形状重新收敛（可重入，不会留下半新半旧的列）。
     """
     legacy = {
         "memory_v2_records": (
@@ -365,19 +383,21 @@ async def _migrate_derived_schema(connection) -> None:
         # 会命中别人的记录。
         source = f"rowid, {selected}" if table == "memory_v2_records" else selected
         target = f"(rowid, {selected})" if table == "memory_v2_records" else f"({selected})"
+        select = f"SELECT {source} FROM {table}__routing_retired"
+        if table == "memory_v2_projection_pending":
+            select = (
+                "SELECT target, content_digest, content, session_id, event_id, attempts, "
+                "last_error, updated_at FROM ("
+                f"SELECT *, ROW_NUMBER() OVER (PARTITION BY target, content_digest "
+                "ORDER BY attempts DESC, updated_at DESC) AS rn "
+                f"FROM {table}__routing_retired) WHERE rn = 1")
         await connection.execute("BEGIN IMMEDIATE")
         try:
             # RENAME 会把旧表自带的 `sqlite_autoindex_*` 一起改到临时名下（实测），
             # 所以同名索引不会撞车——**不要**去 DELETE sqlite_master（SQLite 直接拒绝）。
             await connection.execute(f"ALTER TABLE {table} RENAME TO {table}__routing_retired")
-            # 建新表：直接复用 `_SCHEMA` 的 CREATE TABLE 语句。
-            for statement in _SCHEMA.split(";"):
-                if f"CREATE TABLE IF NOT EXISTS {table} " in statement:
-                    await connection.execute(statement.strip())
-                    break
-            await connection.execute(
-                f"INSERT INTO {table} {target} SELECT {source} "
-                f"FROM {table}__routing_retired")
+            await connection.execute(_TABLE_DDL[table])
+            await connection.execute(f"INSERT INTO {table} {target} {select}")
             await connection.execute(f"DROP TABLE {table}__routing_retired")
             await connection.commit()
         except Exception:
@@ -635,22 +655,6 @@ class SqliteMemoryV2Store:
             raise KeyError(memory_id)
         return _to_record(row)
 
-    async def list_active(self, *, limit: int, offset: int = 0) -> list[MemoryRecordV2]:
-        """列出全部 active 记录，新→旧。**调用方**负责再与当前文件条目求交。
-
-        #1495：这里不再按任何归属谓词过滤。派生态的 active 行是"内容曾在此处"的
-        历史痕迹；它是不是**当前事实**由 `MemoryV2Service.current_records` 对着两个
-        内容文件判定。把过滤留在 store 会让"库里有、文件里没有"的旧行继续冒充当前。
-        """
-        async with (
-            connect(self.database_path) as connection,
-            connection.execute(
-                "SELECT * FROM memory_v2_records WHERE status='active' "
-                "ORDER BY created_at DESC, memory_id DESC LIMIT ? OFFSET ?",
-                (max(0, limit), max(0, offset))) as cursor,
-        ):
-            return [_to_record(row) for row in await cursor.fetchall()]
-
     async def keyword_search(
         self, terms: Sequence[str], *, limit: int, memory_ids: Sequence[str] | None = None,
     ) -> list[MemoryRecordV2]:
@@ -687,19 +691,6 @@ class SqliteMemoryV2Store:
         ):
             return [_to_record(row) for row in await cursor.fetchall()]
 
-    async def list_profiles(self, *, limit: int = 256) -> list[MemoryRecordV2]:
-        """Read the bounded, active semantic profile candidate set."""
-        async with (
-            connect(self.database_path) as connection,
-            connection.execute("""
-                SELECT * FROM memory_v2_records
-                WHERE tier='profile' AND kind='semantic' AND status='active'
-                ORDER BY importance DESC, strength DESC, updated_at DESC, memory_id
-                LIMIT ?
-            """, (max(0, min(limit, 256)),)) as cursor,
-        ):
-            return [_to_record(row) for row in await cursor.fetchall()]
-
     async def active_records(self) -> list[MemoryRecordV2]:
         """全部 active 记录（不分页）——当前读面的候选集，由 service 与文件求交。"""
         async with (
@@ -711,41 +702,29 @@ class SqliteMemoryV2Store:
             return [_to_record(row) for row in await cursor.fetchall()]
 
     async def list_records(
-        self, *, query: str | None = None, kind: MemoryKind | None = None,
-        status: MemoryStatus | None = None, memory_ids: Sequence[str] | None = None,
-        limit: int = 50, offset: int = 0,
+        self, *, status: MemoryStatus | None = None,
+        limit: int | None = 50, offset: int = 0,
     ) -> list[MemoryRecordV2]:
-        """List non-deleted versions using the governance API filters.
+        """按状态取行（可含已退役版本），新→旧。
 
-        ``memory_ids`` 是调用方给的**当前事实**集合（来自文件条目）；`None` 表示
-        "不过滤"（历史查询与纯 SQLite 部署）。身份与 scope 过滤已随 #1495 退役。
+        只承担"按状态取行"：正文/载荷过滤已收在 `MemoryV2Service.list_records` 一处，
+        这里再放一份 SQL 版只会造出两套语义（大小写归一不同、载荷比较对象不同）。
+        `limit=None` = 不过限（治理面的历史查询要整段读后再在 service 侧过滤/分页）。
         """
         clauses = ["1=1"]
         values: list[object] = []
-        if memory_ids is not None:
-            ids = list(dict.fromkeys(memory_ids))
-            if not ids:
-                return []
-            clauses.append(f"memory_id IN ({','.join('?' * len(ids))})")
-            values.extend(ids)
-        if kind is not None:
-            clauses.append("kind=?")
-            values.append(kind.value)
         if status is not None:
             clauses.append("status=?")
             values.append(status.value)
-        if query:
-            clauses.append(
-                "(instr(lower(content), lower(?)) > 0 "
-                "OR instr(lower(payload), lower(?)) > 0)"
-            )
-            values.extend((query, query))
-        values.extend((max(0, limit), max(0, offset)))
+        tail = ""
+        if limit is not None:
+            tail = " LIMIT ? OFFSET ?"
+            values.extend((max(0, limit), max(0, offset)))
         async with (
             connect(self.database_path) as connection,
             connection.execute(
                 f"SELECT * FROM memory_v2_records WHERE {' AND '.join(clauses)} "
-                "ORDER BY created_at DESC, memory_id DESC LIMIT ? OFFSET ?", values,
+                f"ORDER BY created_at DESC, memory_id DESC{tail}", values,
             ) as cursor,
         ):
             return [_to_record(row) for row in await cursor.fetchall()]
@@ -1285,8 +1264,8 @@ class SqliteMemoryV2Store:
     #
     # #1495：这里原来叫"授权"，按 (tenant, user, project) 判一条记录能不能被看见。
     # 记忆归属回到"本机唯一内容文件"之后，按身份切分已无意义（裁决 7：不换名
-    # `owner_id` 复制三元路由）。**鉴权仍在入口**：`commands.trusted_identity_for_session`
-    # 的 `"user" in scopes` 检查、web 的 403、Runtime permission 都一字未动。
+    # `owner_id` 复制三元路由）。**鉴权仍在入口**：`commands.authorize_memory_use` 的
+    # `"user" in scopes` 检查、web 的 403、Runtime permission 都一字未动。
     # 本方法只剩"这一行存在吗"。
 
     async def _authorized_row(
