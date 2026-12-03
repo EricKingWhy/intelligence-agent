@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 import pytest
@@ -113,6 +112,42 @@ async def test_db_only_content_is_not_returned_as_current(built) -> None:
     assert (await service.read(created.id)).content == "这条只在库里出现过"
 
 
+async def test_update_invalidate_and_bulk_delete_work_on_file_only_facts(built) -> None:
+    """AC1 治理面：文件独有事实（没有 API 写过）也要能 update / invalidate / bulk_delete。"""
+    service, settings = built
+    _append(settings, "memory", MEMORY_ENTRY)
+    _append(settings, "user", USER_ENTRY)
+
+    listed = await service.list_records(limit=50)
+    edited = next(record for record in listed if record.content == MEMORY_ENTRY)
+    updated = await service.update(edited.id, _draft("改过的部署约定"))
+    assert updated.version == 2
+    memory_text = _file(settings, "memory").read_text(encoding="utf-8")
+    assert "改过的部署约定" in memory_text and MEMORY_ENTRY not in memory_text
+
+    # invalidate 走文件路径：来源是 automatic 的行（后台写入），撤回要把文件里的条目一并拿掉。
+    automatic = MemoryDraftV2(
+        kind=MemoryKind.SEMANTIC, content="后台写进文件的一条",
+        payload=SemanticPayload(
+            kind="semantic", subject="环境与约定", fact="后台写进文件的一条",
+            category=SemanticCategory.CONSTRAINT),
+        importance=0.5, strength=0.5, source_type=SourceType.AUTOMATIC,
+        source_session_id="sess-invalidate", source_event_ids=["evt-invalidate"],
+        evidence=[EvidenceItem(role="tool", excerpt="", hash="1" * 64)])
+    pending = await service.create(automatic)
+    await service.invalidate(pending.id)
+    memory_text = _file(settings, "memory").read_text(encoding="utf-8")
+    assert "后台写进文件的一条" not in memory_text
+    assert [record.content for record in await service.list_records(limit=50)] == [
+        "改过的部署约定", USER_ENTRY]
+
+    _append(settings, "memory", "批量删除的另一条")
+    receipts = await service.bulk_delete(kind=MemoryKind.SEMANTIC)
+    assert receipts
+    assert await service.list_records(limit=50) == []
+    assert _file(settings, "memory").read_text(encoding="utf-8").strip() == ""
+
+
 async def test_current_read_surface_matches_revision(built) -> None:
     """AC1：读面返回的版本就是记录 revision，不是另编一份。"""
     service, _settings = built
@@ -139,10 +174,9 @@ async def test_new_session_sees_current_file_and_same_session_stays_frozen(built
     service, settings = built
     _append(settings, "memory", MEMORY_ENTRY)
     provider = MemoryV2ContextProvider(service.markdown)
-    sessions = make_session  # 仅用于形状；下面两个 session 目录互不影响
-
-    first = sessions(Path(settings.workspace_dir) / "sessions-a")
-    second = sessions(Path(settings.workspace_dir) / "sessions-b")
+    # 两个 session 目录互不影响：快照冻结是按 session_id 存的。
+    first = make_session(Path(settings.workspace_dir) / "sessions-a")
+    second = make_session(Path(settings.workspace_dir) / "sessions-b")
     injected = "\n".join(str(message.content) for message in await provider.select(first, 100_000))
     assert MEMORY_ENTRY in injected
 
@@ -151,6 +185,27 @@ async def test_new_session_sees_current_file_and_same_session_stays_frozen(built
     assert "新会话才看得到的条目" not in frozen
     fresh = "\n".join(str(message.content) for message in await provider.select(second, 100_000))
     assert "新会话才看得到的条目" in fresh
+
+
+async def test_small_budget_never_injects_half_an_entry(built) -> None:
+    """AC2"预算回归"：预算极小时注入长度不超过预算换算上限，且不含半条记忆；非正预算不注入。"""
+    service, settings = built
+    _append(settings, "memory", MEMORY_ENTRY)
+    provider = MemoryV2ContextProvider(service.markdown)
+    session = make_session(Path(settings.workspace_dir) / "sessions-budget")
+
+    tiny = await provider.select(session, 5)
+    tiny_text = tiny[0].content if tiny else ""
+    assert len(tiny_text) <= 15
+    assert MEMORY_ENTRY not in tiny_text
+    # 半条条目比少给一条更糟：任何预算下都不许在条目中间截出一个前缀。
+    assert not any(
+        MEMORY_ENTRY[:cut] in tiny_text for cut in range(2, len(MEMORY_ENTRY)))
+
+    whole = await provider.select(session, 100_000)
+    assert MEMORY_ENTRY in (whole[0].content if whole else "")
+    assert await provider.select(session, 0) == []
+    assert await provider.select(session, -5) == []
 
 
 async def test_query_shapes_still_match_and_no_scope_score_is_fabricated(built) -> None:
@@ -182,13 +237,32 @@ async def test_query_shapes_still_match_and_no_scope_score_is_fabricated(built) 
     assert explanation["ranking_version"] == "hybrid-v2"
 
 
-async def test_rebuildable_retrieval_recovers_same_set_and_revision(built, tmp_path) -> None:
-    """AC4：清空可重建的内存检索（新进程/新实例）后，同集合/同 revision 可恢复。"""
+async def test_rebuildable_retrieval_recovers_same_set_after_a_real_wipe(built) -> None:
+    """AC4（选项 A「真清空，版本从 1 起算」）：删掉全部派生态文件后重建。
+
+    文件（MEMORY.md / USER.md）是唯一权威，所以重建后**同集合**必须回来；派生层是
+    可重建的，重建后 `id` 重新发号、`version` 从 1 起算——revision 不跨重建保持是
+    设计本意（把 id/revision 写进 markdown 才能做到"同 revision"，本票明确不做）。
+    """
     service, settings = built
     _append(settings, "memory", MEMORY_ENTRY)
-    before = [(record.content, record.version) for record in await service.list_records(limit=50)]
+    _append(settings, "user", USER_ENTRY)
+    # 先经 API 把一条改到 version 2：重建后它必须从 1 重新起算（不是把 2 带过去）。
+    created = await service.create(_draft("改之前的说法"))
+    updated = await service.update(created.id, _draft("改后的说法"))
+    assert updated.version == 2
+    before = {record.content for record in await service.list_records(limit=50)}
+    assert before == {MEMORY_ENTRY, USER_ENTRY, "改后的说法"}
+
+    # 真清空：连 WAL / SHM 一起删。
+    wiped = list(Path(settings.workspace_dir).glob("memory-v2.db*"))
+    assert wiped, "派生态库文件应当存在于 workspace 根"
+    for path in wiped:
+        path.unlink()
 
     rebuilt = await assembly.build_memory_v2_service(settings)
-    after = [(record.content, record.version) for record in await rebuilt.list_records(limit=50)]
-    assert after == before
-    await asyncio.sleep(0)
+    after = await rebuilt.list_records(limit=50)
+    assert {record.content for record in after} == before
+    assert [record.version for record in after] == [1] * len(before)
+    assert [record.content for record in await rebuilt.search("数据库迁移", limit=10)] == [
+        MEMORY_ENTRY]
