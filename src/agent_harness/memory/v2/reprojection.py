@@ -130,12 +130,11 @@ async def project_entry(
     ``existing`` 覆盖两种情形：已投影过（幂等），以及同一文本已在**另一个** target 上
     投影过（跨文件去重——两行会让 `retrieve_memory` 返回两句一模一样的话）。
 
-    去重域是「**目标可见范围内**的任何来源」（设计 §5.3 第 2 条，审查 Corr N2）：服务行
-    本身就是这句话的派生态，再建工具行会让检索命中两次。可见性谓词必须与
-    `keyword_search` 一致，否则会拿一条检索永远看不见的行去抑制投影：只算
-    `USER_GLOBAL`（工具行恒为该 scope，PROJECT 行不该挡住，审查 Corr P2-3），且只算
-    `collection`（`keyword_search` 硬过滤 `tier='collection'`，profile 行在检索侧不存在，
-    让它抑制投影等于这条文本彻底搜不到，审查 Corr C1）。
+    去重域是「**同一 tier（`collection`）内的任何来源**」：服务行本身就是这句话的
+    派生态，再建工具行会让检索命中两次。`scope` / `project` 谓词已随 #1495 退役，
+    这里只剩 tier 一个条件——它必须与 `keyword_search` 一致（那边硬过滤
+    `tier='collection'`），否则会拿一条检索永远看不见的行（profile）去抑制投影，
+    等于这条文本彻底搜不到（审查 Corr C1）。
     """
     content = normalize_entry(content)
     if not content or _skip_reason(content) is not None:

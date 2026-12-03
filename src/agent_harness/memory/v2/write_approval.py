@@ -95,9 +95,9 @@ APPROVING_LEASE_SECONDS = APPROVING_LEASE.total_seconds()
 SCHEMA_VERSION = 1
 
 
-#: 旧文件（#1495 之前）里的 `identity` 字段只作**迁移来源标签**保留，不再参与可见性
-#: 判定。新写入不再产生它（裁决 7：不换名 `owner_id` 复制三元路由）。
-LEGACY_IDENTITY = "identity"
+#: 旧文件（#1495 之前）里的 `identity` 字段只作**迁移来源标签**保留，不再参与查重；
+#: 查重键是内容 digest，新写入不再产生该字段（裁决 7：不换名 `owner_id` 复制三元路由）。
+#: 不设同名常量——常量有人 import 就变成可依赖的契约，这里只需要一句说明。
 
 
 @dataclass(frozen=True)
@@ -682,7 +682,7 @@ class BlockedWriteStore:
     async def insert(
         self, *, job_id: str, payload: dict[str, Any], now_stamp: str | None = None,
     ) -> str | None:
-        """落一条 blocked；同一 identity 已有同内容（任意状态）⇒ 返回 `None`。
+        """落一条 blocked；同一内容（任意状态）已有 ⇒ 返回 `None`。
 
         查重不分 status：promoted / discarded 过的同内容已经有人下过结论，再插一条只会
         让同一个决定被重新问一遍（票面 §4.3）。确定性 id 让"查重 + 写入"是一次
@@ -760,7 +760,7 @@ class BlockedWriteStore:
         顺序（ADR-0058 D8）：pin 复核 → records（未提交）→ 内容发布（`blkp_` 回执）→
         SQLite 提交 → 文件转 promoted。内容发布失败 ⇒ 记录事务回滚、文件保持 blocked，
         绝不宣称"已放行并落盘"。文件锁在整段期间持有；任一 pin 失配 ⇒ 整条拒绝
-        （不逐条跳过：payload 是一组同 identity 的动作，只放行一部分会造出 block 时
+        （不逐条跳过：payload 是一组同内容的动作，只放行一部分会造出 block 时
         从未存在过的混合状态）。
         """
         async with async_file_lock(self._lock_path(blocked_id)):

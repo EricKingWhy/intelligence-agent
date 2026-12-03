@@ -651,8 +651,8 @@ class MemoryJobExecutor:
         self._limits = limits
         self._clock = clock
         self._observer = observer
-        #: #1461：gate 开时的落点。`Any` 而不是那个类：`write_approval` 已经由本模块
-        #: import（`_identity`），反向标注会让两个模块的依赖方向看起来是双向的。
+        #: #1461：gate 开时的落点。`Any` 而不是那个类：反向标注会把
+        #: `write_approval` 的依赖方向拉进本模块，看起来像双向依赖。
         self._blocked = blocked
 
     # ----------------------------------------------------------------------------------

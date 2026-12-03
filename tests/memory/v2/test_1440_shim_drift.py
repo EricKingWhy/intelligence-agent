@@ -91,7 +91,7 @@ class _Workspace:
 
 
 class _WorkspaceIndex:
-    """最小 `workspace_of_session` 面：只提供 `trusted_identity_for_session` 需要的 id。"""
+    """最小 `workspace_of_session` 面：只提供会话绑定的 workspace id。"""
 
     def workspace_of_session(self, session_id: str) -> _Workspace:
         return _Workspace("proj-1")

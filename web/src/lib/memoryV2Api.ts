@@ -16,9 +16,9 @@ export interface MemoryRecord {
   content: string;
   is_tombstone: boolean;
   deleted_at: string | null;
-  /** 只有 **V1 兼容行**才有的归属（`user` / `session`）。#1495 退役的是 V2 的
-   *  `user_global` / `project` 路由；V1 的 scope 属于另一个子系统，不在本票范围，
-   *  所以旧行仍如实显示"用户/会话"。V2 行恒为 `null`。 */
+  /** 历史 / 旧格式行可能带 `scope`（`user` / `session`），解析器保持容忍并映射到这里；
+   *  本端点（`/api/memories`，V2 形状）当前不产出该字段，V2 行恒为 `null`。
+   *  #1495 退役的是 V2 的 `user_global` / `project` 路由，与此字段无关。 */
   legacy_scope: 'user' | 'session' | null;
   metadata: Record<string, unknown>;
   created_at: string;
