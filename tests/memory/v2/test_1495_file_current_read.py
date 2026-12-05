@@ -6,7 +6,7 @@
   不作为 current 返回，也不自动复活；当前读面与 entry / revision 一致。
 - AC2：新会话读新文件，同会话继续冻结 snapshot（文件之外的写不改注入）。
 - AC3：活 Memory 路径不再传播旧三元键或 scope；旧参数是**显式兼容错误**，不是静默全局查询。
-- AC4：墓碑重放拒绝、清空可重建内存检索后同集合/revision 可恢复。
+- AC4：墓碑重放拒绝、清空可重建检索后同集合可恢复；revision 不跨重建保持（AC4-A：版本从 1 起算）。
 
 这里只通过装配好的 service（真 `build_memory_v2_service`）与真 markdown 文件断言，
 不碰 SQLite 内部——"文件是当前事实"必须能从公开读面观察到。
@@ -188,7 +188,9 @@ async def test_new_session_sees_current_file_and_same_session_stays_frozen(built
 
 
 async def test_small_budget_never_injects_half_an_entry(built) -> None:
-    """AC2"预算回归"：预算极小时注入长度不超过预算换算上限，且不含半条记忆；非正预算不注入。"""
+    """AC2"预算回归"：预算极小时注入长度不超过换算上限且不含半条记忆（本预算下截断落在
+    preamble 内，单条目超预算的硬切行为见 recall.py:_truncate_at_entry_boundary 的 ponytail
+    注释）；非正预算不注入。"""
     service, settings = built
     _append(settings, "memory", MEMORY_ENTRY)
     provider = MemoryV2ContextProvider(service.markdown)
@@ -198,7 +200,8 @@ async def test_small_budget_never_injects_half_an_entry(built) -> None:
     tiny_text = tiny[0].content if tiny else ""
     assert len(tiny_text) <= 15
     assert MEMORY_ENTRY not in tiny_text
-    # 半条条目比少给一条更糟：任何预算下都不许在条目中间截出一个前缀。
+    # 半条条目比少给一条更糟：本条断言钉住 budget=5 的截断点落在条目之前（单条目超预算的
+    # 硬切属设计取舍，见 recall.py）。
     assert not any(
         MEMORY_ENTRY[:cut] in tiny_text for cut in range(2, len(MEMORY_ENTRY)))
 

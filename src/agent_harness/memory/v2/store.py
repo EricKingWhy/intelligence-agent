@@ -129,9 +129,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_v2_fts USING fts5(content);
 
 _SCHEMA = "".join(_TABLE_DDL.values()) + _SCHEMA_REST
 
-#: #1437 F-06b：投影对账键上的部分唯一索引。键形状 = (tenant, user, content)——
-#: **不带 target**：一条工具行可以同时服务 MEMORY.md 与 USER.md 里的同一段文本
-#: （`project_entry` 的跨文件去重就是这个语义），带上 target 反而会放行两行。
+#: #1437 F-06b：投影对账键上的部分唯一索引。键形状 = content（不含 tenant/user；
+#: 身份维度已随 #1495 退役），且不带 target：一条工具行可以同时服务 MEMORY.md 与
+#: USER.md 里的同一段文本（`project_entry` 的跨文件去重就是这个语义），带上 target
+#: 反而会放行两行。
 #: 只约束工具来源的 active 行：服务来源行各有自己的 root/版本链，不该被这条键合并。
 #:
 #: 不放进 `_SCHEMA`：它引用 `projection_source`，旧库要等 `initialize()` 补完列才有
