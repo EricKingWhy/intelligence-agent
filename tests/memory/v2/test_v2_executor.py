@@ -39,17 +39,12 @@ from agent_harness.memory.v2.jobs import (
 from agent_harness.memory.v2.roles import MemoryModelRoles
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.types import (
-    MemoryScope,
     MemoryStatus,
-    TrustedMemoryIdentity,
 )
 from agent_harness.model.config import ModelConfig
 from agent_harness.session import MODEL_COMPLETED, USER_MESSAGE, SessionEvent
 from agent_harness.session.event import MEMORY_DEGRADED, MEMORY_UPDATED
 from tests.memory.v2._records import make_draft
-
-USER_A = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a")
-PROJECT_X = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a", project_id="project-x")
 
 T0 = datetime(2026, 9, 24, 12, 0, 0, tzinfo=UTC)
 
@@ -61,7 +56,7 @@ def test_formation_prompt_preserves_explicit_values_in_durable_user_memories():
 
 
 def test_adjudication_prompt_preserves_formation_classification():
-    assert "copy its kind, tier, and scope exactly from the corresponding candidate" \
+    assert "copy its kind and tier exactly from the corresponding candidate" \
         in _ADJUDICATION_PROMPT
     assert "Runtime rejects any mismatch and writes nothing" in _ADJUDICATION_PROMPT
 
@@ -344,7 +339,6 @@ def _candidate(**overrides) -> dict:
     raw: dict = {
         "kind": "semantic",
         "tier": "collection",
-        "scope": "user_global",
         "content": "用户偏好用 pnpm 安装依赖",
         "payload": {"kind": "semantic", "subject": "包管理器", "fact": "偏好 pnpm",
                     "category": "preference"},
@@ -399,10 +393,10 @@ def _noop() -> dict:
 
 
 async def _claimed(
-    env: Env, *, key: str = "run-1", trusted: TrustedMemoryIdentity = USER_A,
+    env: Env, *, key: str = "run-1",
     worker_id: str = "worker-1",
 ) -> MemoryFormationJob:
-    await env.jobs.enqueue(idempotency_key=key, trusted=trusted, session_id="session-1")
+    await env.jobs.enqueue(idempotency_key=key, session_id="session-1")
     job = await env.jobs.claim(worker_id=worker_id)
     assert job is not None, "freshly enqueued job must be claimable"
     return job
@@ -446,8 +440,8 @@ async def _run(env: Env, invoker, *, job: MemoryFormationJob | None = None, **kw
     return job, result, sink
 
 
-async def _active(env: Env, trusted: TrustedMemoryIdentity = USER_A) -> list:
-    return await env.store.list_active(trusted, scope=MemoryScope.USER_GLOBAL, limit=50)
+async def _active(env: Env) -> list:
+    return await env.store.active_records()
 
 
 # --------------------------------------------------------------------------------------
@@ -555,8 +549,7 @@ async def test_observer_failure_does_not_change_a_committed_memory_job(env: Env)
         raise RuntimeError("Langfuse credential=private")
 
     searchable = await env.service.create(
-        make_draft(content="Synthetic recall remains searchable after observer failure"), USER_A,
-    )
+        make_draft(content="Synthetic recall remains searchable after observer failure"),     )
     await env.index.upsert(searchable)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
@@ -572,8 +565,7 @@ async def test_observer_failure_does_not_change_a_committed_memory_job(env: Env)
     records = await _active(env)
     assert len(records) == 2
     recalled = await env.service.search(
-        "Synthetic recall remains searchable", USER_A,
-        scope=MemoryScope.USER_GLOBAL, limit=5,
+        "Synthetic recall remains searchable" , limit=5,
     )
     assert [record.id for record in recalled] == [searchable.id]
 
@@ -643,9 +635,8 @@ async def test_an_add_writes_one_record_and_emits_updated(env: Env) -> None:
     record = result.written[0]
     assert record.status is MemoryStatus.ACTIVE
 
-    stored = await env.store.get(record.id, USER_A)
-    # 身份与 provenance 由**运行时**补齐，不是模型给的
-    assert (stored.tenant_id, stored.user_id) == ("tenant-a", "user-a")
+    stored = await env.store.get(record.id)
+    # provenance 由**运行时**补齐，不是模型给的；归属字段已随 #1495 退役。
     assert stored.source_type.value == "automatic"
     assert stored.source_session_id == "session-1"
     assert stored.source_event_ids == ["u:1"]
@@ -680,7 +671,7 @@ async def test_repeated_evidence_references_are_deduplicated_but_all_kept(env: E
     _job, result, _sink = await _run(env, invoker)
 
     assert result is not None and len(result.written) == 1
-    stored = await env.store.get(result.written[0].id, USER_A)
+    stored = await env.store.get(result.written[0].id)
     assert stored.source_event_ids == ["u:1"]
     assert [item.excerpt for item in stored.evidence] == ["请用 pnpm", "以后都用 pnpm"]
     assert [item.hash for item in stored.evidence] == [
@@ -692,7 +683,7 @@ async def test_repeated_evidence_references_are_deduplicated_but_all_kept(env: E
 @pytest.mark.asyncio
 async def test_an_update_supersedes_the_target(env: Env) -> None:
     existing = await env.service.create(
-        make_draft(content="用户偏好用 pnpm 安装依赖"), USER_A)
+        make_draft(content="用户偏好用 pnpm 安装依赖"))
     await env.index.upsert(existing)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
@@ -705,7 +696,7 @@ async def test_an_update_supersedes_the_target(env: Env) -> None:
     new = result.written[0]
     assert (new.root_id, new.version) == (existing.root_id, 2)
     assert new.status is MemoryStatus.ACTIVE
-    assert (await env.store.get(existing.id, USER_A)).status is MemoryStatus.SUPERSEDED
+    assert (await env.store.get(existing.id)).status is MemoryStatus.SUPERSEDED
     assert sink.types() == [MEMORY_UPDATED]
     assert sink.events[0][1]["actions"] == {"UPDATE": 1}
     assert len(await _active(env)) == 1
@@ -714,7 +705,7 @@ async def test_an_update_supersedes_the_target(env: Env) -> None:
 @pytest.mark.asyncio
 async def test_an_invalidate_keeps_the_content_but_drops_it_from_active(env: Env) -> None:
     content = "用户偏好用 pnpm 安装依赖"
-    existing = await env.service.create(make_draft(content=content), USER_A)
+    existing = await env.service.create(make_draft(content=content))
     await env.index.upsert(existing)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
@@ -723,7 +714,7 @@ async def test_an_invalidate_keeps_the_content_but_drops_it_from_active(env: Env
 
     assert result is not None
     assert result.outcome is MemoryJobOutcome.COMMITTED
-    stored = await env.store.get(existing.id, USER_A)
+    stored = await env.store.get(existing.id)
     assert stored.status is MemoryStatus.INVALIDATED
     assert stored.content == content                # §5.4.2：内容保留
     assert await _active(env) == []
@@ -731,60 +722,49 @@ async def test_an_invalidate_keeps_the_content_but_drops_it_from_active(env: Env
 
 
 @pytest.mark.asyncio
-async def test_a_project_candidate_cannot_invalidate_a_user_global_memory(env: Env) -> None:
-    content = "用户偏好用 pnpm 安装依赖"
-    existing = await env.service.create(make_draft(content=content), USER_A)
+async def test_a_candidate_with_a_project_category_can_invalidate_a_project_fact(
+    env: Env,
+) -> None:
+    """#1495：作用域过滤退役后，剩下的判据是"目标在模型看得见的集合里"。
+
+    `project_fact` 只是内容类目；同一条 active 记录被交到裁决面前就能被撤回。
+    """
+    content = "项目使用 pnpm 安装依赖"
+    existing = await env.service.create(make_draft(content=content))
     await env.index.upsert(existing)
-    project_candidate = _candidate(scope="project")
+    project_candidate = _candidate(
+        content=content,
+        payload={"kind": "semantic", "subject": "包管理器", "fact": "项目使用 pnpm",
+                 "category": "project_fact"})
     invoker = FakeInvoker(
         formation=[_formation_candidates(project_candidate)],
         adjudication=[_adjudication(_invalidate(existing.id))],
     )
-    job = await _claimed(env, trusted=PROJECT_X)
-
-    _job, result, _sink = await _run(env, invoker, job=job)
-
-    assert result is not None and result.outcome is MemoryJobOutcome.NO_WRITE
-    assert (await env.store.get(existing.id, USER_A)).status is MemoryStatus.ACTIVE
-
-
-@pytest.mark.asyncio
-async def test_a_project_candidate_can_invalidate_a_same_project_memory(env: Env) -> None:
-    content = "用户偏好用 pnpm 安装依赖"
-    existing = await env.service.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id=PROJECT_X.project_id,
-                   content=content), PROJECT_X)
-    await env.index.upsert(existing)
-    project_candidate = _candidate(scope="project")
-    invoker = FakeInvoker(
-        formation=[_formation_candidates(project_candidate)],
-        adjudication=[_adjudication(_invalidate(existing.id))],
-    )
-    job = await _claimed(env, trusted=PROJECT_X)
+    job = await _claimed(env)
 
     _job, result, _sink = await _run(env, invoker, job=job)
 
     assert result is not None and result.outcome is MemoryJobOutcome.COMMITTED
-    assert (await env.store.get(existing.id, PROJECT_X)).status is MemoryStatus.INVALIDATED
+    assert (await env.store.get(existing.id)).status is MemoryStatus.INVALIDATED
 
 
 @pytest.mark.asyncio
-async def test_an_action_naming_someone_elses_memory_is_discarded(env: Env) -> None:
-    """§6.3 末句：目标归属由运行时校验。别人的 id 不是"失败"，是**该条动作被丢弃**。"""
-    stranger = await env.service.create(
-        make_draft(content="别人的记忆"),
-        TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-b"))
+async def test_an_action_naming_a_memory_the_model_never_saw_is_discarded(env: Env) -> None:
+    """§6.3 末句：目标由运行时校验。没交给模型的 id 不是"失败"，是**该条动作被丢弃**。
+
+    #1495：归属已不是判定依据，剩下的是那条**安全**判据——模型只能改它看得见的目标。
+    """
+    unseen = await env.service.create(make_draft(content="没有交给模型的那条当前事实"))
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
-        adjudication=[_adjudication(_update(stranger.id, content="改掉别人的"))])
+        adjudication=[_adjudication(_update(unseen.id, content="改掉没看到的"))])
     _job, result, sink = await _run(env, invoker)
 
     assert result is not None
     assert result.outcome is MemoryJobOutcome.NO_WRITE
     assert result.written == ()
     assert sink.events == []
-    assert (await env.store.get(stranger.id, TrustedMemoryIdentity(
-        tenant_id="tenant-a", user_id="user-b"))).content == "别人的记忆"
+    assert (await env.store.get(unseen.id)).content == "没有交给模型的那条当前事实"
 
 
 @pytest.mark.asyncio
@@ -795,12 +775,10 @@ async def test_a_discarded_action_does_not_take_down_the_rest_of_the_batch(env: 
     后者是存储/索引真坏了。若一条越权动作能让整批回滚，一次模型误判就会连累同批里
     完全合法的记忆——那是把"模型犯错"放大成"这次作业白跑"。
     """
-    stranger = await env.service.create(
-        make_draft(content="别人的记忆"),
-        TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-b"))
+    unseen = await env.service.create(make_draft(content="没有交给模型的那条当前事实"))
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate(), _candidate(content="第二条候选"))],
-        adjudication=[_adjudication(_update(stranger.id, content="改掉别人的"),
+        adjudication=[_adjudication(_update(unseen.id, content="改掉没看到的"),
                                     _add(content="用户偏好用 pnpm 装依赖"))])
     job, result, sink = await _run(env, invoker)
 
@@ -811,8 +789,7 @@ async def test_a_discarded_action_does_not_take_down_the_rest_of_the_batch(env: 
     assert sink.types() == [MEMORY_UPDATED]
     assert sink.events[0][1]["actions"] == {"ADD": 1}
     assert (await env.jobs.get(job.job_id)).state["discarded"] == {"target_unauthorized": 1}
-    assert (await env.store.get(stranger.id, TrustedMemoryIdentity(
-        tenant_id="tenant-a", user_id="user-b"))).content == "别人的记忆"
+    assert (await env.store.get(unseen.id)).content == "没有交给模型的那条当前事实"
 
 
 # --------------------------------------------------------------------------------------
@@ -1166,13 +1143,13 @@ async def test_a_failed_apply_leaves_zero_records_and_a_degraded_job(env: Env) -
     """AC6 的"提交前"窗口：副作用抛异常 ⇒ 整体回滚 + 一次降级终态（零记录）。"""
 
     class ExplodingWriter:
-        async def create_in(self, connection, draft, trusted):
+        async def create_in(self, connection, draft):
             raise RuntimeError("index side down")
 
-        async def update_in(self, connection, previous_id, draft, trusted):
+        async def update_in(self, connection, previous_id, draft):
             raise RuntimeError("unreachable")
 
-        async def invalidate_in(self, connection, memory_id, trusted):
+        async def invalidate_in(self, connection, memory_id):
             raise RuntimeError("unreachable")
 
     invoker = FakeInvoker(
@@ -1226,13 +1203,13 @@ async def test_an_interrupted_job_recovers_to_exactly_one_outcome(env: Env) -> N
     """AC6 的"formation 完成后"窗口：崩溃后 lease 到期被接手，收敛到一个终态、一条记录。"""
 
     class ExplodingWriter:
-        async def create_in(self, connection, draft, trusted):
+        async def create_in(self, connection, draft):
             raise RuntimeError("crash window")
 
-        async def update_in(self, connection, previous_id, draft, trusted):
+        async def update_in(self, connection, previous_id, draft):
             raise RuntimeError("unreachable")
 
-        async def invalidate_in(self, connection, memory_id, trusted):
+        async def invalidate_in(self, connection, memory_id):
             raise RuntimeError("unreachable")
 
     first_invoker = FakeInvoker(
@@ -1245,7 +1222,7 @@ async def test_an_interrupted_job_recovers_to_exactly_one_outcome(env: Env) -> N
 
     # 崩溃点更早的形态：job 停在非终态、lease 到期 ⇒ 另一个 worker 接手重跑。
     stalled = await env.jobs.enqueue(
-        idempotency_key="run-2", trusted=USER_A, session_id="session-1")
+        idempotency_key="run-2", session_id="session-1")
     recovery_now = datetime.now(UTC)
     await env.jobs.claim(worker_id="dead-worker", now=recovery_now - timedelta(hours=1))
     recovered = await env.jobs.claim(worker_id="worker-2", now=recovery_now)
@@ -1289,7 +1266,7 @@ async def test_adjudication_sees_bounded_relevant_active_memories(env: Env) -> N
     # 命中条件是 `query in content`，所以让既有记忆的内容包含候选内容才能命中。检索语义
     # 本身属 MEM-V2-6，这里只钉"执行器把检索结果按最小可见面喂给了裁决"。
     content = "用户偏好用 pnpm 安装依赖"
-    existing = await env.service.create(make_draft(content=content), USER_A)
+    existing = await env.service.create(make_draft(content=content))
     # 写记录与索引收敛是两件事（`MemoryV2Service.search` 刻意不顺手 flush）：这里显式
     # 扮演 relay 跑过一遍，否则检索看不到刚写的那条。
     #
@@ -1309,10 +1286,10 @@ async def test_adjudication_sees_bounded_relevant_active_memories(env: Env) -> N
                              if c.stage is MemoryModelStage.ADJUDICATION)
     memories = adjudication_call.payload["relevant_memories"]
     assert memories == [{"memory_id": existing.id, "kind": "semantic",
-                         "scope": "user_global", "content": content}]
+                         "content": content}]
     assert "candidates" in adjudication_call.payload
-    assert adjudication_call.payload["trusted_context"] == {"project_available": False}
     assert "project_id" not in json.dumps(adjudication_call.payload, ensure_ascii=False)
+    assert "scope" not in json.dumps(adjudication_call.payload, ensure_ascii=False)
     assert "`target_memory_id` must be copied exactly as it appears" \
         in adjudication_call.system_prompt
     assert "direct user evidence establishes the active fact is no longer true" \
@@ -1333,7 +1310,8 @@ async def test_the_formation_call_carries_the_safe_projection(env: Env) -> None:
         {"ref": "e1", "role": "user", "text": "请以后都用 pnpm 装依赖"},
         {"ref": "e2", "role": "assistant", "text": "好的"},
     ]
-    assert call.payload["trusted_context"] == {"project_available": False}
+    # #1495：`trusted_context` 随项目路由一起退役——payload 里不再有它。
+    assert "trusted_context" not in call.payload
     # AC9 的另一半：真实事件 id 不进模型输入——模型只能引投影发给它的别名。
     assert "u:1" not in json.dumps(call.payload, ensure_ascii=False)
     assert "project-x" not in json.dumps(call.payload, ensure_ascii=False)
@@ -1351,8 +1329,7 @@ async def test_the_formation_call_carries_the_safe_projection(env: Env) -> None:
         in call.system_prompt
     assert "episodic is one specific event and its outcome" in call.system_prompt
     assert "procedural is a repeatable procedure supported by evidence" in call.system_prompt
-    assert "Never return `project_id`; Runtime binds it from trusted context" \
-        in call.system_prompt
+    assert "There is no scope or project field to copy or return" in _ADJUDICATION_PROMPT
     assert "Keep payload nested under its candidate" in call.system_prompt
     assert '"payload":{"kind":"semantic"' in call.system_prompt
     assert call.max_output_tokens == 4000
@@ -1360,55 +1337,58 @@ async def test_the_formation_call_carries_the_safe_projection(env: Env) -> None:
 
 
 @pytest.mark.asyncio
-async def test_project_memory_uses_boolean_model_context_and_runtime_project_binding(
+async def test_project_fact_is_written_without_any_routing_context_in_the_prompt(
     env: Env,
 ) -> None:
     project_candidate = _candidate(
-        scope="project", content="项目使用 pnpm 安装依赖",
+        content="项目使用 pnpm 安装依赖",
         payload={"kind": "semantic", "subject": "包管理器", "fact": "项目使用 pnpm",
                  "category": "project_fact"})
     invoker = FakeInvoker(
         formation=[_formation_candidates(project_candidate)],
         adjudication=[_adjudication(_add(
-            scope="project", content="项目使用 pnpm 安装依赖",
+            content="项目使用 pnpm 安装依赖",
             payload={"kind": "semantic", "subject": "包管理器", "fact": "项目使用 pnpm",
                      "category": "project_fact"}))],
     )
-    job = await _claimed(env, trusted=PROJECT_X)
+    job = await _claimed(env)
 
     _job, result, _sink = await _run(env, invoker, job=job)
 
     assert result is not None and result.outcome is MemoryJobOutcome.COMMITTED
-    assert [call.payload["trusted_context"] for call in invoker.calls] == [
-        {"project_available": True}, {"project_available": True},
-    ]
     assert all("project-x" not in json.dumps(call.payload, ensure_ascii=False)
                for call in invoker.calls)
-    project_memories = await env.store.list_active(
-        PROJECT_X, scope=MemoryScope.PROJECT, limit=10)
-    assert len(project_memories) == 1
-    assert project_memories[0].project_id == PROJECT_X.project_id
+    assert all("trusted_context" not in call.payload for call in invoker.calls)
+    project_memories = await env.store.active_records()
+    assert [record.content for record in project_memories] == ["项目使用 pnpm 安装依赖"]
 
 
 @pytest.mark.asyncio
-async def test_project_candidate_without_trusted_project_context_never_reaches_adjudication(
+async def test_candidate_carrying_a_retired_scope_field_never_reaches_adjudication(
     env: Env,
 ) -> None:
-    project_candidate = _candidate(
-        scope="project", content="项目使用 pnpm 安装依赖",
+    """#1495：模型再输出 `scope` 就是契约违约（`extra="forbid"`），不静默丢字段。
+
+    "项目候选在没有可信项目上下文时不到裁决"这条旧判据随作用域一起退役；留下的
+    可测行为是：**旧字段本身**是解析失败，候选不会漏进裁决与落盘。
+    """
+    project_candidate = _candidate(content="项目使用 pnpm 安装依赖",
         payload={"kind": "semantic", "subject": "包管理器", "fact": "项目使用 pnpm",
                  "category": "project_fact"})
+    project_candidate["scope"] = "project"  # 退役字段：模型越界输出
+    # 解析失败会触发**一次**结构提醒修复重试（R9 修订）；两次都被拒 ⇒ fail-closed。
     invoker = FakeInvoker(
-        formation=[_formation_candidates(project_candidate)], adjudication=[])
+        formation=[_formation_candidates(project_candidate)] * 2, adjudication=[])
 
-    job, result, _sink = await _run(env, invoker)
+    _job, result, _sink = await _run(env, invoker)
 
-    assert result is not None and result.outcome is MemoryJobOutcome.NO_WRITE
-    assert [call.stage for call in invoker.calls] == [MemoryModelStage.FORMATION]
-    assert (await env.store.list_active(USER_A, scope=MemoryScope.USER_GLOBAL, limit=10)) == []
-    stored_job = await env.jobs.get(job.job_id)
-    assert stored_job is not None
-    assert stored_job.state["rejected"] == {"project_context_unavailable": 1}
+    assert result is not None and result.stage is MemoryJobStage.DEGRADED
+    assert result.reason == DegradedReason.INVALID_MODEL_OUTPUT.value
+    assert result.written == ()
+    assert [call.stage for call in invoker.calls] == [
+        MemoryModelStage.FORMATION, MemoryModelStage.FORMATION,
+    ]
+    assert await env.store.active_records() == []
 
 
 @pytest.mark.asyncio
@@ -1426,7 +1406,6 @@ async def test_project_candidate_without_trusted_project_context_never_reaches_a
             id="kind",
         ),
         pytest.param({"tier": "profile"}, id="tier"),
-        pytest.param({"scope": "project"}, id="scope"),
     ],
 )
 async def test_adjudication_cannot_change_candidate_classification(
@@ -1451,7 +1430,33 @@ async def test_adjudication_cannot_change_candidate_classification(
         if name == "schema" and data.get("schema_valid") is False
     )
     assert schema_failure["reason_code"] == "adjudication_classification_mismatch"
-    assert await env.store.list_active(USER_A, scope=MemoryScope.USER_GLOBAL, limit=10) == []
+    assert await env.store.active_records() == []
+
+
+@pytest.mark.asyncio
+async def test_adjudication_cannot_reintroduce_the_retired_scope_field(env: Env) -> None:
+    """#1495：`scope` 不再是"另一个分类字段"，而是**契约外字段**（`extra="forbid"`）。
+
+    判别性：它现在在**解析**层就被拒（修复重试后仍失败 ⇒ INVALID_MODEL_OUTPUT），
+    不再走到分类比对；若哪天 scope 被悄悄放回结果模型，这条会变红。
+    """
+    observations: list[tuple[str, dict]] = []
+    bad = _add()
+    bad["scope"] = "project"
+    invoker = FakeInvoker(
+        formation=[_formation_candidates(_candidate())],
+        adjudication=[_adjudication(bad), _adjudication(bad)],
+    )
+
+    _job, result, _sink = await _run(
+        env, invoker,
+        observer=lambda name, metadata: observations.append((name, metadata)),
+    )
+
+    assert result is not None and result.stage is MemoryJobStage.DEGRADED
+    assert result.reason == DegradedReason.INVALID_MODEL_OUTPUT.value
+    assert result.written == ()
+    assert await env.store.active_records() == []
 
 
 # --------------------------------------------------------------------------------------
@@ -1570,7 +1575,7 @@ async def test_the_alias_is_translated_back_to_the_real_event_id_before_it_is_st
         job, worker_id="worker-1", run_events=events, roles=_roles(), sink=RecordingSink())
 
     assert result is not None and result.outcome is MemoryJobOutcome.COMMITTED
-    stored = await env.store.get(result.written[0].id, USER_A)
+    stored = await env.store.get(result.written[0].id)
     assert stored.source_event_ids == [RUN_UUID]
     assert stored.evidence[0].hash == hashlib.sha256("请用 pnpm".encode()).hexdigest()
     formation_payload = json.dumps(invoker.calls[0].payload, ensure_ascii=False)

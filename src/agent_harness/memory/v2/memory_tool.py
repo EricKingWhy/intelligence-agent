@@ -33,8 +33,8 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from agent_harness.memory.types import memory_session_var
 from agent_harness.memory.v2 import origin
 from agent_harness.memory.v2.commands import (
+    authorize_memory_use,
     current_user_message,
-    trusted_identity_for_session,
 )
 from agent_harness.memory.v2.commit import MemoryCommit, MemoryCommitError
 from agent_harness.memory.v2.guidance import MEMORY_GUIDANCE
@@ -312,9 +312,8 @@ class MemoryTool(Tool):
             return None
         token = origin.set_origin(origin.FOREGROUND)
         try:
-            session_id = memory_session_var.get() or ""
-            trusted = trusted_identity_for_session(session_id, self._workspace_index)
-            decision = evaluate_gate(await self._service.get_settings(trusted))
+            authorize_memory_use()
+            decision = evaluate_gate(await self._service.get_settings())
         finally:
             origin.reset_origin(token)
         if decision.allow:
@@ -324,7 +323,7 @@ class MemoryTool(Tool):
             # 选不中的 old_text 不进待审区：批准它只会再失败一次。与直接写入的响应同形，
             # 模型照样能拿 current_entries 自纠。
             return _result(error, payload["target"])
-        staged = await self._staged.stage(payload, pins, trusted)
+        staged = await self._staged.stage(payload, pins)
         return ToolResult.success(
             message=f"{decision.message} Pending id: {staged.id}.",
             data={
@@ -369,9 +368,9 @@ class MemoryTool(Tool):
             return None
         session_id = memory_session_var.get() or ""
         try:
-            trusted = trusted_identity_for_session(session_id, self._workspace_index)
+            authorize_memory_use()
         except PermissionError:
-            logger.warning("memory projection skipped (%s): no trusted identity", args.target)
+            logger.warning("memory projection skipped (%s): memory use not authorized", args.target)
             return {
                 "created": 0, "deleted": 0, "skipped": [], "pending": True,
                 "desired": 0, "unreadable": [],
@@ -388,7 +387,7 @@ class MemoryTool(Tool):
                 event_id = source.event_id if source is not None else None
         try:
             return await self._service.project_tool_write(
-                args.target, response, trusted,
+                args.target, response,
                 session_id=session_id or None, event_id=event_id,
                 operations=args.operations_payload() if args.operations is not None else None,
                 content=args.content_or_alias() if args.action != "remove" else None,

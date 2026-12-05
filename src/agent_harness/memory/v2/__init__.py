@@ -20,16 +20,13 @@ from agent_harness.memory.v2.types import (
     MemoryKind,
     MemoryPayload,
     MemoryRecordV2,
-    MemoryScope,
+    MemoryRoutingRetired,
     MemoryStatus,
     MemoryTier,
     ProceduralPayload,
     SemanticCategory,
     SemanticPayload,
     SourceType,
-    TrustedMemoryIdentity,
-    UntrustedIdentityError,
-    assert_trusted_identity,
 )
 
 __all__ = [
@@ -39,7 +36,7 @@ __all__ = [
     "MemoryKind",
     "MemoryPayload",
     "MemoryRecordV2",
-    "MemoryScope",
+    "MemoryRoutingRetired",
     "MemoryStatus",
     "MemoryTier",
     "MemoryV2Capability",
@@ -47,7 +44,4 @@ __all__ = [
     "SemanticCategory",
     "SemanticPayload",
     "SourceType",
-    "TrustedMemoryIdentity",
-    "UntrustedIdentityError",
-    "assert_trusted_identity",
 ]

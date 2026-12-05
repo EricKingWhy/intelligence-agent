@@ -117,12 +117,10 @@ from agent_harness.memory.v2.types import (
     EvidenceItem,
     MemoryDraftV2,
     MemoryRecordV2,
-    MemoryScope,
     MemoryStatus,
     SourceType,
-    TrustedMemoryIdentity,
 )
-from agent_harness.memory.v2.write_approval import BLOCKED_REASON, _identity
+from agent_harness.memory.v2.write_approval import BLOCKED_REASON
 from agent_harness.model.config import ModelConfig
 from agent_harness.model.fallback import is_transient_model_error
 from agent_harness.session import RUN_COMPLETED, USER_MESSAGE, Session, SessionEvent
@@ -220,7 +218,7 @@ _FORMATION_PROMPT = (
     "at least one candidate and set the top-level `skip_reason` to null; `skip_reason` is "
     "top-level only and never a candidate field.\n"
     "Each candidate needs kind (semantic | episodic | procedural), tier "
-    "(profile | collection), scope (user_global | project), content (self-contained, "
+    "(profile | collection), content (self-contained, "
     "at most 500 characters), a matching typed payload, importance and strength in "
     "0..1, and evidence items {event_id, role, excerpt}. Cite an event by copying the "
     "`ref` value that item carries in the payload into `event_id` (refs look like e1, "
@@ -251,15 +249,14 @@ _FORMATION_PROMPT = (
     "under its candidate; never move "
     "payload fields to the candidate level. One valid CANDIDATES shape is "
     '{"decision":"CANDIDATES","candidates":[{"kind":"semantic",'
-    '"tier":"collection","scope":"user_global","content":"...",'
+    '"tier":"collection","content":"...",'
     '"payload":{"kind":"semantic","subject":"...","fact":"...",'
     '"category":"preference"},"importance":0.8,"strength":0.8,'
     '"evidence":[{"event_id":"e1","role":"user","excerpt":"..."}],'
     '"sensitivity":"ordinary","sensitive_category":null}],"skip_reason":null}.\n'
-    "Do not add candidate fields beyond those listed above. The input's "
-    "`trusted_context.project_available` says whether a trusted current project exists. "
-    "Use project scope only for facts tied to that project and only when this is true. "
-    "Never return `project_id`; Runtime binds it from trusted context.\n"
+    "Do not add candidate fields beyond those listed above. There is no scope or project "
+    "field: what a memory is about is carried by its content and body, never by a "
+    "classification label; the runtime stores every candidate in the same place.\n"
     "Choose kind by the evidence: semantic is a durable fact, preference, profile, "
     "project fact, or constraint; episodic is one specific event and its outcome; "
     "procedural is a repeatable procedure supported by evidence. Do not turn one event "
@@ -290,18 +287,17 @@ _ADJUDICATION_PROMPT = (
     "reason_code is one of durable_new, enrich_existing, contradicts_existing, "
     "user_authority_wins, duplicate, insufficient_evidence, procedural_threshold_not_met, "
     "policy_rejected.\n"
-    "A `result` uses the same content fields as a candidate (without sensitivity or "
-    "project_id): kind, tier, scope, content, payload, importance, strength, evidence. "
+    "A `result` uses the same content fields as a candidate (without sensitivity): "
+    "kind, tier, content, payload, importance, strength, evidence. "
     "Formation owns the candidate classification: for every non-null result, copy its "
-    "kind, tier, and scope exactly from the corresponding candidate. Adjudication chooses "
-    "the action and may refine content, but must never reclassify or change tier or scope. "
+    "kind and tier exactly from the corresponding candidate. Adjudication chooses "
+    "the action and may refine content, but must never reclassify or change tier. "
     "Refining content means condensing or clarifying, never replacing: copy the user's "
     "exact names, values, quantities, and key terms into the result content; do not "
     "paraphrase them away. If an action would require changing any of those "
     "classification fields, return NOOP. Runtime rejects "
     "any mismatch and writes nothing. "
-    "The input's `trusted_context.project_available` is only a boolean; never return "
-    "`project_id`, because Runtime binds it from trusted context. Copy "
+    "There is no scope or project field to copy or return; never add one. Copy "
     "every `evidence` item's `event_id` from the candidate unchanged — those values are "
     "the payload's refs and a rewritten one can no longer be resolved.\n"
     "Candidates reaching this stage have already passed Runtime's deterministic R5 gate. "
@@ -476,16 +472,15 @@ class MemoryRecordWriter(Protocol):
     ——provider 边界没变，只是多了一个"在别人事务里干活"的入口。
     """
 
-    async def create_in(self, connection: aiosqlite.Connection, draft: MemoryDraftV2,
-                        trusted: TrustedMemoryIdentity, *,
+    async def create_in(self, connection: aiosqlite.Connection, draft: MemoryDraftV2, *,
                         memory_id: str | None = None) -> MemoryRecordV2: ...
 
     async def update_in(self, connection: aiosqlite.Connection, previous_id: str,
-                        draft: MemoryDraftV2, trusted: TrustedMemoryIdentity, *,
+                        draft: MemoryDraftV2, *,
                         new_memory_id: str | None = None) -> MemoryRecordV2: ...
 
-    async def invalidate_in(self, connection: aiosqlite.Connection, memory_id: str,
-                            trusted: TrustedMemoryIdentity) -> MemoryRecordV2: ...
+    async def invalidate_in(self, connection: aiosqlite.Connection,
+                            memory_id: str) -> MemoryRecordV2: ...
 
     async def mirror_committed(
         self, records: Sequence[MemoryRecordV2], *,
@@ -497,8 +492,7 @@ class MemoryRecordWriter(Protocol):
 class MemorySearcher(Protocol):
     """`capability.MemoryV2Capability` 的检索面（执行器只用到这一个方法）。"""
 
-    async def search(self, query: str, trusted: TrustedMemoryIdentity, *, scope: MemoryScope,
-                     limit: int) -> list[MemoryRecordV2]: ...
+    async def search(self, query: str, *, limit: int) -> list[MemoryRecordV2]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -657,8 +651,8 @@ class MemoryJobExecutor:
         self._limits = limits
         self._clock = clock
         self._observer = observer
-        #: #1461：gate 开时的落点。`Any` 而不是那个类：`write_approval` 已经由本模块
-        #: import（`_identity`），反向标注会让两个模块的依赖方向看起来是双向的。
+        #: #1461：gate 开时的落点。`Any` 而不是那个类：反向标注会把
+        #: `write_approval` 的依赖方向拉进本模块，看起来像双向依赖。
         self._blocked = blocked
 
     # ----------------------------------------------------------------------------------
@@ -691,10 +685,9 @@ class MemoryJobExecutor:
         run_id = next((event.run_id for event in run_events if event.run_id), None)
         state = _RunState()
         progress = _Progress(state)
-        scope = "project" if getattr(job.trusted, "project_id", None) else "user_global"
         self._observe("job", {
             "job_id": job_id, "session_id": job.session_id, "run_id": run_id,
-            "stage": job.stage.value, "outcome": "started", "scope": scope,
+            "stage": job.stage.value, "outcome": "started",
         })
         if roles.primary is None:
             return await self._degrade(job, worker_id=worker_id, run_id=run_id, sink=sink,
@@ -754,7 +747,7 @@ class MemoryJobExecutor:
                 "stage": MemoryJobStage.FORMING.value,
                 "outcome": formation.decision.value,
                 "skip_reason": _skip_reason(formation),
-                "candidates": state.candidates, "scope": scope,
+                "candidates": state.candidates,
                 "latency_ms": int((self._clock() - formation_started) * 1000),
             })
             if formation.decision is FormationDecision.NO_MEMORY:
@@ -762,12 +755,11 @@ class MemoryJobExecutor:
                     job, worker_id=worker_id, reason=_skip_reason(formation), state=state,
                     run_id=run_id, sink=sink)
             selection = select_candidates(formation.candidates, events=run_events,
-                                          explicit_remember=explicit_remember, refs=refs,
-                                          trusted_project_id=job.trusted.project_id)
+                                          explicit_remember=explicit_remember, refs=refs)
             state.accepted = len(selection.accepted)
             state.rejected = _tally(item.reason.value for item in selection.rejected)
             self._observe("selection", {
-                "job_id": job_id, "stage": "selection", "scope": scope,
+                "job_id": job_id, "stage": "selection",
                 "candidates": len(formation.candidates), "accepted": state.accepted,
                 "rejected_count": len(selection.rejected),
                 "safety_outcome": "accepted" if selection.accepted else "no_write",
@@ -789,15 +781,15 @@ class MemoryJobExecutor:
                 progress=progress, fallback_enabled=fallback_enabled)
             self._observe("adjudication", {
                 "job_id": job_id, "stage": MemoryJobStage.ADJUDICATING.value,
-                "scope": scope, "candidates": len(selection.accepted),
+                "candidates": len(selection.accepted),
                 "actions": _tally(item.action.value for item in verdicts),
                 "schema_valid": True,
                 "latency_ms": int((self._clock() - adjudication_started) * 1000),
             })
-            actions = []
-            for candidate, verdict in zip(selection.accepted, verdicts):
-                if verdict.action is not AdjudicationAction.NOOP:
-                    actions.append((verdict, candidate.scope))
+            actions = [
+                verdict for verdict in verdicts
+                if verdict.action is not AdjudicationAction.NOOP
+            ]
             if not actions:
                 return await self._complete_quietly(
                     job, worker_id=worker_id, reason=None, state=state, run_id=run_id,
@@ -999,13 +991,10 @@ class MemoryJobExecutor:
         别名就指到了别的事件上——那正是这个洞的形态（模型引的 `e2` 与运行时翻回的 id 对
         不上），所以只留一条产生路径。
         """
-        memories = await self._relevant(_run_query(run_events), job.trusted)
+        memories = await self._relevant(_run_query(run_events))
         formation_input = build_formation_input(
             run_events, history=history, similar_memories=memories)
         payload = formation_input.to_prompt_payload()
-        payload["trusted_context"] = {
-            "project_available": job.trusted.project_id is not None,
-        }
         result = await self._invoke_parsed(
             MemoryModelStage.FORMATION, _FORMATION_PROMPT, payload,
             parse=parse_formation_result, job=job, roles=roles,
@@ -1018,14 +1007,11 @@ class MemoryJobExecutor:
         fallback_enabled: bool = True,
     ) -> tuple[list[AdjudicationResult], tuple[MemoryRecordV2, ...]]:
         memories = await self._relevant(
-            "\n".join(candidate.content for candidate in candidates), job.trusted)
+            "\n".join(candidate.content for candidate in candidates))
         payload = {
             "candidates": [candidate.model_dump(mode="json") for candidate in candidates],
             "relevant_memories": [_memory_payload(item) for item in
                                   project_memories(memories)],
-            "trusted_context": {
-                "project_available": job.trusted.project_id is not None,
-            },
         }
         verdicts = await self._invoke_parsed(
             MemoryModelStage.ADJUDICATION, _ADJUDICATION_PROMPT, payload,
@@ -1040,8 +1026,7 @@ class MemoryJobExecutor:
         if any(
             verdict.result is not None
             and (verdict.result.kind is not candidate.kind
-                 or verdict.result.tier is not candidate.tier
-                 or verdict.result.scope is not candidate.scope)
+                 or verdict.result.tier is not candidate.tier)
             for candidate, verdict in zip(candidates, verdicts, strict=True)
         ):
             self._observe("schema", {
@@ -1205,22 +1190,15 @@ class MemoryJobExecutor:
         self._observe("schema", _schema_metadata(job, stage, None, repair_used=False))
         return parsed
 
-    async def _relevant(self, query: str, trusted: TrustedMemoryIdentity) -> list[MemoryRecordV2]:
-        """取与本轮（或候选）相关的 active 记忆；两个作用域合并，投影层再截到 10 条。
+    async def _relevant(self, query: str) -> list[MemoryRecordV2]:
+        """取与本轮（或候选）相关的**当前**记忆；投影层再截到 10 条。
 
-        没有可信项目上下文时**不检索** `project`：那不是"空结果"，而是"这次调用没有项目
-        视野"（与 store 的既有语义一致）。
+        #1495：不再合并 user_global / project 两个作用域——检索面只有一份当前事实。
         """
         if not query.strip():
             return []
-        scopes = [MemoryScope.USER_GLOBAL]
-        if trusted.project_id is not None:
-            scopes.append(MemoryScope.PROJECT)
-        found: list[MemoryRecordV2] = []
-        for scope in scopes:
-            found.extend(await self._searcher.search(
-                query[:_MAX_QUERY_CHARS], trusted, scope=scope, limit=MAX_SIMILAR_MEMORIES))
-        return found
+        return list(await self._searcher.search(
+            query[:_MAX_QUERY_CHARS], limit=MAX_SIMILAR_MEMORIES))
 
     # ----------------------------------------------------------------------------------
     # 落盘与终态
@@ -1228,7 +1206,7 @@ class MemoryJobExecutor:
 
     async def _apply(
         self, job: MemoryFormationJob, *, worker_id: str,
-        actions: Sequence[tuple[AdjudicationResult, MemoryScope]],
+        actions: Sequence[AdjudicationResult],
         state: _RunState, run_id: str | None,
         sink: MemoryJobEventSink | None, refs: Mapping[str, str],
         relevant_memories: Sequence[MemoryRecordV2],
@@ -1260,11 +1238,10 @@ class MemoryJobExecutor:
             records: list[MemoryRecordV2] = []
             superseded: list[MemoryRecordV2] = []
             written: dict[str, int] = {}
-            for index, (verdict, candidate_scope) in enumerate(actions):
+            for index, verdict in enumerate(actions):
                 try:
                     produced = await self._apply_one(
                         connection, verdict, job=job, refs=refs,
-                        candidate_scope=candidate_scope,
                         relevant_memories=relevant_memories,
                         memory_id=_record_id_for(job.job_id, index))
                 except (PermissionError, KeyError, ValueError, _UnresolvedEvidence) as error:
@@ -1350,7 +1327,6 @@ class MemoryJobExecutor:
             "memory_ids": [record.id for record in committed],
             "actions": dict(state.actions),
             "kind_counts": _tally(record.kind.value for record in committed),
-            "scope": committed[0].scope.value if committed else "user_global",
         })
         _emit(sink, MEMORY_UPDATED, {
             "count": len(committed),
@@ -1365,7 +1341,7 @@ class MemoryJobExecutor:
 
     async def _apply_blocked(
         self, job: MemoryFormationJob, *, worker_id: str,
-        actions: Sequence[tuple[AdjudicationResult, MemoryScope]],
+        actions: Sequence[AdjudicationResult],
         state: _RunState, run_id: str | None,
         sink: MemoryJobEventSink | None, refs: Mapping[str, str],
         relevant_memories: Sequence[MemoryRecordV2],
@@ -1377,9 +1353,9 @@ class MemoryJobExecutor:
         1. **校验段（零写入）**：逐条复现写路径的校验与 draft 构造，异常集合与 `_apply`
            完全相同（逐条隔离、同样经 `_discard_key` 归因）。校验不过的动作不落行——
            给用户一条注定 promote 失败的待办是更坏的拒绝。
-        2. **落行段**：存活集按 identity 分组（一个 job 至多两组：user_global / project），
-           逐组查重后插行。行里存的是**已解析的写入意图**（refs 已翻成真实 event_id、
-           pin 已钉住），所以 promote 不需要 job 与 refs 就能重放。
+        2. **落行段**：存活集是**一组**（#1495：没有身份/作用域可分组），查重后插一行。
+           行里存的是**已解析的写入意图**（refs 已翻成真实 event_id、pin 已钉住），
+           所以 promote 不需要 job 与 refs 就能重放。
 
         与 job 终态同事务是 AC7① 的机制根：崩溃 ⇒ 全回滚 ⇒ job 非终态、零 blocked 行，
         恢复扫描重跑一次即可，不会留下半批待办。提交后**不**调 `mirror_committed`
@@ -1394,10 +1370,10 @@ class MemoryJobExecutor:
         async def work(_connection: aiosqlite.Connection) -> tuple[str, ...]:
             surviving: list[dict[str, Any]] = []
             written: dict[str, int] = {}
-            for verdict, candidate_scope in actions:
+            for verdict in actions:
                 try:
                     item = _blocked_action(
-                        verdict, job=job, refs=refs, candidate_scope=candidate_scope,
+                        verdict, job=job, refs=refs,
                         relevant_memories=relevant_memories)
                 except (PermissionError, KeyError, ValueError, _UnresolvedEvidence) as error:
                     key = _discard_key(error)
@@ -1409,12 +1385,11 @@ class MemoryJobExecutor:
             if not surviving:
                 # 与写路径同一出口：一条都不成立就不是"被拦下"，是没什么可写的（AC2）。
                 raise _NothingToApply
-            for identity, project_id, group in _blocked_groups(job, surviving):
+            for group in _blocked_groups(surviving):
                 blocked_id = await blocked.insert(
-                    job_id=job.job_id, identity=identity,
-                    project_id=project_id, payload={"actions": group})
+                    job_id=job.job_id, payload={"actions": group})
                 if blocked_id is None:
-                    # 同 identity 同内容已经有人处置过：不再问第二遍（票面 §4.3）。
+                    # 同内容已经有人处置过：不再问第二遍（票面 §4.3）。
                     state.suppressed_duplicates += 1
                 else:
                     state.blocked_ids.append(blocked_id)
@@ -1441,7 +1416,6 @@ class MemoryJobExecutor:
             "blocked_ids": list(blocked_ids),
             "suppressed_duplicates": state.suppressed_duplicates,
             "actions": dict(state.actions),
-            "scope": "project" if job.trusted.project_id else "user_global",
         })
         return MemoryJobResult(
             job_id=job.job_id, stage=MemoryJobStage.COMPLETED,
@@ -1452,7 +1426,7 @@ class MemoryJobExecutor:
     async def _apply_one(
         self, connection: aiosqlite.Connection, verdict: AdjudicationResult, *,
         job: MemoryFormationJob, refs: Mapping[str, str],
-        candidate_scope: MemoryScope, relevant_memories: Sequence[MemoryRecordV2],
+        relevant_memories: Sequence[MemoryRecordV2],
         memory_id: str,
     ) -> _AppliedAction:
         """把一条裁决变成一次存储写入；不合格的目标/内容让异常穿出去给调用方归因。
@@ -1468,23 +1442,20 @@ class MemoryJobExecutor:
         if verdict.action is AdjudicationAction.INVALIDATE:
             assert verdict.target_memory_id is not None  # 契约保证（§6.3）
             _validate_adjudication_target(
-                verdict.target_memory_id, candidate_scope=candidate_scope,
-                trusted=job.trusted, relevant_memories=relevant_memories)
+                verdict.target_memory_id, relevant_memories=relevant_memories)
             return _AppliedAction(await self._writer.invalidate_in(
-                connection, verdict.target_memory_id, job.trusted))
+                connection, verdict.target_memory_id))
         content = verdict.result
         assert content is not None  # ADD / UPDATE 的契约保证，见 formation.AdjudicationResult
         draft = _draft_from(content, job, refs)
         if verdict.action is AdjudicationAction.ADD:
             return _AppliedAction(await self._writer.create_in(
-                connection, draft, job.trusted, memory_id=memory_id))
+                connection, draft, memory_id=memory_id))
         assert verdict.target_memory_id is not None
         _validate_adjudication_target(
-            verdict.target_memory_id, candidate_scope=candidate_scope,
-            trusted=job.trusted, relevant_memories=relevant_memories)
+            verdict.target_memory_id, relevant_memories=relevant_memories)
         record = await self._writer.update_in(
-            connection, verdict.target_memory_id, draft, job.trusted,
-            new_memory_id=memory_id)
+            connection, verdict.target_memory_id, draft, new_memory_id=memory_id)
         previous = next(
             memory for memory in relevant_memories
             if memory.id == verdict.target_memory_id)
@@ -1536,9 +1507,7 @@ class MemoryJobExecutor:
             "stage": state.phase, "reason_code": reason.value,
             "attempt_count": state.attempts, "fallback_used": state.fallback_used,
             "candidates": state.candidates, "accepted": state.accepted,
-            "rejected": sum(state.rejected.values()), "scope": (
-                "project" if getattr(job.trusted, "project_id", None) else "user_global"
-            ),
+            "rejected": sum(state.rejected.values()),
         })
         _emit(sink, MEMORY_DEGRADED, {
             "operation": "formation",
@@ -1596,20 +1565,19 @@ class _Progress:
 
 
 def _validate_adjudication_target(
-    memory_id: str, *, candidate_scope: MemoryScope,
-    trusted: TrustedMemoryIdentity, relevant_memories: Sequence[MemoryRecordV2],
+    memory_id: str, *, relevant_memories: Sequence[MemoryRecordV2],
 ) -> None:
-    """更新/失效只能命中本次裁决可见且与候选同作用域的记录。"""
+    """更新/失效只能命中本次裁决**实际交给模型**的当前事实。
+
+    #1495：作用域一致性不再校验（契约里已没有 scope）。剩下这一条恰恰是安全的那条：
+    模型只能改它看得见的目标，凭空编出来的 id 一律拒绝。
+    """
     target = next((memory for memory in relevant_memories if memory.id == memory_id), None)
     if target is None:
         # A target the model did not receive is not authorized for this action, even if
-        # that id happens to exist in the store. Keep cross-user attempts in the existing
+        # that id happens to exist in the store. Keep such attempts in the existing
         # target_unauthorized diagnostic bucket instead of disguising them as missing ids.
         raise PermissionError("adjudication target was not in the supplied relevant memories")
-    if target.scope is not candidate_scope:
-        raise PermissionError("adjudication target scope does not match candidate")
-    if target.scope is MemoryScope.PROJECT and target.project_id != trusted.project_id:
-        raise PermissionError("adjudication target is outside the trusted project")
 
 
 def _draft_from(
@@ -1632,8 +1600,7 @@ def _draft_from(
     if not source_event_ids:
         raise _UnresolvedEvidence
     return MemoryDraftV2(
-        kind=content.kind, tier=content.tier, scope=content.scope,
-        project_id=(job.trusted.project_id if content.scope is MemoryScope.PROJECT else None),
+        kind=content.kind, tier=content.tier,
         content=content.content, payload=content.payload,
         importance=content.importance, strength=content.strength,
         source_type=SourceType.AUTOMATIC, source_session_id=job.session_id,
@@ -1657,7 +1624,7 @@ def _record_id_for(job_id: str, index: int) -> str:
 
 def _blocked_action(
     verdict: AdjudicationResult, *, job: MemoryFormationJob, refs: Mapping[str, str],
-    candidate_scope: MemoryScope, relevant_memories: Sequence[MemoryRecordV2],
+    relevant_memories: Sequence[MemoryRecordV2],
 ) -> dict[str, Any]:
     """#1461：把一条裁决变成**可重放的写入意图**（`_apply_blocked` 的校验段）。
 
@@ -1668,22 +1635,18 @@ def _blocked_action(
     if verdict.action is AdjudicationAction.INVALIDATE:
         assert verdict.target_memory_id is not None  # 契约保证（§6.3）
         _validate_adjudication_target(
-            verdict.target_memory_id, candidate_scope=candidate_scope,
-            trusted=job.trusted, relevant_memories=relevant_memories)
-        return {"action": "invalidate", "scope": candidate_scope.value, "draft": None,
+            verdict.target_memory_id, relevant_memories=relevant_memories)
+        return {"action": "invalidate", "draft": None,
                 "pin": _pin(_target(verdict.target_memory_id, relevant_memories))}
     content = verdict.result
     assert content is not None  # ADD / UPDATE 的契约保证，见 formation.AdjudicationResult
     draft = _draft_from(content, job, refs)
     if verdict.action is AdjudicationAction.ADD:
-        return {"action": "add", "scope": candidate_scope.value,
-                "draft": draft.model_dump(mode="json"), "pin": None}
+        return {"action": "add", "draft": draft.model_dump(mode="json"), "pin": None}
     assert verdict.target_memory_id is not None
     _validate_adjudication_target(
-        verdict.target_memory_id, candidate_scope=candidate_scope,
-        trusted=job.trusted, relevant_memories=relevant_memories)
-    return {"action": "update", "scope": candidate_scope.value,
-            "draft": draft.model_dump(mode="json"),
+        verdict.target_memory_id, relevant_memories=relevant_memories)
+    return {"action": "update", "draft": draft.model_dump(mode="json"),
             "pin": _pin(_target(verdict.target_memory_id, relevant_memories))}
 
 
@@ -1701,29 +1664,19 @@ def _pin(record: MemoryRecordV2) -> dict[str, Any]:
 
 
 def _blocked_groups(
-    job: MemoryFormationJob, actions: Sequence[dict[str, Any]],
-) -> list[tuple[str, str | None, list[dict[str, Any]]]]:
-    """按 identity 分组（一个 job 至多两组：`user_global` / `project`）。
+    actions: Sequence[dict[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """把一批动作折成**一次**插行（#1495：没有身份/作用域可分组）。
 
-    行 = **一组同 identity 的动作**，不是一条动作：promote 要在一笔事务里放行整组，
-    逐条放行会造出 block 时从未存在过的混合状态（设计 §3/§4）。
+    行 = **一组动作**，不是一条动作：promote 要在一笔事务里放行整组，逐条放行会造出
+    block 时从未存在过的混合状态（设计 §3/§4）。
     """
-    groups: list[tuple[str, str | None, list[dict[str, Any]]]] = []
-    for scope in (MemoryScope.USER_GLOBAL, MemoryScope.PROJECT):
-        group = [item for item in actions if item["scope"] == scope.value]
-        if not group:
-            continue
-        project_id = job.trusted.project_id if scope is MemoryScope.PROJECT else None
-        trusted = TrustedMemoryIdentity(
-            tenant_id=job.tenant_id, user_id=job.user_id, project_id=project_id)
-        groups.append((_identity(trusted), project_id, group))
-    return groups
+    return [list(actions)] if actions else []
 
 
 def _memory_payload(memory: ProjectedMemory) -> dict[str, Any]:
     """裁决输入里的既有记忆：与 formation 侧同一套最小可见面（无身份字段）。"""
-    return {"memory_id": memory.memory_id, "kind": memory.kind, "scope": memory.scope,
-            "content": memory.content}
+    return {"memory_id": memory.memory_id, "kind": memory.kind, "content": memory.content}
 
 
 def _run_query(run_events: Sequence[SessionEvent]) -> str:
@@ -1788,8 +1741,8 @@ def _discard_key(error: BaseException) -> str:
     `_UnresolvedEvidence` 在前（它是 `ValueError` 的子类，先判才不会落进末条）；
     `MemoryContentRejected` 次之（#1440 P4：它是 `PermissionError` 的子类，但"内容被拒"
     不是越权，混进 `target_unauthorized` 会让诊断读错因）；`PermissionError` 再其次
-    （`UntrustedIdentityError` 是它的子类，而"越权"比"冲突"更值得单独看见——把越权归进
-    "冲突"会让一次跨用户的 UPDATE 尝试看起来像一次普通版本竞争）。
+    （模型点名了一条它没看到的当前事实；"没授权"比"冲突"更值得单独看见——把越权归进
+    "冲突"会让一次越界 UPDATE 尝试看起来像一次普通版本竞争）。
     """
     if isinstance(error, _UnresolvedEvidence):
         return "evidence_unresolved"

@@ -16,7 +16,6 @@ from fastapi.testclient import TestClient
 from agent_harness.config import Settings
 from agent_harness.identity import IdentityContext
 from agent_harness.memory.v2.capability import MemoryV2Service
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.web.app import create_app
 from tests.memory.v2._records import make_draft
 
@@ -54,7 +53,6 @@ async def _seed(client: TestClient, content: str):
     return await wiring.memory_v2.create(
         make_draft(content=content,
                    source_event_ids=[hashlib.sha256(content.encode()).hexdigest()]),
-        TrustedMemoryIdentity(_ALICE.tenant_id, _ALICE.user_id),
     )
 
 
@@ -64,7 +62,7 @@ async def test_journey_endpoint_returns_cards_nodes_and_empty_edges(app_client) 
     _registry, wiring = await app_client.app.state.agent.get_wiring()
     assert wiring.memory_v2 is not None
     updated = await wiring.memory_v2.update(
-        first.id, make_draft(content="改版：偏好 npm"), TrustedMemoryIdentity("acme", "alice"))
+        first.id, make_draft(content="改版：偏好 npm"))
 
     response = app_client.get("/api/memory-journey", headers=_auth(_ALICE))
 

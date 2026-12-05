@@ -39,7 +39,7 @@ export interface MemoriesState {
   hasMore: boolean;
   paginationLimitReached: boolean;
   pending: ReadonlySet<string>;
-  remove: (memoryId: string, projectId?: string) => Promise<void>;
+  remove: (memoryId: string) => Promise<void>;
   loadMore: () => Promise<void>;
   retry: () => Promise<void>;
   retryFailedPage: () => Promise<void>;
@@ -53,9 +53,7 @@ export function useMemories(filters: MemoryFilters = EMPTY_FILTERS): MemoriesSta
   const query = filters.q?.trim() ?? '';
   const kind = filters.kind;
   const status = filters.status;
-  const scope = filters.scope;
-  const projectId = filters.project_id;
-  const filterKey = JSON.stringify([query, kind ?? '', status ?? '', scope ?? '', projectId ?? '']);
+  const filterKey = JSON.stringify([query, kind ?? '', status ?? '']);
   const activeFilterKey = useRef(filterKey);
   useLayoutEffect(() => {
     activeFilterKey.current = filterKey;
@@ -64,9 +62,7 @@ export function useMemories(filters: MemoryFilters = EMPTY_FILTERS): MemoriesSta
     ...(query ? { q: query } : {}),
     ...(kind ? { kind } : {}),
     ...(status ? { status } : {}),
-    ...(scope ? { scope } : {}),
-    ...(projectId ? { project_id: projectId } : {}),
-  }), [query, kind, status, scope, projectId]);
+  }), [query, kind, status]);
 
   const [page, setPage] = useState<PageState>({
     key: '',
@@ -206,14 +202,14 @@ export function useMemories(filters: MemoryFilters = EMPTY_FILTERS): MemoriesSta
     }, [filterKey, loadMore, page.failedMoreOffset, page.key, page.nextOffset, retry],
   );
 
-  const remove = useCallback(async (memoryId: string, projectId?: string) => {
+  const remove = useCallback(async (memoryId: string) => {
     if (pending.has(memoryId)) return;
     const retainedLimit = refetchLimit(currentRows.length);
     setPending((previous) => new Set(previous).add(memoryId));
     let deleted = false;
     try {
       deleted = await withTimeout(
-        deleteMemoryRecord(memoryId, projectId), DELETE_TIMEOUT_MS, '删除请求',
+        deleteMemoryRecord(memoryId), DELETE_TIMEOUT_MS, '删除请求',
       );
       if (!deleted) throw new MemoryError(200, '后端未确认删除，该条记忆仍在。');
     } catch (error) {

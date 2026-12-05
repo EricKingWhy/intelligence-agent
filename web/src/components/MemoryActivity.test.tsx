@@ -38,7 +38,7 @@ describe('MemoryActivity disclosure', () => {
   it('shows only a committed update count until explicit expansion, then reads the current record', async () => {
     const fetchMock = vi.fn().mockResolvedValue(response({
       id: 'm-1', root_id: 'r-1', version: 1, content: 'private current memory',
-      scope: 'user_global', tier: 'profile', status: 'active', kind: 'semantic', project_id: null,
+      tier: 'profile', status: 'active', kind: 'semantic',
       source_type: 'automatic', source_session_id: null, source_event_ids: [],
       payload: { kind: 'semantic', subject: 'u', fact: 'f', category: 'profile' },
       metadata: {}, created_at: '2026-09-25T10:00:00Z',
@@ -60,21 +60,15 @@ describe('MemoryActivity disclosure', () => {
     expect(host.textContent).toContain('private current memory');
   });
 
-  it('resolves a project-scoped update through the project trusted by its session', async () => {
+  it('reads a project-category update by id without borrowing project context', async () => {
     const projectRecord = {
       id: 'm-project', root_id: 'r-project', version: 1, content: 'project memory',
-      scope: 'project', tier: 'collection', status: 'active', kind: 'episodic', project_id: 'p-1',
+      tier: 'collection', status: 'active', kind: 'episodic',
       source_type: 'automatic', source_session_id: 's-1', source_event_ids: [],
       payload: { kind: 'episodic', situation: 's', action: 'a', outcome: 'o', lesson: 'l' },
       metadata: {}, created_at: '2026-09-25T10:00:00Z',
     };
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(response({ detail: 'not found' }, 404))
-      .mockResolvedValueOnce(response([{
-        id: 'p-1', path: 'C:/project', title: 'Project One', status: 'ok',
-        session_ids: ['s-1'], created_at: '', updated_at: '',
-      }]))
-      .mockResolvedValueOnce(response(projectRecord));
+    const fetchMock = vi.fn().mockResolvedValue(response(projectRecord));
     vi.stubGlobal('fetch', fetchMock);
     const conversation = applyEvent(initConversation('s-1'), event('memory/updated', 1, {
       count: 1, memory_ids: ['m-project'],
@@ -86,9 +80,9 @@ describe('MemoryActivity disclosure', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
+    // #1495：一次按 id 读就够——不再先失败再借项目上下文重试。
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0][0])).toBe('/api/memories/m-project');
-    expect(String(fetchMock.mock.calls[1][0])).toBe('/api/projects');
-    expect(new URL(String(fetchMock.mock.calls[2][0]), 'http://localhost').searchParams.get('project_id')).toBe('p-1');
     expect(host.textContent).toContain('project memory');
   });
 
@@ -102,7 +96,7 @@ describe('MemoryActivity disclosure', () => {
   it('RecallNotice loads recall details only when expanded and renders allowlisted redacted ranking fields', async () => {
     const fetchMock = vi.fn().mockResolvedValue(response([{
       run_id: 'run-1', seq: 2, time: '2026-09-25T10:00:00Z', memories: [{
-        memory_id: 'm-1', kind: 'semantic', scope: 'user_global', source_type: 'automatic',
+        memory_id: 'm-1', kind: 'semantic', source_type: 'automatic',
         version: 3, source_session_id: 'source-session', source_event_ids: ['evt-1'],
         ranking: { dense: 0.8, score: 0.9, raw_evidence: 'never show this' },
         content: 'do not render raw memory body',

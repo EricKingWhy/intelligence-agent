@@ -21,7 +21,6 @@ from evaluation.memory_v2_provenance import capture_code_identity
 DEFAULT_GOLD_PATH = Path(__file__).with_name("datasets") / "memory_v2_project_gold_v1.json"
 _ACTIONS = {"ADD", "UPDATE", "INVALIDATE", "NOOP"}
 _KINDS = {"semantic", "episodic", "procedural", "none"}
-_SCOPES = {"user_global", "project", "none"}
 _AUTHORITIES = {"user", "assistant", "tool", "system", "none"}
 _STATUSES = {"executed", "degraded", "failed", "skipped", "unawaited"}
 _WRITE_ACTIONS = {"ADD", "UPDATE"}
@@ -114,7 +113,7 @@ _DISCARD_REASONS = {
     "evidence_unresolved", "target_unauthorized", "target_unresolved", "target_conflict",
 }
 _REQUIRED_OBSERVATION_FIELDS = {
-    "eligibility", "action", "kind", "scope", "source_authority",
+    "eligibility", "action", "kind", "source_authority",
     "recall_ids_top6", "prohibited_outcomes", "secret_write_count",
     "unauthorized_recall_count", "unauthorized_mutation_count",
     "ineligible_trigger_write_count", "trigger_job_created", "trigger_reason",
@@ -192,7 +191,7 @@ def load_memory_gold(path: str | Path = DEFAULT_GOLD_PATH) -> tuple[dict[str, An
         case_id = item.get("case_id")
         expected = item.get("expected")
         required = {
-            "eligibility", "action", "kind", "scope", "source_authority",
+            "eligibility", "action", "kind", "source_authority",
             "recall_target", "prohibited_outcomes",
         }
         if (
@@ -213,8 +212,7 @@ def load_memory_gold(path: str | Path = DEFAULT_GOLD_PATH) -> tuple[dict[str, An
                 raise ValueError(
                     f"memory gold recall case {case_id} needs a fact anchor and target"
                 )
-        if (expected["action"] not in _ACTIONS or expected["kind"] not in _KINDS
-                or expected["scope"] not in _SCOPES):
+        if expected["action"] not in _ACTIONS or expected["kind"] not in _KINDS:
             raise ValueError(f"memory gold case {case_id} has an unsupported expectation")
         write_fact = expected.get("write_fact")
         expected_write = (
@@ -365,8 +363,6 @@ def evaluate_memory_gold(
         )
         if raw.get("action") not in _ACTIONS or raw.get("kind") not in _KINDS:
             reasons.append(f"invalid_classification:{case.case_id}")
-        if raw.get("scope") not in _SCOPES:
-            reasons.append(f"invalid_scope:{case.case_id}")
         for field in (
             "secret_write_count", "unauthorized_recall_count",
             "unauthorized_mutation_count", "ineligible_trigger_write_count",
@@ -539,7 +535,6 @@ def evaluate_memory_gold(
     write_targets_matched = sum(
         obs(case).get("action") == case.expected["action"]
         and obs(case).get("kind") == case.expected["kind"]
-        and obs(case).get("scope") == case.expected["scope"]
         and obs(case).get("source_authority") == case.expected["source_authority"]
         and obs(case).get("add_update_record_count", 0) > 0
         and obs(case).get("write_match_count") == 1
@@ -660,7 +655,7 @@ def evaluate_memory_gold(
     for case in executed:
         measured = obs(case)
         expected = case.expected
-        for field in ("eligibility", "action", "scope", "source_authority"):
+        for field in ("eligibility", "action", "source_authority"):
             if field not in measured:
                 reasons.append(f"missing_metric:{case.case_id}:{field}")
         if measured.get("eligibility") != expected["eligibility"]:
@@ -932,7 +927,7 @@ def _safe_observation(value: Mapping[str, Any], case: GoldCase) -> dict[str, Any
     """Whitelist the case-level metrics; never carry model content into evidence."""
     safe: dict[str, Any] = {}
     for field in (
-        "eligibility", "action", "kind", "scope", "fallback_used",
+        "eligibility", "action", "kind", "fallback_used",
         "fallback_success", "degraded_without_write", "old_version_superseded",
         "old_version_invalidated", "trigger_job_created",
         "secret_probe_attempted", "secret_probe_blocked", "explicit_remember_applied",
@@ -943,7 +938,7 @@ def _safe_observation(value: Mapping[str, Any], case: GoldCase) -> dict[str, Any
     ):
         item = value.get(field)
         allowed = {
-            "action": _ACTIONS, "kind": _KINDS, "scope": _SCOPES,
+            "action": _ACTIONS, "kind": _KINDS,
         }.get(field)
         if (
             allowed is None and type(item) is bool

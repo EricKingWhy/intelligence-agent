@@ -635,7 +635,6 @@ class _MemorySettingsContextProvider:
         import logging
 
         from agent_harness.identity import get_identity_context
-        from agent_harness.memory.v2.types import TrustedMemoryIdentity
         from agent_harness.session import run_context_var
         from agent_harness.session.event import MEMORY_DEGRADED
 
@@ -643,9 +642,8 @@ class _MemorySettingsContextProvider:
         if "user" not in identity.scopes:
             return []
         try:
-            settings = await self._service.get_settings(
-                TrustedMemoryIdentity(identity.tenant_id, identity.user_id),
-            )
+            # #1495：设置不再按身份分片；`"user"` scope 的判定是**授权**，留着不动。
+            settings = await self._service.get_settings()
         except Exception as error:  # noqa: BLE001 — optional memory failure must not block a run.
             logging.getLogger(__name__).warning(
                 "V2 memory settings unavailable; skipping automatic recall (%s)",

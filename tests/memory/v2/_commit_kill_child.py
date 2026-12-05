@@ -34,12 +34,10 @@ import agent_harness.memory.v2.write_approval as write_approval_module
 from agent_harness.memory.v2 import write_approval as approval
 from agent_harness.memory.v2.commit import build_markdown_commit
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore, entry_digest
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.memory.v2.write_approval import StagedWriteStore
 
 BARRIER = "AT_WINDOW"
 
-LOCAL = TrustedMemoryIdentity(tenant_id="local", user_id="local")
 
 
 def _stall() -> None:
@@ -98,7 +96,7 @@ async def _run(window: str, root: Path, argument: str, extras: list[str]) -> Non
 
         write_approval_module.write_json = _write_json  # type: ignore[assignment]
         staged = StagedWriteStore(commit.root, commit)
-        await staged.approve(staged_id, LOCAL)
+        await staged.approve(staged_id)
         return
 
     raise AssertionError(f"unknown kill window: {window}")

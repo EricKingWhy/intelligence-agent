@@ -308,3 +308,63 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
     按该裁决开票（本条目由 #1656 派工落地）。
   - **该条不构成准入**：本节沿用 §7 开头的口径 —— 本节条目只把读数落盘、供协调员按 F1–F5 接手，
     **不得**读成「已登记 flake、可放上必需路径」。
+
+
+---
+
+## 8. 已准入 flake 登记
+
+> 本节条目按 §1 的 F1–F5 逐项填写、读数落盘；与 §7「既有红观测」的区别是：§7 **不构成准入**，
+> 本节**构成准入**。准入 ≠ 永久豁免：F5 的累计计数与「移出必需路径」在条目内如实维护。
+
+### 8.1 `tests/session/test_multiturn_delivery.py::test_deliver_skips_cancelled_and_delivers_one`（#1495）
+
+- **F1 具名 / 签名 / 触发命令 / 树 SHA**
+  - 名称：`tests/session/test_multiturn_delivery.py::test_deliver_skips_cancelled_and_delivers_one`
+  - 失败签名：`agent_harness.session.errors.ActiveRunConflict: session has an active run`，
+    抛出点是 `src/agent_harness/session/service.py` 的 `resume_and_launch` 锁内复查
+    （`self._run_manager.get_active(session_id) is not None`），调用链为
+    `deliver_next_undelivered` → `resume_and_launch`。含义：用例已等到「预热 run 的 `get_active`
+    为 `None` 且 `run/completed` 已落盘」，但满载（2 vCPU 上 `-n 4`）下 `_drive` 的 finally
+    收尾还没跑完，`deliver` 撞上仍在途的 run。**非确定性**：全量里只此一例，隔离跑全绿（见 F2）。
+  - 触发命令（仓根）：
+    1. 全量：`PYTHONPATH=<tree>/src .venv/bin/python -m pytest tests -q -n 4 -p no:randomly --basetemp=<home 下目录>`
+       （2 vCPU，且机器上另有并发负载时）
+    2. 隔离：`PYTHONPATH=<tree>/src .venv/bin/python -m pytest tests/session/test_multiturn_delivery.py::test_deliver_skips_cancelled_and_delivers_one -q -p no:randomly`
+  - 树 SHA：全量读数跑在修复前工作树上（`progress.md` 记录改动面为 79 改 + 1 新文件），该工作树内容
+    随后原样提交为 `bee2da5a4`（`git rev-parse bee2da5a4^{tree}` = `fb20bf1767820ff1ea0682a03d985dcbfbf8c99a`；
+    相对 `9f00ec9ad` 恰为 79 M + 1 A，与记录一致）。本批在 `bee2da5a4` 的干净 worktree 上复跑（见 F2）。
+  - 读数落盘：
+    - 失败现场：`/home/hatch/full1495f.log`（`:1822` 起 traceback、`:3015` FAILED 行；
+      汇总 `:3036` = `30 failed, 9637 passed, 183 skipped, 1 warning, 17 errors in 2098.19s`）
+    - 基线定向读数：`/home/hatch/base1495-same-ids.log`（46 条红项定向重跑，`29 failed, 1 passed, 17 errors`；
+      该节点在基线树上通过）
+    - 本批复跑日志：`~/workspace/ticket-1495/evidence/flake-multiturn-*.log`（见 F2 逐份列名）
+- **F2 同树隔离重跑 ≥2 次全绿**（读数均在 `~/workspace/ticket-1495/evidence/`）
+  - 失败树 `bee2da5a4`（本批新建干净 worktree、无未提交改动）单测隔离 3 次全绿：
+    `flake-multiturn-failtree-1.log`（1 passed / 11.77s）、`-2.log`（1 passed / 5.96s）、
+    `-3.log`（1 passed / 6.61s）。
+  - 修复树（`d30e2b94e` + 修复笔工作树）单测隔离 3 次全绿：
+    `flake-multiturn-serial-{1,2,3}.log`（1 passed；1.00s / 0.91s / 0.78s）。
+  - 修复树整文件 4 次全绿：`flake-multiturn-file-{1,2,3,4}.log`（27 passed ×4；12.76–13.51s）。
+- **F3 零文件交集（机械证明）**
+  - `git diff --name-status 9f00ec9ad bee2da5a4 -- tests/session src/agent_harness/session`：**输出为空**
+    （本票分支相对基线未改会话域任何文件）。
+  - blob 恒等：`tests/session/test_multiturn_delivery.py` 在 `9f00ec9ad`、`bee2da5a4` 与本批 HEAD 上
+    均为 `2986fc57424013c21538bd0a15ea046e732c7a8e`。
+- **F4 基线对照**
+  - 基线树 `9f00ec9ad`：**没有同签名红的观测**——唯一基线读数是上述 46 条定向重跑，该节点通过。
+    因此本条目不是「既有红 waive」（§2 第 1 条不适用），判为负载敏感 flake。
+  - 旁证（同文件、**不同签名**，不登记）：本批在基线 worktree `base1495-wt` 上单跑整文件时，
+    `test_burst_queue_on_idle_session_keeps_every_input` 在 15s 等待上超时
+    （`evidence/flake-multiturn-base-file.log`，`1 failed, 26 passed`）——同文件另一条等待型断言
+    在负载下也会红，与「该文件对机器负载敏感」一致。该条只观测到 1 次、无签名重复，仅记读数备查。
+- **F5 登记与 owner**
+  - 首次观测：2026-10-29（`full1495f.log`，本票全量）。
+  - 累计同签名次数：**1**（本票全量 1 次；基线与修复树上的多次定向 / 整文件跑均未再现）。
+  - 是否移出必需路径：**否**（F5 要求累计 ≥2 次未修才移出；当前 1 次，保留在必需路径，nightly 照跑）。
+  - 独立确认栏：Spec 轴复审（`review-1495-spec.md` 第 52 / 90 行）独立复跑该节点 3/3 绿、
+    `tests/session` 单跑 1188 passed / 4 skipped，结论一致；其原始日志未随报告存档（Spec P3-2 已记为
+    载体缺口），故本条目**不以该读数作为 F2 证据**，F2 只用本批落盘的日志。
+  - 指派 owner / 跟踪票：暂无（首次登记，未达开票阈值）；同一签名累计到 2 次时按 F5 开票并指派。
+- **状态**：**已准入**（F1–F5 齐备；不移出必需路径）。

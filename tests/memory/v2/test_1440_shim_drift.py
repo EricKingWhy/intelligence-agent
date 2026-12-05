@@ -29,11 +29,9 @@ from agent_harness.memory.v2.tools import RememberMemoryV2Tool, _RememberV2Args
 from agent_harness.memory.v2.types import (
     EpisodicPayload,
     MemoryKind,
-    MemoryScope,
     MemoryTier,
     SemanticCategory,
     SemanticPayload,
-    TrustedMemoryIdentity,
 )
 from agent_harness.session import (
     MEMORY_HUMAN_UPDATED,
@@ -54,7 +52,6 @@ from tests.memory.v2._markdown_memory_1353 import (
 )
 
 IDENTITY = IdentityContext("tenant-a", "user-a", ["user"])
-TRUSTED = TrustedMemoryIdentity("tenant-a", "user-a")
 _BAK = re.compile(r"\.bak\.\d+$")
 
 
@@ -94,7 +91,7 @@ class _Workspace:
 
 
 class _WorkspaceIndex:
-    """最小 `workspace_of_session` 面：只提供 `trusted_identity_for_session` 需要的 id。"""
+    """最小 `workspace_of_session` 面：只提供会话绑定的 workspace id。"""
 
     def workspace_of_session(self, session_id: str) -> _Workspace:
         return _Workspace("proj-1")
@@ -150,7 +147,7 @@ async def test_remember_tool_uses_soft_check_to_accept_paraphrase_and_reject_fab
     assert not fabricated.ok
     assert fabricated.error_code is ErrorCode.INVALID_ARGUMENT
     assert "依据" in fabricated.message  # 软校验文案，不是身份/凭证分支
-    assert {record.content for record in await store.list_records(TRUSTED)} == {
+    assert {record.content for record in await store.list_records()} == {
         "My diagnosis is lupus", "I prefer oolong tea",
     }
 
@@ -190,7 +187,7 @@ async def test_soft_check_strips_edge_punctuation_like_the_baseline(
 
     for result in (period, quotes, chinese):
         assert result.ok, result.message
-    assert {record.content for record in await store.list_records(TRUSTED)} == {
+    assert {record.content for record in await store.list_records()} == {
         "I have lupus.", '"I have lupus"', "我喜欢喝茶。",
     }
     # 剥标点只影响边缘比较，不放宽防编造：句号版本仍必须在本轮消息里有依据。
@@ -265,8 +262,8 @@ async def test_remember_tool_persists_inferred_record_through_service_create(
 ):
     """§1 AC2 执行面：只传 content 也能写入，且记录经 `service.create` 落在派生层。
 
-    同时覆盖消融发现的 scope 交互：project 上下文下 profile 档位仍必须是
-    `user_global`（§4.2：画像不随项目走），collection 档位才落 `project`。
+    #1495：档位仍决定落点（profile → USER.md，collection → MEMORY.md），但**不再有
+    作用域/项目**这两级：`target="user"` 的画像与普通集合条目走同一条 content 路径。
     """
     service, store = service_store
     sessions = JsonlSessionStore(root=tmp_path / "sessions")
@@ -290,22 +287,19 @@ async def test_remember_tool_persists_inferred_record_through_service_create(
     assert collection.ok, collection.message
     assert profile.ok, profile.message
 
-    project_identity = TrustedMemoryIdentity("tenant-a", "user-a", project_id="proj-1")
     records = {
         record.content: record
-        for record in await store.list_records(project_identity)
+        for record in await store.list_records()
     }
     collection_record = records["The release branch is release/2026-10"]
     assert collection_record.kind is MemoryKind.SEMANTIC
     assert collection_record.tier is MemoryTier.COLLECTION
-    assert collection_record.scope is MemoryScope.PROJECT
-    assert collection_record.project_id == "proj-1"
 
     profile_record = records["I prefer dark mode"]
     assert profile_record.kind is MemoryKind.SEMANTIC
     assert profile_record.tier is MemoryTier.PROFILE
-    assert profile_record.scope is MemoryScope.USER_GLOBAL
-    assert profile_record.project_id is None
+    for retired in ("scope", "project_id", "tenant_id", "user_id"):
+        assert not hasattr(profile_record, retired)
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +423,7 @@ async def test_threat_and_secret_rejections_surface_their_real_reason(
         assert result.error_code is ErrorCode.PERMISSION_DENIED
         assert needle in result.message, result.message
         assert "身份无权" not in result.message, result.message
-    assert await store.list_records(TRUSTED) == []
+    assert await store.list_records() == []
 
 
 @pytest.mark.asyncio

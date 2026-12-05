@@ -38,9 +38,17 @@ from agent_harness.memory.v2.markdown_store import (
     ENTRY_DELIMITER,
     entry_digest,
 )
-from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.write_approval import APPROVING_LEASE
-from tests.memory.v2._records import RAW_COLUMN_NAMES
+
+#: #1495 之前 `memory_v2_records` 的列序（**含**旧路由列）。本文件盘点的是旧库，
+#: 所以列清单必须是旧的；`tests.memory.v2._records.RAW_COLUMN_NAMES` 现在描述的是
+#: 新形状，拿它建旧表只能得到"没有 scope 列"的错误。
+LEGACY_RECORD_COLUMNS = (
+    "memory_id", "schema_version", "root_id", "version", "kind", "tier", "scope",
+    "tenant_id", "user_id", "project_id", "content", "payload", "status", "importance",
+    "strength", "source_type", "source_session_id", "source_event_ids", "evidence",
+    "valid_at", "invalidated_at", "superseded_by", "created_at", "updated_at",
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -64,7 +72,7 @@ def _record_row(
     identity: dict | None = None,
 ) -> dict:
     who = identity or _IDENTITY_A
-    row = dict.fromkeys(RAW_COLUMN_NAMES)
+    row = dict.fromkeys(LEGACY_RECORD_COLUMNS)
     row.update(
         memory_id=memory_id, schema_version=2, root_id=root_id or f"r-{memory_id}",
         version=version, kind=kind, tier=tier, scope="user_global",
@@ -135,6 +143,21 @@ _TOMBSTONES = (
 #: 五个 owner 在 #1494 之前的状态表；本文件测的是**旧库一次性盘点**，所以夹具
 #: 显式建出旧 schema（新代码不再创建它们，见 ADR-0058 D2–D7）。
 _LEGACY_DDL = """
+CREATE TABLE IF NOT EXISTS memory_v2_records (
+    memory_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
+    root_id TEXT NOT NULL, version INTEGER NOT NULL,
+    kind TEXT NOT NULL, tier TEXT NOT NULL, scope TEXT NOT NULL,
+    tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, project_id TEXT,
+    content TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
+    importance REAL NOT NULL, strength REAL NOT NULL,
+    source_type TEXT NOT NULL, source_session_id TEXT,
+    source_event_ids TEXT NOT NULL, evidence TEXT NOT NULL,
+    valid_at TEXT, invalidated_at TEXT, superseded_by TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(root_id, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS memory_v2_one_active
+    ON memory_v2_records(root_id) WHERE status = 'active';
 CREATE TABLE IF NOT EXISTS memory_v2_settings (
     tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
     extraction_enabled INTEGER NOT NULL, recall_enabled INTEGER NOT NULL,
@@ -242,7 +265,8 @@ async def _seed(
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True)
     database = workspace / "memory-v2.db"
-    await SqliteMemoryV2Store(database).initialize()
+    # 刻意**不**调 `SqliteMemoryV2Store.initialize()`：那会把 #1495 之前的派生态表
+    # 重建成无路由形状。本文件盘点的正是那个旧形状，所以直接建旧 schema。
     _create_legacy_tables(database)
     _insert_records(database, _DEFAULT_RECORDS if records is None else records)
     _insert_settings(database, _EQUAL_SETTINGS if settings_rows is None else settings_rows)

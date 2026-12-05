@@ -163,7 +163,6 @@ def _formation_reply(payload: Mapping[str, Any]) -> str:
             candidates.append({
                 "kind": "semantic",
                 "tier": fact.tier,
-                "scope": "user_global",
                 "content": fact.content,
                 "payload": {
                     "kind": "semantic",
@@ -192,7 +191,7 @@ def _formation_reply(payload: Mapping[str, Any]) -> str:
 
 
 def _adjudication_reply(payload: Mapping[str, Any]) -> str:
-    """每个候选都 ADD；结果字段照抄候选（契约要求 kind/tier/scope 与候选一致）。"""
+    """每个候选都 ADD；结果字段照抄候选（契约要求 kind/tier 与候选一致）。"""
     results = []
     for candidate in payload.get("candidates") or []:
         results.append({
@@ -202,7 +201,6 @@ def _adjudication_reply(payload: Mapping[str, Any]) -> str:
             "result": {
                 "kind": candidate["kind"],
                 "tier": candidate["tier"],
-                "scope": candidate["scope"],
                 "content": candidate["content"],
                 "payload": candidate["payload"],
                 "importance": candidate["importance"],

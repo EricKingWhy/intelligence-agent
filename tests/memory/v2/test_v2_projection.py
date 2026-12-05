@@ -115,10 +115,9 @@ def _record(
     memory_id: str = "mem-1",
     *,
     kind: str = "semantic",
-    scope: str = "user_global",
     content: str = "用户偏好用 pnpm 安装依赖",
 ) -> MemoryRecordV2:
-    """一条**通过完整信封校验**的记录：project 作用域自动补 project_id。"""
+    """一条**通过完整信封校验**的记录（#1495：没有归属字段可填）。"""
     payload = {
         "semantic": {"kind": "semantic", "subject": "包管理器", "fact": "偏好 pnpm",
                      "category": "preference"},
@@ -129,9 +128,7 @@ def _record(
     }[kind]
     return MemoryRecordV2(
         id=memory_id, root_id=memory_id, version=1,
-        tenant_id="tenant-secret", user_id="user-secret",
-        kind=kind, tier="collection", scope=scope, content=content, payload=payload,
-        project_id="proj-1" if scope == "project" else None,
+        kind=kind, tier="collection", content=content, payload=payload,
         importance=0.5, strength=0.5, source_type="automatic",
         source_session_id="s", source_event_ids=["e1"],
         evidence=[{"role": "user", "excerpt": "…", "hash": "h"}],
@@ -559,7 +556,7 @@ def test_up_to_ten_similar_memories_are_projected_with_four_fields_only() -> Non
         run_events=[], similar_memories=[_record(f"mem-{i}") for i in range(3)],
     )
     assert payload["similar_memories"] == [
-        {"memory_id": f"mem-{i}", "kind": "semantic", "scope": "user_global",
+        {"memory_id": f"mem-{i}", "kind": "semantic",
          "content": "用户偏好用 pnpm 安装依赖"}
         for i in range(3)
     ]
@@ -575,13 +572,13 @@ def test_more_than_ten_similar_memories_keep_the_retrieval_order_head() -> None:
 
 
 def test_memory_identity_fields_never_reach_the_model() -> None:
-    """R2 末句：模型输出不得提供可信身份，投影也不得把身份喂给它——
-    跨租户 / 跨用户的数据边界不该出现在记忆模型的视野里。"""
+    """R2 末句 + #1495：投影的相似记忆只有 `{memory_id, kind, content}` 三个字段。
+
+    曾经这里断言的是"租户/用户值不出现"；现在源头就没有这些字段，所以直接钉字段集
+    ——多出一列（哪怕是 owner_id 换名）就红。
+    """
     payload = _payload(run_events=[], similar_memories=[_record()])
-    text = _json(payload)
-    assert "tenant-secret" not in text
-    assert "user-secret" not in text
-    assert "tenant_id" not in text
+    assert payload["similar_memories"][0].keys() == {"memory_id", "kind", "content"}
 
 
 def test_memory_payload_and_evidence_never_reach_the_model() -> None:
@@ -600,18 +597,15 @@ def test_a_secret_smuggled_into_a_stored_memory_is_cut_before_the_model_sees_it(
     assert payload["similar_memories"][0]["content"].endswith(SECRET_PLACEHOLDER)
 
 
-def test_memory_kind_and_scope_are_projected_as_plain_strings() -> None:
+def test_memory_kind_is_projected_as_a_plain_string() -> None:
     payload = _payload(
         run_events=[],
         similar_memories=[
             _record("mem-e", kind="episodic"),
-            _record("mem-p", kind="procedural", scope="project"),
+            _record("mem-p", kind="procedural"),
         ],
     )
-    assert [(m["kind"], m["scope"]) for m in payload["similar_memories"]] == [
-        ("episodic", "user_global"),
-        ("procedural", "project"),
-    ]
+    assert [m["kind"] for m in payload["similar_memories"]] == ["episodic", "procedural"]
 
 
 def test_no_similar_memories_is_a_quiet_empty_list() -> None:

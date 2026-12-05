@@ -34,12 +34,10 @@ from agent_harness.memory.v2.types import (
     EvidenceItem,
     MemoryDraftV2,
     MemoryKind,
-    MemoryScope,
     MemoryTier,
     SemanticCategory,
     SemanticPayload,
     SourceType,
-    TrustedMemoryIdentity,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,8 +72,6 @@ def draft_for(
     return MemoryDraftV2(
         kind=MemoryKind.SEMANTIC,
         tier=MemoryTier.COLLECTION,
-        scope=MemoryScope.USER_GLOBAL,
-        project_id=None,
         content=content,
         payload=SemanticPayload(
             kind="semantic", subject=_SUBJECT[target], fact=content, category=_CATEGORY[target],
@@ -126,7 +122,7 @@ def _known_entries(
 
 async def project_entry(
     store: SqliteMemoryV2Store, target: str, content: str,
-    trusted: TrustedMemoryIdentity, *, session_id: str | None = None,
+    *, session_id: str | None = None,
     event_id: str | None = None,
 ) -> str:
     """投影一条条目；返回 ``created`` / ``existing`` / ``skipped``。
@@ -134,23 +130,21 @@ async def project_entry(
     ``existing`` 覆盖两种情形：已投影过（幂等），以及同一文本已在**另一个** target 上
     投影过（跨文件去重——两行会让 `retrieve_memory` 返回两句一模一样的话）。
 
-    去重域是「**目标可见范围内**的任何来源」（设计 §5.3 第 2 条，审查 Corr N2）：服务行
-    本身就是这句话的派生态，再建工具行会让检索命中两次。可见性谓词必须与
-    `keyword_search` 一致，否则会拿一条检索永远看不见的行去抑制投影：只算
-    `USER_GLOBAL`（工具行恒为该 scope，PROJECT 行不该挡住，审查 Corr P2-3），且只算
-    `collection`（`keyword_search` 硬过滤 `tier='collection'`，profile 行在检索侧不存在，
-    让它抑制投影等于这条文本彻底搜不到，审查 Corr C1）。
+    去重域是「**同一 tier（`collection`）内的任何来源**」：服务行本身就是这句话的
+    派生态，再建工具行会让检索命中两次。`scope` / `project` 谓词已随 #1495 退役，
+    这里只剩 tier 一个条件——它必须与 `keyword_search` 一致（那边硬过滤
+    `tier='collection'`），否则会拿一条检索永远看不见的行（profile）去抑制投影，
+    等于这条文本彻底搜不到（审查 Corr C1）。
     """
     content = normalize_entry(content)
     if not content or _skip_reason(content) is not None:
         return "skipped"
     if await store.find_active_by_digest(
-        trusted, entry_digest(content),
-        scope=MemoryScope.USER_GLOBAL, tier=MemoryTier.COLLECTION,
+        entry_digest(content), tier=MemoryTier.COLLECTION,
     ) is not None:
         return "existing"
     await store.create(
-        draft_for(target, content, session_id=session_id, event_id=event_id), trusted,
+        draft_for(target, content, session_id=session_id, event_id=event_id),
         projection_source="tool", projection_target=target,
     )
     return "created"
@@ -158,7 +152,7 @@ async def project_entry(
 
 async def retract_entry(
     store: SqliteMemoryV2Store, markdown: MarkdownMemoryStore, target: str, content: str,
-    trusted: TrustedMemoryIdentity, *, reason: str,
+    *, reason: str,
 ) -> tuple[str, str | None, list[str]]:
     """撤回一条**工具来源** active 行（落 tombstone）；返回 ``(结果, 失败类型, 读不出的文件)``。
 
@@ -180,17 +174,17 @@ async def retract_entry(
         return "absent", None, []
     digest = entry_digest(content)
     outcome, error_type, unreadable = await _retract(
-        store, markdown, target, content, trusted, reason=reason)
+        store, markdown, target, content, reason=reason)
     if outcome in ("deleted", "absent"):
         # `kept` 不清账本：它只说明「这次别删」，不说明「已经一致」。清掉会让另一个
         # 文件里那条权威条目既没有派生行、也没有重试记录（审查 Corr N4）。
-        await store.clear_projection(trusted, target, digest)
+        await store.clear_projection(target, digest)
     return outcome, error_type, unreadable
 
 
 async def _retract(
     store: SqliteMemoryV2Store, markdown: MarkdownMemoryStore, target: str, content: str,
-    trusted: TrustedMemoryIdentity, *, reason: str, present: set[str] | None = None,
+    *, reason: str, present: set[str] | None = None,
     unreadable: list[str] | None = None,
 ) -> tuple[str, str | None, list[str]]:
     """撤回执行体（不碰账本）：三条路径共用同一份口径。
@@ -223,27 +217,27 @@ async def _retract(
             # 读不出来 ≠ 确实还在：`kept` 会让调用方当作"这次别删"放过它，账本里也不留痕，
             # 派生行就永久复活且工具报 done（#1482 Finding 一）。记账由这里统一做，
             # 三个调用点只认返回值、不各写一遍。
-            await store.enqueue_projection(trusted, target, content)
-            await store.record_projection_failure(trusted, target, digest, UNREADABLE)
+            await store.enqueue_projection(target, content)
+            await store.record_projection_failure(target, digest, UNREADABLE)
             logger.warning(
                 "memory retraction unknown (%s/%s): %s", target, digest[:12], UNREADABLE)
             return "unknown", UNREADABLE, unreadable
         present = {entry_digest(entry) for entries in files.values() for entry in entries}
     if digest in present:
         return "kept", None, []
-    record = await store.find_tool_by_digest(trusted, digest)
+    record = await store.find_tool_by_digest(digest)
     if record is None:
         return "absent", None, []
     # write-ahead：删除前先记账（重复入队是幂等的，且保留 attempts）。
-    await store.enqueue_projection(trusted, target, content)
+    await store.enqueue_projection(target, content)
     try:
-        await store.delete(record.id, trusted, reason=reason)
+        await store.delete(record.id, reason=reason)
     except KeyError:
         return "absent", None, []
     except Exception as error:  # noqa: BLE001 — 派生层失败不得回滚权威写入（见模块约定）
         logger.warning(
             "memory retraction pending (%s/%s): %s", target, digest[:12], type(error).__name__)
-        await store.record_projection_failure(trusted, target, digest, type(error).__name__)
+        await store.record_projection_failure(target, digest, type(error).__name__)
         return "pending", type(error).__name__, []
     return "deleted", None, []
 
@@ -288,7 +282,7 @@ class _Summary(dict):
 
 async def _project(
     store: SqliteMemoryV2Store, target: str, content: str,
-    trusted: TrustedMemoryIdentity, *, session_id: str | None, event_id: str | None,
+    *, session_id: str | None, event_id: str | None,
     summary: _Summary,
 ) -> None:
     """投影一条并处理失败：先写 pending 账本，成功再删（write-ahead，F-06）。
@@ -302,23 +296,23 @@ async def _project(
         summary.skipped_add(target, content, reason)
         return
     digest = entry_digest(content)
-    await store.enqueue_projection(trusted, target, content, session_id=session_id, event_id=event_id)
+    await store.enqueue_projection(target, content, session_id=session_id, event_id=event_id)
     try:
         outcome = await project_entry(
-            store, target, content, trusted, session_id=session_id, event_id=event_id)
+            store, target, content, session_id=session_id, event_id=event_id)
     except Exception as error:  # noqa: BLE001 — 派生层失败不得回滚权威写入
         summary["pending"] = True
         logger.warning(
             "memory projection pending (%s/%s): %s", target, digest[:12], type(error).__name__)
-        await store.record_projection_failure(trusted, target, digest, type(error).__name__)
+        await store.record_projection_failure(target, digest, type(error).__name__)
         return
-    await store.clear_projection(trusted, target, digest)
+    await store.clear_projection(target, digest)
     summary["created"] += outcome == "created"
 
 
 async def apply_write(
     store: SqliteMemoryV2Store, markdown: MarkdownMemoryStore, target: str,
-    response: dict[str, Any], trusted: TrustedMemoryIdentity, *,
+    response: dict[str, Any], *,
     operations: Sequence[dict[str, Any]] | None = None, content: str | None = None,
     session_id: str | None = None, event_id: str | None = None,
 ) -> dict[str, Any]:
@@ -333,8 +327,8 @@ async def apply_write(
         return summary
 
     if response.get("drift_backup"):
-        await drain_pending(store, markdown, trusted)
-        full = await reproject_target(store, markdown, trusted, target)
+        await drain_pending(store, markdown)
+        full = await reproject_target(store, markdown, target)
         summary["created"] += full["created"]
         summary["deleted"] += full["deleted"]
         summary["skipped"].extend(full["skipped"])
@@ -350,39 +344,38 @@ async def apply_write(
             action = operation.get("action")
             if index in removed:
                 removed_outcome, _, removed_unreadable = await retract_entry(
-                    store, markdown, target, removed[index], trusted,
+                    store, markdown, target, removed[index],
                     reason="markdown_removed")
                 summary.count_retraction(removed_outcome, target, removed_unreadable)
             if index in replaced:
                 replaced_outcome, _, replaced_unreadable = await retract_entry(
-                    store, markdown, target, replaced[index], trusted,
+                    store, markdown, target, replaced[index],
                     reason="markdown_replaced")
                 summary.count_retraction(replaced_outcome, target, replaced_unreadable)
             if action in ("add", "replace"):
                 await _project(
-                    store, target, operation.get("content") or "", trusted,
+                    store, target, operation.get("content") or "",
                     session_id=session_id, event_id=event_id, summary=summary)
         return summary
 
     if removed_entry := response.get("removed_entry"):
         outcome, _, unreadable = await retract_entry(
-            store, markdown, target, removed_entry, trusted, reason="markdown_removed")
+            store, markdown, target, removed_entry, reason="markdown_removed")
         summary.count_retraction(outcome, target, unreadable)
         return summary
     if replaced_entry := response.get("replaced_entry"):
         outcome, _, unreadable = await retract_entry(
-            store, markdown, target, replaced_entry, trusted, reason="markdown_replaced")
+            store, markdown, target, replaced_entry, reason="markdown_replaced")
         summary.count_retraction(outcome, target, unreadable)
     if content:
         await _project(
-            store, target, content, trusted,
+            store, target, content,
             session_id=session_id, event_id=event_id, summary=summary)
     return summary
 
 
 async def drain_pending(
     store: SqliteMemoryV2Store, markdown: MarkdownMemoryStore,
-    trusted: TrustedMemoryIdentity,
 ) -> dict[str, Any]:
     """重试待投影账本——**双向**：账本行表达的是"这条的派生态与权威不一致"。
 
@@ -406,7 +399,7 @@ async def drain_pending(
     # 两文件并集也算一次：删除侧的 `_retract` 要它判"另一个文件还有没有"（审查 N7）。
     # 归因名单与这里同一次读产出，`_retract` 不再重读（#1573）。
     both = None if unreadable else set().union(*present.values())
-    for row in await store.pending_projections(trusted):
+    for row in await store.pending_projections():
         target = str(row["target"])
         content = str(row["content"])
         digest = str(row["content_digest"])
@@ -416,12 +409,12 @@ async def drain_pending(
         try:
             if digest in known:
                 await project_entry(
-                    store, target, content, trusted,
+                    store, target, content,
                     session_id=row["session_id"], event_id=row["event_id"],
                 )
             else:
                 outcome, error_type, _unreadable = await _retract(
-                    store, markdown, target, content, trusted,
+                    store, markdown, target, content,
                     reason="markdown_removed", present=both, unreadable=unreadable,
                 )
                 if outcome == "pending":
@@ -438,17 +431,17 @@ async def drain_pending(
                     continue
         except Exception as error:  # noqa: BLE001 — 一条失败不能挡住后面的行
             errors.append([target, digest, type(error).__name__])
-            await store.record_projection_failure(trusted, target, digest, type(error).__name__)
+            await store.record_projection_failure(target, digest, type(error).__name__)
             continue
-        await store.clear_projection(trusted, target, digest)
+        await store.clear_projection(target, digest)
         drained += 1
-    remaining = len(await store.pending_projections(trusted))
+    remaining = len(await store.pending_projections())
     return {"drained": drained, "remaining": remaining, "errors": errors}
 
 
 async def reproject_target(
     store: SqliteMemoryV2Store, markdown: MarkdownMemoryStore,
-    trusted: TrustedMemoryIdentity, target: str,
+    target: str,
 ) -> dict[str, Any]:
     """F-06b：把派生层的工具来源行与 markdown 的活条目对账。
 
@@ -474,7 +467,7 @@ async def reproject_target(
         return summary
     entries = {entry_digest(entry): entry for entry in disk}
     summary["desired"] = len(entries)
-    actual = await store.tool_projection_digests(trusted)
+    actual = await store.tool_projection_digests()
     # 两文件摘要并集只算一次：删除循环里逐条重算是 O(n·m)（审查 Corr N7）。
     # 用的就是上面那次读，`_retract` 因此一次盘都不读（#1573）。
     present = (
@@ -486,19 +479,19 @@ async def reproject_target(
         if digest in actual:
             continue
         await _project(
-            store, target, entry, trusted,
+            store, target, entry,
             session_id=None, event_id=None, summary=summary)
     for digest, content in actual.items():
         if digest in entries:
             continue
         outcome, _, unreadable_names = await _retract(
-            store, markdown, target, content, trusted,
+            store, markdown, target, content,
             reason="markdown_removed", present=present, unreadable=unreadable)
         if outcome in ("deleted", "absent"):
             # `kept`/`pending`/`unknown` 都不清账本，口径与 `retract_entry`、`drain_pending`
             # 一致：`kept` 只说明「这次别删」，`unknown` 是「没读到」，都不说明「已经一致」
             # （审查 Corr N4 / C3、#1482 Finding 一）。
-            await store.clear_projection(trusted, target, digest)
+            await store.clear_projection(target, digest)
         # 归因名单与判 `unknown` 同源：`_retract` 带回的与预算的那份是同一份。
         summary.count_retraction(outcome, target, unreadable_names)
     return summary

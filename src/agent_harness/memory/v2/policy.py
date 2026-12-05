@@ -72,7 +72,6 @@ from agent_harness.memory.extractor import _is_runtime_injected
 from agent_harness.memory.v2.formation import FormationCandidate, Sensitivity
 from agent_harness.memory.v2.types import (
     MemoryKind,
-    MemoryScope,
     MemoryTier,
     SemanticCategory,
     SemanticPayload,
@@ -349,6 +348,8 @@ class PolicyRejection(str, Enum):
     SENSITIVE_WITHOUT_CONSENT = "sensitive_without_consent"
     PROCEDURAL_THRESHOLD_NOT_MET = "procedural_threshold_not_met"
     USER_FACT_WITHOUT_USER_EVIDENCE = "user_fact_without_user_evidence"
+    #: #1495 起不再产生（项目作用域已退役）。字面量保留：判定流水线/金标语料按码值对账，
+    #: 删掉会让历史报告里的归因变成未知码；新代码没有给它赋值的地方。
     PROJECT_CONTEXT_UNAVAILABLE = "project_context_unavailable"
     #: 名额不足（R4），**不是**对内容的否定判断——同一条候选在更空的批次里会被接受。
     OVER_CAP = "over_cap"
@@ -393,7 +394,6 @@ def select_candidates(
     events: Iterable[SessionEvent],
     explicit_remember: bool = False,
     refs: Mapping[str, str] | None = None,
-    trusted_project_id: str | None = None,
 ) -> CandidateSelection:
     """政策执法 + 名额截断。
 
@@ -410,8 +410,8 @@ def select_candidates(
     `explicit_remember` 是**运行时**持有的同意信号（`Remember X` 那条命令路径的产物，
     PRD §5.6.1）。自动形成路径上恒为 False。模型输出里没有任何字段能影响它。
 
-    `trusted_project_id` 来自运行时会话绑定，不来自模型提案。模型提案不含该字段；没有
-    可信项目上下文时，project 候选不会进入裁决阶段。
+    #1495：`trusted_project_id` 随项目路由一起删除——候选契约里已经没有 `scope`，
+    也就没有"project 候选缺项目上下文"这种拒绝理由。
     """
     # 先物化再建两份索引：`events` 声明成 `Iterable`，若调用方传的是生成器，
     # 第二遍遍历会看到空序列——那会让 "qualifying" 静默变成空集（一处沉默的过严）。
@@ -443,7 +443,6 @@ def select_candidates(
         reason = _reject(
             candidate, sources, explicit_remember=explicit_remember, qualifying=qualifying,
             explicit_rule_sources=explicit_rule_sources,
-            trusted_project_id=trusted_project_id,
         )
         if reason is None:
             admissible.append((index, candidate))
@@ -477,7 +476,6 @@ def _reject(
     candidate: FormationCandidate, sources: Mapping[str, EvidenceSource], *,
     explicit_remember: bool, qualifying: frozenset[str],
     explicit_rule_sources: Mapping[str, str],
-    trusted_project_id: str | None,
 ) -> PolicyRejection | None:
     """逐条判据，**顺序即优先级**（先命中先返回）。
 
@@ -491,10 +489,7 @@ def _reject(
        提前会让上一条的归因码被顶掉：排障者看到"来源不可解析"，却看不到
        "模型把助手的话当成了用户事实"。
     """
-    if (candidate.sensitivity is Sensitivity.SECRET or _secret_in(candidate) is not None
-            or (candidate.scope is MemoryScope.PROJECT
-                and trusted_project_id is not None
-                and find_secret(trusted_project_id) is not None)):
+    if (candidate.sensitivity is Sensitivity.SECRET or _secret_in(candidate) is not None):
         return PolicyRejection.SECRET
     if candidate.sensitivity is Sensitivity.SENSITIVE and not explicit_remember:
         return PolicyRejection.SENSITIVE_WITHOUT_CONSENT
@@ -502,8 +497,6 @@ def _reject(
         candidate, sources, explicit_remember
     ):
         return PolicyRejection.USER_FACT_WITHOUT_USER_EVIDENCE
-    if candidate.scope is MemoryScope.PROJECT and not trusted_project_id:
-        return PolicyRejection.PROJECT_CONTEXT_UNAVAILABLE
     if candidate.kind is MemoryKind.PROCEDURAL and not _meets_procedural_threshold(
         candidate, explicit_rule_sources, qualifying
     ):

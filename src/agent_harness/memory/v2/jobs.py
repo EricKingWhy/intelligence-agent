@@ -53,7 +53,6 @@ from agent_harness.memory.v2.file_state import (
     safe_id,
     write_json,
 )
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 
 #: `commit_with_outcome` 里 `work` 的返回类型（调用方自己决定要带回什么）。
 T = TypeVar("T")
@@ -114,9 +113,6 @@ class MemoryFormationJob:
 
     job_id: str
     idempotency_key: str
-    tenant_id: str
-    user_id: str
-    project_id: str | None
     session_id: str
     #: 本 job 属于哪一次 run（T7 新增）。恢复扫描只能靠 `(session_id, run_id)` 从会话
     #: 日志里切出这一次 run 的事件；没有它就无法在重启后重建模型输入。
@@ -134,12 +130,6 @@ class MemoryFormationJob:
         ProtectedFactExtractionState.PENDING
     )
     protected_fact_extraction_candidates: list[dict[str, str]] | None = None
-
-    @property
-    def trusted(self) -> TrustedMemoryIdentity:
-        """本 job 的可信身份——由入队时写入的**可信上下文**还原，不由 job 内容自述。"""
-        return TrustedMemoryIdentity(
-            tenant_id=self.tenant_id, user_id=self.user_id, project_id=self.project_id)
 
     @property
     def is_terminal(self) -> bool:
@@ -189,8 +179,8 @@ class MemoryV2JobStore:
 
     @property
     def _claim_lock_path(self) -> Path:
-        # 一次认领 = 选候选 + 写 lease。全局一把锁让"同用户只有一个在途 job"在
-        # 跨进程下也成立；认领是低频动作，不值得为它维护按用户的多把锁。
+        # 一次认领 = 选候选 + 写 lease。跨进程下选候选与写 lease 必须互斥；
+        # 认领是低频动作，一把全局锁足够。
         return self.root.jobs_dir / "claim"
 
     # ------------------------------------------------------------------ 读写原语
@@ -259,7 +249,7 @@ class MemoryV2JobStore:
     # ------------------------------------------------------------------ 入队
 
     async def enqueue(
-        self, *, idempotency_key: str, trusted: TrustedMemoryIdentity, session_id: str,
+        self, *, idempotency_key: str, session_id: str,
         run_id: str | None = None, protected_fact_token_budget: int | None = None,
         now: datetime | None = None,
     ) -> MemoryFormationJob:
@@ -274,8 +264,7 @@ class MemoryV2JobStore:
                     return existing
                 job = MemoryFormationJob(
                     job_id=job_id, idempotency_key=idempotency_key,
-                    tenant_id=trusted.tenant_id, user_id=trusted.user_id,
-                    project_id=trusted.project_id, session_id=session_id, run_id=run_id,
+                    session_id=session_id, run_id=run_id,
                     stage=MemoryJobStage.QUEUED, state={}, outcome=None, reason=None,
                     lease_owner=None, lease_expires_at=None,
                     created_at=moment, updated_at=moment,
@@ -293,8 +282,11 @@ class MemoryV2JobStore:
     ) -> MemoryFormationJob | None:
         """认领一个待跑/待恢复的 job；没有可跑的返回 `None`。
 
-        "可跑" = 未终结 ∧（无属主 ∨ lease 已到期）∧ 同用户没有别的在途 lease。
-        候选选择与写入都在认领锁内，写入再叠加 job 锁（固定锁序：认领锁 → job 锁）。
+        "可跑" = 未终结 ∧（无属主 ∨ lease 已到期）。
+
+        #1495：去掉「同用户只有一个在途 job」这条按身份分片的槽位约束——本机只有一份
+        记忆，job 之间没有可分的身份维度。候选选择与写入都在认领锁内，写入再叠加
+        job 锁（固定锁序：认领锁 → job 锁）。
         """
         base = now if now is not None else datetime.now(UTC)
         now_stamp = stamp(base)
@@ -303,13 +295,6 @@ class MemoryV2JobStore:
         def _claim() -> MemoryFormationJob | None:
             with file_lock(self._claim_lock_path):
                 jobs = self._scan()
-                live_owners = {
-                    (job.tenant_id, job.user_id)
-                    for job in jobs
-                    if job.stage not in TERMINAL_STAGES
-                    and job.lease_owner is not None
-                    and (job.lease_expires_at or "") > now_stamp
-                }
                 candidates = sorted(
                     (
                         job for job in jobs
@@ -319,8 +304,6 @@ class MemoryV2JobStore:
                     key=lambda job: (job.created_at, job.job_id),
                 )
                 for candidate in candidates:
-                    if (candidate.tenant_id, candidate.user_id) in live_owners:
-                        continue
                     with file_lock(self._lock_path(candidate.job_id)):
                         current = self._try_read(candidate.job_id)
                         if current is None:
@@ -528,8 +511,7 @@ def _job_fields(job: MemoryFormationJob) -> dict[str, Any]:
     """dataclass 的字段快照（构造新实例时避免手抄字段名）。"""
     return {
         "job_id": job.job_id, "idempotency_key": job.idempotency_key,
-        "tenant_id": job.tenant_id, "user_id": job.user_id,
-        "project_id": job.project_id, "session_id": job.session_id, "run_id": job.run_id,
+        "session_id": job.session_id, "run_id": job.run_id,
         "stage": job.stage, "state": job.state, "outcome": job.outcome,
         "reason": job.reason, "lease_owner": job.lease_owner,
         "lease_expires_at": job.lease_expires_at, "created_at": job.created_at,
@@ -545,9 +527,6 @@ def _to_payload(job: MemoryFormationJob, *, updated_at: str) -> dict[str, Any]:
         "schema": SCHEMA_VERSION,
         "job_id": job.job_id,
         "idempotency_key": job.idempotency_key,
-        "tenant_id": job.tenant_id,
-        "user_id": job.user_id,
-        "project_id": job.project_id,
         "session_id": job.session_id,
         "run_id": job.run_id,
         "protected_fact_token_budget": job.protected_fact_token_budget,
@@ -569,9 +548,6 @@ def _to_job(payload: dict[str, Any]) -> MemoryFormationJob:
         return MemoryFormationJob(
             job_id=str(payload["job_id"]),
             idempotency_key=str(payload["idempotency_key"]),
-            tenant_id=str(payload["tenant_id"]),
-            user_id=str(payload["user_id"]),
-            project_id=payload.get("project_id"),
             session_id=str(payload["session_id"]),
             run_id=payload.get("run_id"),
             stage=MemoryJobStage(payload["stage"]),

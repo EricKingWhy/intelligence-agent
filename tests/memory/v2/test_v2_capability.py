@@ -13,19 +13,13 @@ import pytest
 import pytest_asyncio
 
 from agent_harness.memory.v2 import (
-    MemoryScope,
     MemoryStatus,
     MemoryV2Capability,
-    TrustedMemoryIdentity,
 )
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from tests.memory.v2._records import make_draft
-
-USER_A = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a")
-PROJECT_X = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a", project_id="project-x")
-USER_B = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-b")
 
 
 @pytest_asyncio.fixture
@@ -45,13 +39,13 @@ async def service(tmp_path):
 async def test_created_memory_becomes_searchable_after_index_converges(service) -> None:
     capability, store, index = service
 
-    created = await capability.create(make_draft(content="用户偏好深色主题"), USER_A)
+    created = await capability.create(make_draft(content="用户偏好深色主题"))
     await MemoryV2IndexRelay(store, index).flush()
 
-    hits = await capability.search("深色", USER_A, scope=MemoryScope.USER_GLOBAL, limit=10)
+    hits = await capability.search("深色", limit=10)
 
     assert [record.id for record in hits] == [created.id]
-    assert (await capability.read(created.id, USER_A)) == created
+    assert (await capability.read(created.id)) == created
 
 
 @pytest.mark.asyncio
@@ -60,16 +54,16 @@ async def test_searched_memory_never_exposes_superseded_or_invalidated(service) 
     capability, store, index = service
     relay = MemoryV2IndexRelay(store, index)
 
-    superseded = await capability.create(make_draft(content="偏好浅色主题"), USER_A)
-    current = await capability.update(superseded.id, make_draft(content="偏好深色主题"), USER_A)
-    invalidated = await capability.create(make_draft(content="偏好中等主题"), USER_A)
-    await capability.invalidate(invalidated.id, USER_A)
+    superseded = await capability.create(make_draft(content="偏好浅色主题"))
+    current = await capability.update(superseded.id, make_draft(content="偏好深色主题"))
+    invalidated = await capability.create(make_draft(content="偏好中等主题"))
+    await capability.invalidate(invalidated.id)
     await relay.flush()
 
-    hits = await capability.search("主题", USER_A, scope=MemoryScope.USER_GLOBAL, limit=10)
+    hits = await capability.search("主题", limit=10)
 
     assert [record.id for record in hits] == [current.id]
-    assert await capability.versions(current.root_id, USER_A) != []
+    assert await capability.versions(current.root_id) != []
 
 
 @pytest.mark.asyncio
@@ -94,30 +88,16 @@ async def test_tombstone_purger_repeats_and_stops_with_service(service) -> None:
 
 
 @pytest.mark.asyncio
-async def test_project_memory_is_searchable_only_inside_its_project(service) -> None:
+async def test_read_takes_no_identity_so_a_second_identity_cannot_hide_it(service) -> None:
+    """#1495：`read` 只按 id 取，第二个参数根本不存在（不是"传了被静默忽略"）。"""
     capability, store, index = service
-    created = await capability.create(
-        make_draft(scope=MemoryScope.PROJECT, project_id="project-x", content="项目构建命令"),
-        PROJECT_X,
-    )
+    created = await capability.create(make_draft(content="用户偏好深色主题"))
     await MemoryV2IndexRelay(store, index).flush()
 
-    inside = await capability.search("构建", PROJECT_X, scope=MemoryScope.PROJECT, limit=10)
-    outside = await capability.search("构建", USER_A, scope=MemoryScope.PROJECT, limit=10)
-
-    assert [record.id for record in inside] == [created.id]
-    assert outside == []
-
-
-@pytest.mark.asyncio
-async def test_other_identity_cannot_read_or_search_a_memory(service) -> None:
-    capability, store, index = service
-    created = await capability.create(make_draft(content="用户偏好深色主题"), USER_A)
-    await MemoryV2IndexRelay(store, index).flush()
-
-    with pytest.raises(KeyError):
-        await capability.read(created.id, USER_B)
-    assert await capability.search("深色", USER_B, scope=MemoryScope.USER_GLOBAL, limit=10) == []
+    with pytest.raises(TypeError):
+        await capability.read(created.id, object())  # type: ignore[call-arg]
+    assert (await capability.read(created.id)).id == created.id
+    assert [record.id for record in await capability.search("深色", limit=10)] == [created.id]
 
 
 @pytest.mark.asyncio
@@ -126,10 +106,9 @@ async def test_rejected_write_leaves_no_record_and_no_index_intent(service) -> N
     capability, store, _index = service
 
     with pytest.raises(PermissionError):
-        await capability.create(make_draft(scope=MemoryScope.PROJECT, project_id="project-z"), PROJECT_X)
+        await capability.create(make_draft(content="我的 key 是 sk-abcdefghijklmnopqrstuv"))
 
-    assert await capability.list_active(PROJECT_X, scope=MemoryScope.PROJECT, limit=10) == []
-    assert await capability.list_active(USER_A, scope=MemoryScope.USER_GLOBAL, limit=10) == []
+    assert await capability.list_active(limit=10) == []
     assert await store.pending() == []
 
 
@@ -145,10 +124,10 @@ async def test_invalid_draft_cannot_be_constructed_at_all() -> None:
 @pytest.mark.asyncio
 async def test_lifecycle_is_versioned_and_status_is_observable_via_protocol(service) -> None:
     capability, _store, _index = service
-    first = await capability.create(make_draft(content="v1"), USER_A)
-    second = await capability.update(first.id, make_draft(content="v2"), USER_A)
+    first = await capability.create(make_draft(content="v1"))
+    second = await capability.update(first.id, make_draft(content="v2"))
 
-    history = await capability.versions(first.root_id, USER_A)
+    history = await capability.versions(first.root_id)
 
     assert [record.version for record in history] == [2, 1]
     assert history[0].status is MemoryStatus.ACTIVE and history[0].id == second.id

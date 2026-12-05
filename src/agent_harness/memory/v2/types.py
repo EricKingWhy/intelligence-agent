@@ -10,16 +10,16 @@
 - V1 = `agent_harness.memory.types.MemoryEntry` + `MemoryScope`(USER/SESSION)，
   它由 #156/#158/#159 冻结，并在 MEM-V2-7 clean-slate cutover 之前**继续运行**
   （#297 的 Must Not Do：不改 V1 行为、不激活 V2 自动写回、不删任何真实记忆）。
-- 本模块的 `MemoryScope` **与 V1 同名不同义**：V1 是"谁能看见"的授权档位，
-  这里是 PRD §4.3 的长期记忆归属（`user_global` / `project`）。两者不复用同一枚举，
-  因为它们各自的合法值集合不同，合并会让任一侧的校验被另一侧的历史包袱拖松。
-- `session` 在任何情况下都**不是** V2 的 scope（PRD §12：旧假设"SERVER 侧 session 记忆
+- #1495（裁决 7 / 第 6 步）起本模块**没有** scope / project / tenant / user 任何沿记录
+  传播的归属字段：当前事实的唯一载体是两个内容文件（MEMORY.md / USER.md），
+  `target_for(kind, tier)` 决定写哪个文件。旧三元键只作为只读迁移档案里的来源标签。
+- `session` 在任何情况下都**不是**记忆归属（PRD §12：旧假设"SERVER 侧 session 记忆
   是长期记忆的一个档位"已被本 PRD 明确取代）。`source_session_id` 只是 provenance（R6）。
 
 # 校验哲学：fail closed（§6.1）
 
-未识别的枚举值、缺失的必需字段、超出上界的 content、kind 与 payload 不匹配、
-请求侧身份与可信上下文冲突、非法的 scope/tier 组合——全部**拒绝且不写入**。
+未识别的枚举值、缺失的必需字段、超出上界的 content、kind 与 payload 不匹配，
+以及非法 tier 组合——全部**拒绝且不写入**。
 契约模型一律 `extra="forbid"`：为索引或迁移服务的内部字段属于**存储层**，
 不得混进契约模型（否则"模型输出里多带一个字段"会静默变成"合法记录"）。
 """
@@ -62,11 +62,29 @@ class MemoryTier(str, Enum):
     COLLECTION = "collection"
 
 
-class MemoryScope(str, Enum):
-    """§4.3：长期记忆的归属。**与 V1 同名的 `MemoryScope` 不同义**（见模块文档）。"""
+class MemoryRoutingRetired(ValueError):
+    """旧的身份 / scope 路由参数已被移除（#1495 第 6 步）。
 
-    USER_GLOBAL = "user_global"
-    PROJECT = "project"
+    刻意是**异常**而不是"当成没传"：把 `scope=project` 静默降级成全局查询会让调用方
+    以为自己在查一个受限集合，实际拿到的是全部当前事实——那正是本票要取消的
+    "跨旧身份无声混合"。错误信息点名被移除的参数与替代读法。
+    """
+
+    def __init__(self, *names: str) -> None:
+        retired = ", ".join(sorted(names)) or "scope"
+        super().__init__(
+            f"memory routing parameter(s) retired: {retired}. "
+            "Current memory is the set of approved entries in MEMORY.md / USER.md; "
+            "read them without identity or scope filters."
+        )
+        self.retired = tuple(sorted(names))
+
+    @classmethod
+    def reject_if_present(cls, **params: object) -> None:
+        """任何非 `None` 的旧参数都抛错（`None` 等价于"没传"，兼容既有调用面）。"""
+        present = [name for name, value in params.items() if value is not None]
+        if present:
+            raise cls(*present)
 
 
 class MemoryStatus(str, Enum):
@@ -182,9 +200,7 @@ def assert_kind_tier_payload_contract(
 
 
 def assert_content_contract(
-    *, kind: MemoryKind, tier: MemoryTier, scope: MemoryScope,
-    project_id: str | None, payload: MemoryPayload,
-    allow_unbound_project: bool = False,
+    *, kind: MemoryKind, tier: MemoryTier, payload: MemoryPayload,
 ) -> None:
     """§4.1/§4.2/§4.3 里"单字段看不出错"的组合规则。
 
@@ -194,22 +210,9 @@ def assert_content_contract(
     profile 档位的 episode"从一个入口被挡住、从另一个入口放进来。
     """
     assert_kind_tier_payload_contract(kind=kind, tier=tier, payload=payload)
-    # §4.2：profile 是"每次可自动注入的紧凑画像"，只有 user_global 的 active
-    # semantic 能进（semantic 前置已由共享子集拦）。project 作用域的事实注入到
-    # 所有会话会越界。
-    if tier is MemoryTier.PROFILE and scope is not MemoryScope.USER_GLOBAL:
-        raise ValueError(f"profile tier requires user_global scope, got {scope.value!r}")
-    if (
-        isinstance(payload, SemanticPayload)
-        and payload.category is SemanticCategory.PROJECT_FACT
-        and scope is not MemoryScope.PROJECT
-    ):
-        raise ValueError("project_fact requires project scope")
-    if scope is MemoryScope.PROJECT:
-        if project_id is None and not allow_unbound_project:
-            raise ValueError("project scope requires project_id")
-    elif project_id is not None:
-        raise ValueError("user_global scope must not carry project_id")
+    # #1495：scope/project 组合规则随路由一起退役。剩下的是**内容**规则：
+    # profile 是"每次可自动注入的紧凑画像"，只能承载 semantic（上面已拦）；
+    # 写入哪个文件由 `markdown_store.target_for(kind, tier)` 决定，不再有第二套归属谓词。
 
 
 class _MemoryContentFields(BaseModel):
@@ -224,8 +227,6 @@ class _MemoryContentFields(BaseModel):
 
     kind: MemoryKind
     tier: MemoryTier = MemoryTier.COLLECTION
-    scope: MemoryScope
-    project_id: str | None = Field(default=None, min_length=1)
     content: str = Field(min_length=1, max_length=CONTENT_MAX_CHARS)
     payload: MemoryPayload
     # `ge`/`le` 对 `inf` / `-inf` / `nan` 同样失败（`nan` 与任何数比较均为假 ⇒ 不满足 `ge`），
@@ -239,9 +240,7 @@ class _MemoryContentFields(BaseModel):
 
     def _check_common_contract(self) -> None:
         """组合规则：§4.1/§4.2/§4.3 的共用部分 + 本层独有的 provenance 规则。"""
-        assert_content_contract(
-            kind=self.kind, tier=self.tier, scope=self.scope,
-            project_id=self.project_id, payload=self.payload)
+        assert_content_contract(kind=self.kind, tier=self.tier, payload=self.payload)
         if not self.source_event_ids and not (
             self.source_type is SourceType.USER_EDIT and self.source_session_id is None
         ):
@@ -257,12 +256,11 @@ class _MemoryContentFields(BaseModel):
 
 
 class MemoryDraftV2(_MemoryContentFields):
-    """写入意图：**只有内容**，没有 id / root_id / version / 身份 / 时间戳。
+    """写入意图：**只有内容**，没有 id / root_id / version / 归属 / 时间戳。
 
-    这是 §6.2「Runtime replaces all identity fields with trusted request/session identity」
-    在类型上的落地——身份与版本由存储层从可信上下文补齐，调用方**没有位置**去伪造它们。
-    `project_id` 是唯一的例外字段：它描述"这条内容属于哪个项目"，
-    仍须与可信上下文核对（`assert_trusted_identity`），核对失败即拒绝。
+    §6.2「Runtime replaces all identity fields with trusted request/session identity」
+    在类型上的落地：id 与版本由存储层补齐，调用方**没有位置**去伪造它们。
+    #1495 起也没有任何 scope / project 字段——写哪个文件由 kind/tier 决定。
     """
 
     @model_validator(mode="after")
@@ -283,8 +281,6 @@ class MemoryRecordV2(_MemoryContentFields):
     schema_version: Literal[2] = SCHEMA_VERSION_V2
     root_id: str = Field(min_length=1)
     version: int = Field(ge=1)
-    tenant_id: str = Field(min_length=1)
-    user_id: str = Field(min_length=1)
     status: MemoryStatus = MemoryStatus.ACTIVE
     valid_at: str | None = None
     invalidated_at: str | None = None
@@ -299,57 +295,14 @@ class MemoryRecordV2(_MemoryContentFields):
 
 
 class MemoryTombstoneV2(BaseModel):
-    """Content-free, owner-scoped view of a retained deletion tombstone."""
+    """Content-free view of a retained deletion tombstone (no owner routing)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: str = Field(min_length=1)
     root_id: str = Field(min_length=1)
     status: Literal["deleted"] = "deleted"
-    scope: MemoryScope
-    project_id: str | None = None
     deleted_at: str = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _enforce_scope(self) -> MemoryTombstoneV2:
-        if (self.scope is MemoryScope.PROJECT) != (self.project_id is not None):
-            raise ValueError("project_id must be present only for project tombstones")
-        return self
-
-
-@dataclass(frozen=True, slots=True)
-class TrustedMemoryIdentity:
-    """由**可信入口**（请求上下文 / 会话绑定）解析出的身份，不是请求体里的自述。
-
-    `project_id` 为 None 表示本次调用没有可信项目上下文——此时只允许操作
-    `user_global` 记录。项目事实的 `project_id` 必须来自可信绑定（MEM-V2-1 由
-    调用方注入；具体解析链在后续票据接线），绝不能取用户提交的字段。
-    """
-
-    tenant_id: str
-    user_id: str
-    project_id: str | None = None
-
-
-class UntrustedIdentityError(PermissionError):
-    """记录的归属字段与可信身份冲突（R1 末条）。
-
-    继承 `PermissionError` 是刻意的：入口层据此给 403 而不是 500，
-    与 V1 的 `MemoryRecordStore.delete` 口径同源（见 `memory/record_store.py`）。
-    """
-
-
-def assert_trusted_identity(record: MemoryRecordV2, trusted: TrustedMemoryIdentity) -> None:
-    """核对记录的身份字段就是可信上下文的身份；不一致即拒绝（fail closed）。
-
-    这是**防伪**而不是授权查询：调用方在写盘前用它挡住"请求体自带 tenant/user/project"
-    这条路径（PRD §6.2：Runtime replaces all identity fields with trusted identity）。
-    `user_global` 记录只比 tenant/user——它的 `project_id` 必为 None 已由契约保证。
-    """
-    if record.tenant_id != trusted.tenant_id or record.user_id != trusted.user_id:
-        raise UntrustedIdentityError("Memory record identity does not match the trusted context")
-    if record.scope is MemoryScope.PROJECT and record.project_id != trusted.project_id:
-        raise UntrustedIdentityError("Memory record project does not match the trusted context")
 
 
 @dataclass(frozen=True, slots=True)

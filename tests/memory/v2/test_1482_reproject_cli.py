@@ -23,9 +23,7 @@ from agent_harness.memory.v2 import store as store_module
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 
-TRUSTED = TrustedMemoryIdentity("local", "local")
 SRC_ROOT = Path(__file__).resolve().parents[3] / "src"
 
 
@@ -64,7 +62,7 @@ async def _degraded_workspace(settings: Settings) -> Path:
     draft = reprojection.draft_for("memory", "历史重复行")
     for _ in range(2):
         await store.create(
-            draft, TRUSTED, projection_source="tool", projection_target="memory")
+            draft, projection_source="tool", projection_target="memory")
     await SqliteMemoryV2Store(db_path).initialize()
     assert _index_unique(db_path) is False
     return db_path
@@ -99,7 +97,7 @@ def test_reproject_entry_drains_duplicates_and_restores_the_unique_index(
 async def _active_contents(db_path: Path) -> list[str]:
     return [
         record.content
-        for record in await SqliteMemoryV2Store(db_path).list_active(TRUSTED, limit=10)
+        for record in await SqliteMemoryV2Store(db_path).active_records()
     ]
 
 
@@ -142,9 +140,9 @@ def test_entry_exits_non_zero_when_the_ledger_still_has_rows(
         store = SqliteMemoryV2Store(db_path)
         await store.initialize()
         await store.create(
-            reprojection.draft_for("memory", "账本积压句"), TRUSTED,
+            reprojection.draft_for("memory", "账本积压句"),
             projection_source="tool", projection_target="memory")
-        await store.enqueue_projection(TRUSTED, "memory", "账本积压句")
+        await store.enqueue_projection("memory", "账本积压句")
 
     asyncio.run(_seed())
 
@@ -181,9 +179,9 @@ def test_a_run_that_converges_in_reproject_target_does_not_report_a_backlog(
         store = SqliteMemoryV2Store(db_path)
         await store.initialize()
         await store.create(
-            reprojection.draft_for("memory", "瞬时积压句"), TRUSTED,
+            reprojection.draft_for("memory", "瞬时积压句"),
             projection_source="tool", projection_target="memory")
-        await store.enqueue_projection(TRUSTED, "memory", "瞬时积压句")
+        await store.enqueue_projection("memory", "瞬时积压句")
 
     asyncio.run(_seed())
 
@@ -233,9 +231,9 @@ def test_backlog_in_the_other_target_does_not_fail_a_single_target_run(
         store = SqliteMemoryV2Store(db_path)
         await store.initialize()
         await store.create(
-            reprojection.draft_for("user", "共享积压句"), TRUSTED,
+            reprojection.draft_for("user", "共享积压句"),
             projection_source="tool", projection_target="user")
-        await store.enqueue_projection(TRUSTED, "user", "共享积压句")
+        await store.enqueue_projection("user", "共享积压句")
 
     asyncio.run(_seed())
     _main(monkeypatch, settings)
@@ -326,7 +324,7 @@ def test_markdown_readable_with_the_other_file_unreadable_does_not_blame_the_wro
         store = SqliteMemoryV2Store(db_path)
         await store.initialize()
         await store.create(
-            reprojection.draft_for("memory", "被删掉的句子"), TRUSTED,
+            reprojection.draft_for("memory", "被删掉的句子"),
             projection_source="tool", projection_target="memory")
 
     asyncio.run(_seed())
@@ -411,7 +409,7 @@ def test_apply_write_path_reads_the_disk_once_per_file_and_names_the_unreadable_
         store = SqliteMemoryV2Store(db_path)
         await store.initialize()
         await store.create(
-            reprojection.draft_for("memory", "被删掉的句子"), TRUSTED,
+            reprojection.draft_for("memory", "被删掉的句子"),
             projection_source="tool", projection_target="memory")
         return store
 
@@ -420,7 +418,7 @@ def test_apply_write_path_reads_the_disk_once_per_file_and_names_the_unreadable_
 
     summary = asyncio.run(reprojection.apply_write(
         store, MarkdownMemoryStore(memories), "memory",
-        {"success": True, "removed_entry": "被删掉的句子"}, TRUSTED))
+        {"success": True, "removed_entry": "被删掉的句子"}))
 
     _unreadable_window_summary(summary)
     # 基线常数：一次判定读各文件一次；归因与账本记账都不再读盘。
@@ -447,7 +445,7 @@ def test_reproject_target_path_reads_the_disk_once_per_file_and_names_the_unread
         store = SqliteMemoryV2Store(db_path)
         await store.initialize()
         await store.create(
-            reprojection.draft_for("memory", "被删掉的句子"), TRUSTED,
+            reprojection.draft_for("memory", "被删掉的句子"),
             projection_source="tool", projection_target="memory")
         return store
 
@@ -455,7 +453,7 @@ def test_reproject_target_path_reads_the_disk_once_per_file_and_names_the_unread
     counts = _probe_disk_reads(monkeypatch, user_unreadable_reads=1)
 
     summary = asyncio.run(
-        reprojection.reproject_target(store, MarkdownMemoryStore(memories), TRUSTED, "memory"))
+        reprojection.reproject_target(store, MarkdownMemoryStore(memories), "memory"))
 
     _unreadable_window_summary(summary)
     # 基线常数：全轮每个文件各读一次（目标条目与并集同出一次遍历，`_retract` 不读）。

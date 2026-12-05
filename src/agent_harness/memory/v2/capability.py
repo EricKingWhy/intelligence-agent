@@ -30,6 +30,7 @@ from agent_harness.memory.v2.index import MemoryV2IndexRelay, MemoryV2VectorInde
 from agent_harness.memory.v2.markdown_store import (
     MarkdownMemoryStore,
     entry_digest,
+    normalize_entry,
     target_for,
 )
 from agent_harness.memory.v2.policy import find_secret
@@ -51,11 +52,11 @@ from agent_harness.memory.v2.types import (
     MemoryKind,
     MemoryPayload,
     MemoryRecordV2,
-    MemoryScope,
+    MemoryRoutingRetired,
     MemoryStatus,
+    MemoryTier,
     MemoryTombstoneV2,
     SourceType,
-    TrustedMemoryIdentity,
 )
 from agent_harness.memory.v2.write_approval import BlockedWriteStore, StagedWriteStore
 
@@ -68,26 +69,26 @@ class MemoryV2Capability(Protocol):
     方法名刻意**不**照抄 `SqliteMemoryV2Store`（`read` ↔ `get`、`versions` ↔
     `list_versions`）：这个面描述的是"记忆操作"，store 描述的是"SQLite 行操作"。
     换掉底层实现时该改的只有组合实现（`MemoryV2Service`），不是调用方。
+
+    #1495：签名里没有身份、没有 scope、没有 project。当前事实 = `MEMORY.md` /
+    `USER.md` 里的条目；读它就是读全部，写它就是写全部。旧参数在实现里以
+    `MemoryRoutingRetired` 显式拒绝，而不是悄悄当成全局（兼容形参见
+    `MemoryV2Service.list_records` / `search`）。
     """
 
-    async def create(self, draft: MemoryDraftV2, trusted: TrustedMemoryIdentity) -> MemoryRecordV2: ...
+    async def create(self, draft: MemoryDraftV2) -> MemoryRecordV2: ...
 
-    async def update(self, previous_id: str, draft: MemoryDraftV2,
-                     trusted: TrustedMemoryIdentity) -> MemoryRecordV2: ...
+    async def update(self, previous_id: str, draft: MemoryDraftV2) -> MemoryRecordV2: ...
 
-    async def invalidate(self, memory_id: str, trusted: TrustedMemoryIdentity) -> MemoryRecordV2: ...
+    async def invalidate(self, memory_id: str) -> MemoryRecordV2: ...
 
-    async def read(self, memory_id: str, trusted: TrustedMemoryIdentity) -> MemoryRecordV2: ...
+    async def read(self, memory_id: str) -> MemoryRecordV2: ...
 
-    async def list_active(
-        self, trusted: TrustedMemoryIdentity, *, scope: MemoryScope, limit: int, offset: int = 0,
-    ) -> list[MemoryRecordV2]: ...
+    async def list_active(self, *, limit: int, offset: int = 0) -> list[MemoryRecordV2]: ...
 
-    async def versions(self, root_id: str, trusted: TrustedMemoryIdentity) -> list[MemoryRecordV2]: ...
+    async def versions(self, root_id: str) -> list[MemoryRecordV2]: ...
 
-    async def search(
-        self, query: str, trusted: TrustedMemoryIdentity, *, scope: MemoryScope, limit: int,
-    ) -> list[MemoryRecordV2]: ...
+    async def search(self, query: str, *, limit: int) -> list[MemoryRecordV2]: ...
 
     def content_write_scope(self) -> AbstractAsyncContextManager[None]:
         """串行化「内容发布 + 派生投影」，与 delete/bulk_delete 使用同一把服务实例锁。"""
@@ -178,23 +179,22 @@ class MemoryV2Service:
             pass
         self._tombstone_purger = None
 
-    async def create(self, draft: MemoryDraftV2, trusted: TrustedMemoryIdentity) -> MemoryRecordV2:
+    async def create(self, draft: MemoryDraftV2) -> MemoryRecordV2:
         self._reject_secret(draft)
         async with self._content_lock:
             await self._mirror_markdown(draft, previous_id=None)
-            return await self._store.create(draft, trusted)
+            return await self._store.create(draft)
 
-    async def update(self, previous_id: str, draft: MemoryDraftV2,
-                     trusted: TrustedMemoryIdentity) -> MemoryRecordV2:
+    async def update(self, previous_id: str, draft: MemoryDraftV2) -> MemoryRecordV2:
         self._reject_secret(draft)
         async with self._content_lock:
-            await self._mirror_markdown(draft, previous_id=previous_id, trusted=trusted)
-            return await self._store.update(previous_id, draft, trusted)
+            await self._mirror_markdown(draft, previous_id=previous_id)
+            return await self._store.update(previous_id, draft)
 
-    async def invalidate(self, memory_id: str, trusted: TrustedMemoryIdentity) -> MemoryRecordV2:
+    async def invalidate(self, memory_id: str) -> MemoryRecordV2:
         async with self._content_lock:
-            await self._mirror_markdown(None, previous_id=memory_id, trusted=trusted)
-            return await self._store.invalidate(memory_id, trusted)
+            await self._mirror_markdown(None, previous_id=memory_id)
+            return await self._store.invalidate(memory_id)
 
     # ----------------------------------------------------------------------------------
     # 工具写入 → 派生层投影（#1437 F-01 甲案 / F-06 / F-06b）
@@ -205,7 +205,7 @@ class MemoryV2Service:
     # 这一节只读 markdown、只写 SQLite。
 
     async def project_tool_write(
-        self, target: str, response: dict[str, Any], trusted: TrustedMemoryIdentity, *,
+        self, target: str, response: dict[str, Any], *,
         session_id: str | None = None, event_id: str | None = None,
         operations: Sequence[dict[str, Any]] | None = None, content: str | None = None,
     ) -> dict[str, Any]:
@@ -222,17 +222,15 @@ class MemoryV2Service:
                 "unreadable": [],
             }
         summary = await reprojection.apply_write(
-            self._store, markdown, target, response, trusted,
+            self._store, markdown, target, response,
             operations=operations, content=content,
             session_id=session_id, event_id=event_id,
         )
         if not summary["pending"]:
-            await reprojection.drain_pending(self._store, markdown, trusted)
+            await reprojection.drain_pending(self._store, markdown)
         return summary
 
-    async def reproject(
-        self, trusted: TrustedMemoryIdentity, target: str,
-    ) -> dict[str, Any]:
+    async def reproject(self, target: str) -> dict[str, Any]:
         """F-06b 运维/漂移入口：先把 pending 账本排空，再全量对账该 target。
 
         返回 summary 额外带两项供 CLI 判失败（#1482 Finding 二）：`unreadable`（本轮没读到的
@@ -245,13 +243,13 @@ class MemoryV2Service:
                 "desired": 0, "created": 0, "deleted": 0, "skipped": [], "pending": False,
                 "unreadable": [], "remaining": 0,
             }
-        await reprojection.drain_pending(self._store, markdown, trusted)
-        summary = await reprojection.reproject_target(self._store, markdown, trusted, target)
+        await reprojection.drain_pending(self._store, markdown)
+        summary = await reprojection.reproject_target(self._store, markdown, target)
         # 必须在对账**之后**回读，且只数本 target 的行：拿 drain 的快照会让一次已经收敛的
         # 运行仍报「账本积压」并退 2，而那个计数是全 target 的，双 target 循环里会被重复
         # 计入（#1482 F3）。
         summary["remaining"] = sum(
-            1 for row in await self._store.pending_projections(trusted)
+            1 for row in await self._store.pending_projections()
             if str(row["target"]) == target
         )
         return summary
@@ -308,12 +306,10 @@ class MemoryV2Service:
         """
         return target_for(record.kind.value, record.tier.value)
 
-    async def _previous_record(
-        self, previous_id: str, trusted: TrustedMemoryIdentity,
-    ) -> MemoryRecordV2 | None:
-        """取上一版记录；不存在（已被删/不可见）→ `None`，由调用方决定如何补写。"""
+    async def _previous_record(self, previous_id: str) -> MemoryRecordV2 | None:
+        """取上一版记录；不存在 → `None`，由调用方决定如何补写。"""
         try:
-            return await self._store.get(previous_id, trusted)
+            return await self._store.get(previous_id)
         except KeyError:
             return None
 
@@ -354,7 +350,6 @@ class MemoryV2Service:
 
     async def _mirror_markdown(
         self, draft: MemoryDraftV2 | None, *, previous_id: str | None = None,
-        trusted: TrustedMemoryIdentity | None = None,
     ) -> None:
         """把一次权威写入投影到 markdown；失败抛 `MarkdownAuthorityError`。
 
@@ -374,8 +369,10 @@ class MemoryV2Service:
                 self._require_markdown_success(
                     await commit.add(target, content), "add", target=target)
 
-        async def _remove(record: MemoryRecordV2) -> None:
-            target = self.markdown_target(record)
+        async def _remove(record: MemoryRecordV2, *, target: str | None = None) -> None:
+            if target is None:
+                mapped = (await self._store.markdown_targets([record.id])).get(record.id)
+                target = mapped[0] if mapped is not None else self.markdown_target(record)
             if engine.target_enabled(target):
                 self._require_markdown_success(
                     await commit.remove(
@@ -401,9 +398,9 @@ class MemoryV2Service:
                 await _add(target, content)
 
         if draft is None:
-            if previous_id is None or trusted is None:
-                raise ValueError("invalidate mirror requires previous_id and a trusted identity")
-            previous = await self._previous_record(previous_id, trusted)
+            if previous_id is None:
+                raise ValueError("invalidate mirror requires previous_id")
+            previous = await self._previous_record(previous_id)
             if previous is not None:
                 await _remove(previous)
             return
@@ -411,15 +408,19 @@ class MemoryV2Service:
         if previous_id is None:
             await _add(target, draft.content)
             return
-        if trusted is None:
-            raise ValueError("update mirror requires a trusted identity")
-        previous = await self._previous_record(previous_id, trusted)
+        previous = await self._previous_record(previous_id)
         if previous is None:
             await _add(target, draft.content)
             return
-        if self.markdown_target(previous) != target:
+        # 上一版实际所在的位置（投影行看 `projection_target`）：投影行的 kind/tier 是
+        # 补投影时编的，不代表用户意图，编辑后必须留在原文件里（#1495）。
+        mapped = (await self._store.markdown_targets([previous.id])).get(previous.id)
+        previous_target = mapped[0] if mapped is not None else self.markdown_target(previous)
+        if mapped is not None and mapped[1]:
+            target = previous_target
+        if previous_target != target:
             # 分拣变了（tier/kind 被改）：先删旧文件里的条目，再写新文件。
-            await _remove(previous)
+            await _remove(previous, target=previous_target)
             await _add(target, draft.content)
             return
         await _replace(target, previous, draft.content)
@@ -442,8 +443,12 @@ class MemoryV2Service:
         # （review P2-2）。
         shared = await self._store.active_contents_by_target_excluding(
             exclude_ids={memory.memory_id for memory in memories})
+        # #1495：改**条目实际所在**的文件。文件独有的条目是补出来的投影行，
+        # 它编出来的 kind/tier 恒指向 MEMORY.md，按分拣规则去删会改错文件。
+        targets = await self._store.markdown_targets([m.memory_id for m in memories])
         for memory in memories:
-            target = self.markdown_target(memory)
+            mapped = targets.get(memory.memory_id)
+            target = mapped[0] if mapped is not None else self.markdown_target(memory)
             if not engine.target_enabled(target):
                 continue
             if memory.content in shared.get(target, set()):
@@ -522,46 +527,126 @@ class MemoryV2Service:
             ) from error
         self._require_markdown_success(response, "apply_batch_many")
 
+    # ----------------------------------------------------------------------------------
+    # 当前读面（#1495 第 5 步）
+    # ----------------------------------------------------------------------------------
+    #
+    # **当前事实 = 两个内容文件里的条目**，不是 SQLite 里的 active 行。派生层的 active 行
+    # 只是"这条内容曾经在此处"的历史痕迹：数据库里独有、文件里已经没有的行，绝不能冒充
+    # 当前（AC1），也不能因为一次重放自动复活。反过来，文件里有而库里没有的条目必须能
+    # list / search / 治理——它们是用户亲手批准的事实。
+    #
+    # 解析顺序刻意是 **文件 → 记录**：每条磁盘条目按 (target, content) 找回自己的 active
+    # 行（保留 id / version，读面与 revision 一致）；找不到就用既有的投影通道
+    # （`reprojection.project_entry`，它带 pending 账本与来源标记）补一条派生行。这与工具
+    # 写入后的投影是同一条通道，所以"用户手改文件"和"工具写入"收敛到同一份读面语义。
+
+    async def _current_by_target(self) -> dict[str, list[str]]:
+        """两个文件的磁盘条目；读不出来的文件算空（不拿库里旧行顶替当前事实）。"""
+        markdown = self.markdown
+        if markdown is None:
+            return {}
+        return {
+            target: markdown.disk_entries(target) or [] for target in ("memory", "user")
+        }
+
+    async def current_records(self) -> list[MemoryRecordV2]:
+        """当前事实（文件顺序：MEMORY.md 在前，USER.md 在后）。
+
+        纯 SQLite 部署（没有 markdown 权威面）退化为全部 active 行——那是唯一可用的
+        "当前"视图，且这条路径本来就没有文件可对。
+        """
+        if self.markdown is None:
+            return await self._store.active_records()
+        files = await self._current_by_target()
+        by_content: dict[str, MemoryRecordV2] = {}
+        for record in await self._store.active_records():
+            by_content.setdefault(normalize_entry(record.content), record)
+        current: list[MemoryRecordV2] = []
+        seen: set[str] = set()
+        for target, entries in files.items():
+            for entry in entries:
+                content = normalize_entry(entry)
+                if not content or content in seen:
+                    # 同一段文本可以同时出现在两个文件里（投影层共用一条派生行），
+                    # 但"当前事实"是一条记忆，不是每个文件各一条。
+                    continue
+                seen.add(content)
+                record = by_content.get(content) or await self._materialize(target, content)
+                if record is not None:
+                    by_content.setdefault(content, record)
+                    current.append(record)
+        return current
+
+    async def _materialize(self, target: str, content: str) -> MemoryRecordV2 | None:
+        """为一条**文件独有**的条目补一条派生行（幂等）。
+
+        失败返回 `None`：读面不该因为派生层不可用而整体 500——文件仍是权威，少一条
+        派生行只会让这一条暂时拿不到 id。
+        """
+        try:
+            await reprojection.project_entry(self._store, target, content)
+        except Exception as error:  # noqa: BLE001 — 派生层失败不得让治理读面崩掉
+            logger.warning(
+                "memory current-read projection failed (%s): %s",
+                target, type(error).__name__)
+            return None
+        for record in await self._store.active_records():
+            if normalize_entry(record.content) == content:
+                return record
+        return None
+
     async def list_records(
-        self, trusted: TrustedMemoryIdentity, *, query: str | None = None,
+        self, *, query: str | None = None,
         kind: MemoryKind | None = None, status: MemoryStatus | None = None,
-        scope: MemoryScope | None = None, project_id: str | None = None,
+        scope: object | None = None, project_id: object | None = None,
         limit: int = 50, offset: int = 0,
     ) -> list[MemoryRecordV2]:
-        return await self._store.list_records(
-            trusted, query=query, kind=kind, status=status, scope=scope,
-            project_id=project_id, limit=limit, offset=offset,
-        )
+        """治理读面。`scope` / `project_id` 是**已退役**的旧参数：给了就显式报错。
+
+        #1495 AC3：静默把它们当"全局查询"正是本票要取消的无声混合——调用方以为在查
+        一个受限集合，实际拿到全部当前事实。所以这里的兼容形是异常，不是忽略。
+        """
+        MemoryRoutingRetired.reject_if_present(scope=scope, project_id=project_id)
+        if status is None or status is MemoryStatus.ACTIVE:
+            candidates = await self.current_records()
+        else:
+            # 历史查询（superseded / invalidated）：那些行本来就不是当前事实，
+            # 只能从派生历史层取，且**不用**与文件求交。
+            candidates = await self._store.list_records(status=status, limit=None)
+        if kind is not None:
+            candidates = [record for record in candidates if record.kind is kind]
+        if query:
+            needle = query.casefold()
+            candidates = [
+                record for record in candidates
+                if needle in record.content.casefold()
+                or needle in record.payload.model_dump_json().casefold()
+            ]
+        return candidates[max(0, offset):max(0, offset) + max(0, limit)]
 
     async def list_tombstones(
-        self, trusted: TrustedMemoryIdentity, *, query: str | None = None,
-        scope: MemoryScope | None = None, project_id: str | None = None,
-        limit: int = 50, offset: int = 0,
+        self, *, query: str | None = None, scope: object | None = None,
+        project_id: str | None = None, limit: int = 50, offset: int = 0,
     ) -> list[MemoryTombstoneV2]:
-        return await self._store.list_tombstones(
-            trusted, query=query, scope=scope, project_id=project_id,
-            limit=limit, offset=offset,
-        )
+        MemoryRoutingRetired.reject_if_present(scope=scope, project_id=project_id)
+        return await self._store.list_tombstones(query=query, limit=limit, offset=offset)
 
-    async def read_tombstone(
-        self, memory_id: str, trusted: TrustedMemoryIdentity,
-    ) -> MemoryTombstoneV2:
-        return await self._store.get_tombstone(memory_id, trusted)
+    async def read_tombstone(self, memory_id: str) -> MemoryTombstoneV2:
+        return await self._store.get_tombstone(memory_id)
 
-    async def tombstone_versions(
-        self, root_id: str, trusted: TrustedMemoryIdentity,
-    ) -> list[MemoryTombstoneV2]:
-        return await self._store.list_tombstone_versions(root_id, trusted)
+    async def tombstone_versions(self, root_id: str) -> list[MemoryTombstoneV2]:
+        return await self._store.list_tombstone_versions(root_id)
 
     async def edit(
-        self, memory_id: str, trusted: TrustedMemoryIdentity, *, expected_version: int,
+        self, memory_id: str, *, expected_version: int,
         content: str, payload: MemoryPayload, importance: float | None = None,
         strength: float | None = None,
     ) -> MemoryRecordV2:
         # 与 delete 同锁：否则 delete 在 “edit 读到旧行” 之后删掉全部版本、清完 Markdown，
         # edit 再把新正文镜像进去，最终留下“有内容、无记录”的孤儿条目（P2-2）。
         async with self._content_lock:
-            previous = await self._store.get(memory_id, trusted)
+            previous = await self._store.get(memory_id)
             if previous.status is not MemoryStatus.ACTIVE:
                 raise ValueError("only an active memory can be edited")
             if previous.version != expected_version:
@@ -570,8 +655,7 @@ class MemoryV2Service:
                 raise InvalidMemoryPayload("payload kind must match the existing memory kind")
             evidence_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
             draft = MemoryDraftV2(
-                kind=previous.kind, tier=previous.tier, scope=previous.scope,
-                project_id=previous.project_id, content=content, payload=payload,
+                kind=previous.kind, tier=previous.tier, content=content, payload=payload,
                 importance=previous.importance if importance is None else importance,
                 strength=previous.strength if strength is None else strength,
                 source_type=SourceType.USER_EDIT, source_session_id=None,
@@ -579,18 +663,16 @@ class MemoryV2Service:
                 evidence=[EvidenceItem(role="user_edit", excerpt="", hash=evidence_hash)],
             )
             self._reject_secret(draft)
-            await self._mirror_markdown(draft, previous_id=memory_id, trusted=trusted)
-            return await self._store.update(memory_id, draft, trusted)
+            await self._mirror_markdown(draft, previous_id=memory_id)
+            return await self._store.update(memory_id, draft)
 
-    async def delete(
-        self, memory_id: str, trusted: TrustedMemoryIdentity,
-    ) -> MemoryDeletionReceiptV2:
+    async def delete(self, memory_id: str) -> MemoryDeletionReceiptV2:
         # D7/D8：墓碑 → 内容 → records。内容清理失败时记录仍在，重试删除是幂等的。
         # 整段持进程内删除锁：prepare 的读和 delete 的重读必须是同一批可见行（P3-2）。
         async with self._content_lock:
-            prepared = await self._store.prepare_tombstones(trusted, memory_id=memory_id)
+            prepared = await self._store.prepare_tombstones(memory_id=memory_id)
             await self._mirror_deleted(prepared)
-            receipt = await self._store.delete(memory_id, trusted)
+            receipt = await self._store.delete(memory_id)
             if not receipt.memories:
                 # 记录行早已不在（墓碑-only）：只剩按正文哈希清理残留条目。
                 await self._mirror_deleted((), digests=receipt.content_hashes)
@@ -610,14 +692,15 @@ class MemoryV2Service:
                     ) from error
             return receipt
 
-    async def bulk_delete(
-        self, trusted: TrustedMemoryIdentity, *, kind: MemoryKind | None,
-    ) -> list[MemoryDeletionReceiptV2]:
+    async def bulk_delete(self, *, kind: MemoryKind | None) -> list[MemoryDeletionReceiptV2]:
         async with self._content_lock:
+            # 只删**当前事实**：库里的历史行不是用户看得见的集合，批量治理不该扩到它们。
+            current = [record.id for record in await self.current_records()
+                       if kind is None or record.kind is kind]
             prepared = await self._store.prepare_tombstones(
-                trusted, kind=kind, reason="bulk_delete")
+                kind=kind, memory_ids=current, reason="bulk_delete")
             await self._mirror_deleted(prepared)
-            receipts = await self._store.bulk_delete(trusted, kind=kind)
+            receipts = await self._store.bulk_delete(kind=kind, memory_ids=current)
             memories = tuple(memory for receipt in receipts for memory in receipt.memories)
             mirrored = {memory.memory_id for memory in prepared}
             extra = tuple(memory for memory in memories if memory.memory_id not in mirrored)
@@ -638,21 +721,17 @@ class MemoryV2Service:
             await self._relay.delete_now(memories)
             return
         for memory in memories:
-            await self._index.delete(
-                memory.memory_id, tenant_id=memory.tenant_id, user_id=memory.user_id,
-                scope=memory.scope, project_id=memory.project_id,
-            )
+            await self._index.delete(memory.memory_id)
 
-    async def get_settings(self, trusted: TrustedMemoryIdentity) -> MemorySettingsV2:
-        return await self._store.get_settings(trusted)
+    async def get_settings(self) -> MemorySettingsV2:
+        return await self._store.get_settings()
 
     async def update_settings(
-        self, trusted: TrustedMemoryIdentity, *,
-        extraction_enabled: bool | None = None, recall_enabled: bool | None = None,
+        self, *, extraction_enabled: bool | None = None, recall_enabled: bool | None = None,
         fallback_enabled: bool | None = None, write_approval: bool | None = None,
     ) -> MemorySettingsV2:
         return await self._store.update_settings(
-            trusted, extraction_enabled=extraction_enabled, recall_enabled=recall_enabled,
+            extraction_enabled=extraction_enabled, recall_enabled=recall_enabled,
             fallback_enabled=fallback_enabled, write_approval=write_approval,
         )
 
@@ -671,53 +750,63 @@ class MemoryV2Service:
     # 它们**不是**新的 provider 契约：`MemoryV2Capability` 仍然冻结在七个方法上，
     # 这三个是"在别人的事务里干活"的额外面，只有组合实现（本类）需要提供。
 
-    async def create_in(self, connection: aiosqlite.Connection, draft: MemoryDraftV2,
-                        trusted: TrustedMemoryIdentity, *,
+    async def create_in(self, connection: aiosqlite.Connection, draft: MemoryDraftV2, *,
                         memory_id: str | None = None) -> MemoryRecordV2:
         self._reject_secret(draft)
-        return await self._store.create(
-            draft, trusted, connection=connection, memory_id=memory_id)
+        return await self._store.create(draft, connection=connection, memory_id=memory_id)
 
     async def update_in(self, connection: aiosqlite.Connection, previous_id: str,
-                        draft: MemoryDraftV2, trusted: TrustedMemoryIdentity, *,
+                        draft: MemoryDraftV2, *,
                         new_memory_id: str | None = None) -> MemoryRecordV2:
         self._reject_secret(draft)
         return await self._store.update(
-            previous_id, draft, trusted, connection=connection, new_memory_id=new_memory_id)
+            previous_id, draft, connection=connection, new_memory_id=new_memory_id)
 
-    async def invalidate_in(self, connection: aiosqlite.Connection, memory_id: str,
-                            trusted: TrustedMemoryIdentity) -> MemoryRecordV2:
-        return await self._store.invalidate(memory_id, trusted, connection=connection)
+    async def invalidate_in(self, connection: aiosqlite.Connection,
+                            memory_id: str) -> MemoryRecordV2:
+        return await self._store.invalidate(memory_id, connection=connection)
 
-    async def read(self, memory_id: str, trusted: TrustedMemoryIdentity) -> MemoryRecordV2:
-        return await self._store.get(memory_id, trusted)
+    async def read(self, memory_id: str) -> MemoryRecordV2:
+        """按 id 读一条（含历史版本）。#1495：id 不承载归属，也不代表"当前事实"。"""
+        return await self._store.get(memory_id)
 
     async def list_active(
-        self, trusted: TrustedMemoryIdentity, *, scope: MemoryScope, limit: int, offset: int = 0,
+        self, *, limit: int, offset: int = 0,
     ) -> list[MemoryRecordV2]:
-        return await self._store.list_active(trusted, scope=scope, limit=limit, offset=offset)
+        current = await self.current_records()
+        return current[max(0, offset):max(0, offset) + max(0, limit)]
 
-    async def versions(self, root_id: str, trusted: TrustedMemoryIdentity) -> list[MemoryRecordV2]:
-        return await self._store.list_versions(root_id, trusted)
+    async def versions(self, root_id: str) -> list[MemoryRecordV2]:
+        return await self._store.list_versions(root_id)
 
     async def search(
-        self, query: str, trusted: TrustedMemoryIdentity, *, scope: MemoryScope, limit: int,
+        self, query: str, *, scope: object | None = None,
+        project_id: str | None = None, limit: int,
     ) -> list[MemoryRecordV2]:
-        """词法检索（FTS5）。#1353 §5：没有 dense 腿，`search` 直接走权威 SQLite。"""
-        return await self._store.keyword_search(
-            keyword_terms(query), trusted, scope=scope, limit=limit,
-        )
+        """词法检索（FTS5），范围**限定在当前事实集合**内。
 
-    async def list_profiles(
-        self, trusted: TrustedMemoryIdentity, *, limit: int = 256,
-    ) -> list[MemoryRecordV2]:
-        return await self._store.list_profiles(trusted, limit=limit)
+        #1353 §5：没有 dense 腿，检索直接走 SQLite 的 FTS 表；#1495 起命中还要落在
+        `current_records()` 里——库里的历史行不得冒充当前（AC1）。
+        """
+        MemoryRoutingRetired.reject_if_present(scope=scope, project_id=project_id)
+        if not query.strip() or limit <= 0:
+            return []
+        current = await self.current_records()
+        by_id = {record.id: record for record in current}
+        hits = await self._store.keyword_search(
+            keyword_terms(query), memory_ids=list(by_id), limit=limit)
+        return [by_id[hit.id] for hit in hits if hit.id in by_id]
+
+    async def list_profiles(self, *, limit: int = 256) -> list[MemoryRecordV2]:
+        return [
+            record for record in await self.current_records()
+            if record.tier is MemoryTier.PROFILE and record.kind is MemoryKind.SEMANTIC
+        ][:max(0, min(limit, 256))]
 
     async def hybrid_search(
-        self, query: str, trusted: TrustedMemoryIdentity, *,
-        scopes: Sequence[MemoryScope], limit: int,
+        self, query: str, *, limit: int,
     ) -> list[RankedMemory]:
-        """FTS5 词法召回 + SQLite 身份/状态复核。
+        """FTS5 词法召回 + 当前事实求交。
 
         #1353 §5：dense 语义腿已删除（派生向量索引已退出记忆域），
         名字保留是因为调用方（`retrieve_memory` / recall）与既有契约都按它取记忆；
@@ -728,22 +817,17 @@ class MemoryV2Service:
         if self._relay is not None:
             await self._relay.flush()
         terms = keyword_terms(query)
+        current = await self.current_records()
+        by_id = {record.id: record for record in current}
         candidate_limit = min(128, max(20, limit * 4))
-        candidates: dict[str, MemoryRecordV2] = {}
-        for scope in dict.fromkeys(scopes):
-            if scope is MemoryScope.PROJECT and trusted.project_id is None:
-                continue
-            for record in await self._store.keyword_search(
-                terms, trusted, scope=scope, limit=candidate_limit,
-            ):
-                candidates.setdefault(record.id, record)
-
+        hits = await self._store.keyword_search(
+            terms, memory_ids=list(by_id), limit=candidate_limit)
         ranked = [RankedMemory(
-            record=record,
+            record=by_id[hit.id],
             explanation=rank_memory(
-                record, dense=0.0, keyword=keyword_overlap(record.content, terms),
+                by_id[hit.id], dense=0.0, keyword=keyword_overlap(by_id[hit.id].content, terms),
             ),
-        ) for record in candidates.values()]
+        ) for hit in hits if hit.id in by_id]
         ranked.sort(key=lambda hit: (-float(hit.explanation["score"]), hit.record.id))
         return ranked[:min(limit, 128)]
 

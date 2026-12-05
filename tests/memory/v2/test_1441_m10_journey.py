@@ -25,11 +25,8 @@ from agent_harness.memory.v2.types import (
     MemoryRecordV2,
     MemoryStatus,
     MemoryTier,
-    TrustedMemoryIdentity,
 )
 from tests.memory.v2._records import make_draft, make_record
-
-_TRUSTED = TrustedMemoryIdentity("local", "local")
 
 
 @pytest_asyncio.fixture
@@ -97,10 +94,10 @@ def test_card_keeps_the_version_pointers() -> None:
 
 @pytest.mark.asyncio
 async def test_version_chain_folds_into_one_card_per_version(store) -> None:
-    first = await store.create(make_draft(content="初版：偏好 pnpm"), _TRUSTED)
-    second = await store.update(first.id, make_draft(content="改版：偏好 npm"), _TRUSTED)
+    first = await store.create(make_draft(content="初版：偏好 pnpm"))
+    second = await store.update(first.id, make_draft(content="改版：偏好 npm"))
 
-    payload = build_journey([await store.list_versions(second.root_id, _TRUSTED)])
+    payload = build_journey([await store.list_versions(second.root_id)])
 
     assert [card["version"] for card in payload["memory"]] == [2, 1], "新→旧"
     assert [card["state"] for card in payload["memory"]] == ["active", "superseded"]
@@ -117,8 +114,8 @@ async def test_version_chain_folds_into_one_card_per_version(store) -> None:
 @pytest.mark.asyncio
 async def test_profile_tier_records_are_profile_cards(store) -> None:
     record = await store.create(
-        make_draft(content="用户叫林舟", tier=MemoryTier.PROFILE), _TRUSTED)
-    payload = build_journey([await store.list_versions(record.root_id, _TRUSTED)])
+        make_draft(content="用户叫林舟", tier=MemoryTier.PROFILE))
+    payload = build_journey([await store.list_versions(record.root_id)])
 
     assert payload["memory"][0]["source"] == "profile"
     assert payload["nodes"][0]["memorySource"] == "profile"
@@ -126,8 +123,8 @@ async def test_profile_tier_records_are_profile_cards(store) -> None:
 
 @pytest.mark.asyncio
 async def test_edges_are_empty_until_skill_graph_is_wired(store) -> None:
-    record = await store.create(make_draft(content="偏好 pnpm"), _TRUSTED)
-    payload = build_journey([await store.list_versions(record.root_id, _TRUSTED)])
+    record = await store.create(make_draft(content="偏好 pnpm"))
+    payload = build_journey([await store.list_versions(record.root_id)])
 
     assert payload["edges"] == []
     assert payload["stats"]["memory_skill_edges"] == 0
@@ -135,10 +132,10 @@ async def test_edges_are_empty_until_skill_graph_is_wired(store) -> None:
 
 @pytest.mark.asyncio
 async def test_invalidated_version_stays_in_the_timeline_with_its_state(store) -> None:
-    record = await store.create(make_draft(content="会被撤回的偏好"), _TRUSTED)
-    await store.invalidate(record.id, _TRUSTED)
+    record = await store.create(make_draft(content="会被撤回的偏好"))
+    await store.invalidate(record.id)
 
-    payload = build_journey([await store.list_versions(record.root_id, _TRUSTED)])
+    payload = build_journey([await store.list_versions(record.root_id)])
 
     assert [card["state"] for card in payload["memory"]] == ["invalidated"]
     assert payload["stats"]["memories"] == 1

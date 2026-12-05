@@ -11,7 +11,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { T, clickTopBarMenuItem, routeApi, type MemoryFixture } from './fixtures';
 
-/** 记忆 fixture（时间戳统一用 fixtures 的 T，方便断言 datetime 原值透传）。 */
+/** 记忆 fixture（时间戳统一用 fixtures 的 T，方便断言 datetime 原值透传）。
+ *  V1 行仍带 `scope`（user/session）；这是与 V2 身份路由无关的另一个子系统。 */
 const mem = (id: string, content: string, over: Partial<MemoryFixture> = {}): MemoryFixture => ({
   id,
   content,
@@ -43,7 +44,7 @@ async function closeMemories(page: Page): Promise<void> {
   await expect(panel(page)).toBeHidden();
 }
 
-test('AC1：列表按后端分页渲染 content / scope / 创建时间；"加载更多"真的翻页', async ({ page }) => {
+test('AC1：列表按后端分页渲染 content / 创建时间；"加载更多"真的翻页', async ({ page }) => {
   const requested: string[] = [];
   const many: MemoryFixture[] = Array.from({ length: 55 }, (_, i) =>
     mem(`p-${i}`, `第 ${i} 条记忆`, { scope: i % 10 === 3 ? 'session' : 'user' }),
@@ -71,7 +72,8 @@ test('AC1：列表按后端分页渲染 content / scope / 创建时间；"加载
   const first = row(page, '第 0 条记忆');
   await expect(first.locator('.memory-time')).toHaveAttribute('datetime', T);
   await expect(first.locator('.memory-time')).not.toHaveText('');
-  // scope 如实渲染（user/session 都有行，未知值不会被当成 user）。
+  // V1 行的 scope 如实渲染（user/session 都有行，未知值不会被当成 user）。
+  // #1495 只退役 V2 的 `user_global` / `project` 路由，V1 这层不属于本票。
   await expect(first.locator('.memory-scope')).toHaveText('用户');
   await expect(row(page, '第 3 条记忆').locator('.memory-scope')).toHaveText('会话');
 
