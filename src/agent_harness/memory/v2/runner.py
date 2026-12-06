@@ -80,7 +80,6 @@ from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agent_harness.identity import get_identity_context
 from agent_harness.memory.v2.eligibility import decide_run_end_eligibility
 from agent_harness.memory.v2.executor import (
     DegradedReason,
@@ -101,7 +100,6 @@ from agent_harness.memory.v2.notification import (
     summarize_background_review_actions,
 )
 from agent_harness.memory.v2.roles import MemoryModelRoles
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.model.config import ModelConfig
 from agent_harness.model.provider import create_chat_model
 from agent_harness.session import (
@@ -474,11 +472,9 @@ class MemoryJobRunner:
         if self._closed:
             logger.warning("Memory V2 runner is closed; dropping run %s", run_id)
             return None
-        identity = get_identity_context()
-        trusted = TrustedMemoryIdentity(tenant_id=identity.tenant_id, user_id=identity.user_id)
         extraction_enabled = self._extraction_enabled
         if self.memory_v2 is not None:
-            extraction_enabled = (await self.memory_v2.get_settings(trusted)).extraction_enabled
+            extraction_enabled = (await self.memory_v2.get_settings()).extraction_enabled
         decision = decide_run_end_eligibility(
             terminal_status=terminal_status, events=events,
             extraction_enabled=extraction_enabled,
@@ -486,21 +482,8 @@ class MemoryJobRunner:
         if not decision.eligible:
             logger.debug("Memory V2 skipped run %s: %s", run_id, decision.skip_reason)
             return None
-        project_id = None
-        if self._workspace_index is not None:
-            try:
-                workspace = self._workspace_index.workspace_of_session(session_id)
-                project_id = workspace.id if workspace is not None else None
-            except Exception as error:  # noqa: BLE001 — missing project context narrows scope.
-                logger.warning(
-                    "Memory V2 project binding unavailable (%s); using user-global scope",
-                    type(error).__name__,
-                )
         job = await self._jobs.enqueue(
             idempotency_key=idempotency_key(run_id),
-            trusted=TrustedMemoryIdentity(
-                tenant_id=identity.tenant_id, user_id=identity.user_id, project_id=project_id,
-            ),
             session_id=session_id, run_id=run_id,
             protected_fact_token_budget=protected_fact_token_budget,
         )
@@ -690,12 +673,8 @@ class MemoryJobRunner:
                 fallback_enabled = self._fallback_enabled
                 write_approval = False
                 if self.memory_v2 is not None:
-                    trusted = TrustedMemoryIdentity(
-                        tenant_id=job.tenant_id, user_id=job.user_id,
-                        project_id=job.project_id,
-                    )
                     try:
-                        settings = await self.memory_v2.get_settings(trusted)
+                        settings = await self.memory_v2.get_settings()
                         fallback_enabled = settings.fallback_enabled
                         write_approval = settings.write_approval
                     except Exception:

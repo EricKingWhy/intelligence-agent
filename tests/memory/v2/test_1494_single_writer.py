@@ -30,13 +30,10 @@ from agent_harness.memory.v2.markdown_store import (
     entry_digest,
 )
 from agent_harness.memory.v2.memory_tool import MemoryTool, _MemoryArgs
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
-from agent_harness.memory.v2.write_approval import _identity
 from tests.memory.v2._records import make_draft, make_record
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SOURCE_ROOT = REPO_ROOT / "src" / "agent_harness"
-LOCAL = TrustedMemoryIdentity(tenant_id="local", user_id="local")
 
 
 # --------------------------------------------------------------------------------------
@@ -106,6 +103,26 @@ _CONTENT_PATH_HINTS = frozenset({
     "memory_file", "user_file", "memories", "MEMORY.md", "USER.md",
     "MEMORIES_DIRECTORY_NAME",
 })
+#: 属性名口径要比字面量口径窄：`memories` 作为**属性名**有同形异义的干扰项——
+#: `MemoryDeletionReceiptV2.memories` 是一串已删记录，不是路径。按属性名匹配它会让
+#: `memories = tuple(... receipt.memories)` 这种普通收集被污点化，进而把后面任何
+#: `commit.replace(target, ...)` 报成内容写旁路（#1495 施工中实测的假阳性）。
+#: 真正的 memories/ 路径在源码里是 `Path(...) / MEMORIES_DIRECTORY_NAME`，由**名字**
+#: 口径（`_is_path_expr` 的 Name 分支与污点传播）覆盖，不靠属性名。
+_CONTENT_PATH_ATTRS = _CONTENT_PATH_HINTS - {"memories"}
+
+
+def _attr_is_content_path(attr: str, base: ast.AST | None, aliases: set[str]) -> bool:
+    """属性名是不是内容路径。
+
+    `memories` 一字有两种身份：`MarkdownMemoryStore` 的目录属性（真路径），与
+    `MemoryDeletionReceiptV2.memories`（已删记录列表）。只对**引擎接收者**认前者，
+    其它接收者一律不算——否则 `memories = tuple(... receipt.memories)` 会被污点化，
+    后面任何 `commit.replace(target, ...)` 都成了假阳性。
+    """
+    if attr in _CONTENT_PATH_ATTRS:
+        return True
+    return attr == "memories" and base is not None and _is_engine_ref(base, aliases)
 #: `path_for` 在各状态 store 上也有同名方法（receipt/staged/job/tombstone）；
 #: 只有经过 markdown 引擎的 `path_for` 才指向 memories/ 内容文件。
 _ENGINE_HINTS = frozenset({"engine", "_engine", "markdown", "markdown_store"})
@@ -188,7 +205,7 @@ def _references_content(
     methods = path_methods or set()
     for child in ast.walk(node):
         if isinstance(child, ast.Attribute):
-            if child.attr in _CONTENT_PATH_HINTS:
+            if _attr_is_content_path(child.attr, child.value, engine_aliases):
                 return True
             if child.attr in methods:
                 # 类体里的 `PATH = engine.path_for(...)`：`store.PATH` 就是内容路径。
@@ -496,7 +513,7 @@ def _is_path_expr(
     if isinstance(node, ast.Name):
         return node.id in path_vars or node.id in _CONTENT_PATH_HINTS
     if isinstance(node, ast.Attribute):
-        if node.attr in _CONTENT_PATH_HINTS:
+        if _attr_is_content_path(node.attr, node.value, aliases):
             return True
         if node.attr in methods:
             # 类级缓存属性（`store.PATH`）与方法名同一集合：属性访问也按路径算。
@@ -860,6 +877,27 @@ def test_static_scan_catches_method_chains_and_cached_path_attributes() -> None:
     assert _scan_tree("src/fake.py", ast.parse(source)) == [15, 16, 17, 20]
 
 
+def test_static_scan_tells_a_receipt_list_from_the_content_directory() -> None:
+    """`memories` 是**同形异义**的属性名，只有引擎接收者才是内容路径。
+
+    `MemoryDeletionReceiptV2.memories` 是一串已删记录；把它按属性名当路径会让
+    "收集这批记录"的局部变量被污点化，随后任何 `commit.replace(target, ...)` 都被
+    报成内容写旁路（#1495 施工时 `capability.py:394` 的实测假阳性）。
+    反向也必须成立：`engine.memories` / 别名上的 `.memories` 仍是真路径。
+    """
+    source = (
+        "def collect(receipts):\n"                       # 1
+        "    memories = tuple(x for r in receipts for x in r.memories)\n"  # 2
+        "    return memories\n"                           # 3
+        "def write(engine):\n"                            # 4
+        "    md = engine\n"                               # 5
+        "    engine.memories.write_text('x')\n"           # 6
+        "    md.memories.write_text('x')\n"               # 7
+    )
+
+    assert _scan_tree("src/fake.py", ast.parse(source)) == [6, 7]
+
+
 def test_static_scan_catches_class_body_path_attributes() -> None:
     """review R11-P4-3：类体 `PATH = engine.path_for(...)` 经实例属性访问也不能漏。"""
     source = (
@@ -1003,18 +1041,18 @@ async def test_every_runtime_write_is_paired_with_a_committed_receipt(tmp_path: 
 
     engine._write_file = _record  # type: ignore[method-assign]
 
-    created = await service.create(make_draft(content="服务创建"), LOCAL)
+    created = await service.create(make_draft(content="服务创建"))
     updated = await service.update(
-        created.id, make_draft(content="服务更新", source_event_ids=["event-2"]), LOCAL)
-    await service.invalidate(updated.id, LOCAL)
+        created.id, make_draft(content="服务更新", source_event_ids=["event-2"]))
+    await service.invalidate(updated.id)
     editable = await service.create(
-        make_draft(content="服务编辑", source_event_ids=["event-edit"]), LOCAL)
+        make_draft(content="服务编辑", source_event_ids=["event-edit"]))
     await service.edit(
-        editable.id, LOCAL, expected_version=1, content="服务编辑修订",
+        editable.id, expected_version=1, content="服务编辑修订",
         payload=make_draft(content="服务编辑修订").payload)
     doomed = await service.create(
-        make_draft(content="服务删除", source_event_ids=["event-3"]), LOCAL)
-    await service.delete(doomed.id, LOCAL)
+        make_draft(content="服务删除", source_event_ids=["event-3"]))
+    await service.delete(doomed.id)
 
     tool = MemoryTool(service.commit, service=service)
     assert (await tool.execute(
@@ -1031,12 +1069,12 @@ async def test_every_runtime_write_is_paired_with_a_committed_receipt(tmp_path: 
 
     staged = service.staged
     record = await staged.stage(
-        {"target": "memory", "action": "add", "content": "审批写入"}, None, LOCAL)
-    decision, _response = await staged.approve(record.id, LOCAL)
+        {"target": "memory", "action": "add", "content": "审批写入"}, None)
+    decision, _response = await staged.approve(record.id)
     assert decision.allow is True
 
     blocked_id = await service.blocked.insert(
-        job_id="job-single-writer", identity=_identity(LOCAL), project_id=None,
+        job_id="job-single-writer",
         payload={"actions": [{
             "action": "add", "scope": "user_global",
             "draft": make_draft(
@@ -1045,9 +1083,9 @@ async def test_every_runtime_write_is_paired_with_a_committed_receipt(tmp_path: 
         }]},
     )
     assert blocked_id is not None
-    assert (await service.blocked.promote(blocked_id, LOCAL)).applied is True
+    assert (await service.blocked.promote(blocked_id)).applied is True
     # bulk_delete 也必须是同一条 seam（治理批量删除）
-    assert await service.bulk_delete(LOCAL, kind=None)
+    assert await service.bulk_delete(kind=None)
 
     assert writes, "本用例必须真的发生内容落盘"
 

@@ -47,11 +47,7 @@ from agent_harness.memory.v2.file_state import (
     write_json,
 )
 from agent_harness.memory.v2.markdown_store import entry_digest
-from agent_harness.memory.v2.types import (
-    MemoryScope,
-    MemoryTombstoneV2,
-    TrustedMemoryIdentity,
-)
+from agent_harness.memory.v2.types import MemoryTombstoneV2
 
 logger = logging.getLogger(__name__)
 
@@ -63,14 +59,10 @@ RETENTION = timedelta(days=30)
 
 @dataclass(frozen=True, slots=True)
 class TombstoneDraft:
-    """写入墓碑所需的事实（由删除路径从记录行构造，不含正文）。"""
+    """写入墓碑所需的事实（由删除路径从记录行构造，不含正文，也不含身份路由）。"""
 
     memory_id: str
     root_id: str
-    tenant_id: str
-    user_id: str
-    scope: MemoryScope
-    project_id: str | None
     version: int | None
     content_hash: str
     source_hashes: tuple[str, ...]
@@ -80,8 +72,6 @@ class TombstoneDraft:
         source_ids = json.loads(row["source_event_ids"])
         return cls(
             memory_id=str(row["memory_id"]), root_id=str(row["root_id"]),
-            tenant_id=str(row["tenant_id"]), user_id=str(row["user_id"]),
-            scope=MemoryScope(row["scope"]), project_id=row["project_id"],
             version=row["version"], content_hash=entry_digest(str(row["content"])),
             source_hashes=tuple(entry_digest(str(value)) for value in source_ids),
         )
@@ -127,10 +117,6 @@ class FileTombstoneStore:
                     "schema": SCHEMA_VERSION,
                     "memory_id": item.memory_id,
                     "root_id": item.root_id,
-                    "tenant_id": item.tenant_id,
-                    "user_id": item.user_id,
-                    "scope": item.scope.value,
-                    "project_id": item.project_id,
                     "version": item.version,
                     "deleted_at": moment.isoformat(),
                     "expires_at": (moment + RETENTION).isoformat(),
@@ -208,48 +194,37 @@ class FileTombstoneStore:
         return await asyncio.to_thread(self.get_raw, memory_id)
 
     @staticmethod
-    def visible_payload(payload: dict[str, Any], trusted: TrustedMemoryIdentity,
-                 *, now_stamp: str) -> bool:
-        return (
-            str(payload.get("expires_at") or "") > now_stamp
-            and payload.get("tenant_id") == trusted.tenant_id
-            and payload.get("user_id") == trusted.user_id
-            and (payload.get("scope") != MemoryScope.PROJECT.value
-                 or payload.get("project_id") == trusted.project_id)
-        )
+    def visible_payload(payload: dict[str, Any], *, now_stamp: str) -> bool:
+        """未过期即可见。#1495：不再按身份/作用域切分（本机只有一份记忆）。
+
+        旧文件里的 `tenant_id` / `scope` 等键原样留着，但**不参与判定**——它们是
+        迁移来源标签，读的时候忽略即可，不需要重写历史墓碑。
+        """
+        return str(payload.get("expires_at") or "") > now_stamp
 
     @staticmethod
     def to_view(payload: dict[str, Any]) -> MemoryTombstoneV2:
         return MemoryTombstoneV2(
             id=str(payload["memory_id"]), root_id=str(payload["root_id"]),
-            scope=MemoryScope(payload["scope"]), project_id=payload.get("project_id"),
             deleted_at=str(payload["deleted_at"]),
         )
 
-    def visible(self, memory_id: str, trusted: TrustedMemoryIdentity,
-                *, now: datetime | None = None) -> dict[str, Any] | None:
+    def visible(self, memory_id: str, *, now: datetime | None = None) -> dict[str, Any] | None:
         payload = self.get_raw(memory_id)
         if payload is None:
             return None
         now_stamp = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
-        return payload if self.visible_payload(payload, trusted, now_stamp=now_stamp) else None
+        return payload if self.visible_payload(payload, now_stamp=now_stamp) else None
 
     def list_for(
-        self, trusted: TrustedMemoryIdentity, *, query: str | None = None,
-        scope: MemoryScope | None = None, project_id: str | None = None,
-        limit: int = 50, offset: int = 0, now: datetime | None = None,
+        self, *, query: str | None = None, limit: int = 50, offset: int = 0,
+        now: datetime | None = None,
     ) -> list[MemoryTombstoneV2]:
-        if project_id is not None and project_id != trusted.project_id:
-            raise PermissionError("project filter is not part of the trusted identity")
-        if scope is MemoryScope.PROJECT and trusted.project_id is None:
-            return []
         now_stamp = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
         needle = (query or "").lower()
         rows = [
             payload for payload in self._scan()
-            if self.visible_payload(payload, trusted, now_stamp=now_stamp)
-            and (scope is None or payload.get("scope") == scope.value)
-            and (project_id is None or payload.get("project_id") == project_id)
+            if self.visible_payload(payload, now_stamp=now_stamp)
             and (
                 not needle
                 or needle in str(payload.get("memory_id") or "").lower()
@@ -263,16 +238,15 @@ class FileTombstoneStore:
         )
         return [self.to_view(payload) for payload in rows[max(0, offset):][:max(0, limit)]]
 
-    async def list_for_async(self, trusted: TrustedMemoryIdentity, **kwargs: Any):
-        return await asyncio.to_thread(self.list_for, trusted, **kwargs)
+    async def list_for_async(self, **kwargs: Any):
+        return await asyncio.to_thread(self.list_for, **kwargs)
 
-    def versions(self, root_id: str, trusted: TrustedMemoryIdentity,
-                 *, now: datetime | None = None) -> list[MemoryTombstoneV2]:
+    def versions(self, root_id: str, *, now: datetime | None = None) -> list[MemoryTombstoneV2]:
         now_stamp = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
         rows = [
             payload for payload in self._scan()
             if str(payload.get("root_id")) == root_id
-            and self.visible_payload(payload, trusted, now_stamp=now_stamp)
+            and self.visible_payload(payload, now_stamp=now_stamp)
         ]
         if not rows:
             raise KeyError(root_id)
@@ -286,8 +260,8 @@ class FileTombstoneStore:
         )
         return [self.to_view(payload) for payload in rows]
 
-    async def versions_async(self, root_id: str, trusted: TrustedMemoryIdentity):
-        return await asyncio.to_thread(self.versions, root_id, trusted)
+    async def versions_async(self, root_id: str):
+        return await asyncio.to_thread(self.versions, root_id)
 
     def content_hashes(self, memory_id: str) -> tuple[str, ...]:
         payload = self.get_raw(memory_id)
@@ -298,15 +272,15 @@ class FileTombstoneStore:
     # ------------------------------------------------------------------ 重放抑制
 
     def blocks_replay(
-        self, trusted: TrustedMemoryIdentity, *, scope: MemoryScope,
-        project_id: str | None, content: str, source_event_ids: Iterable[str],
+        self, *, content: str, source_event_ids: Iterable[str],
         now: datetime | None = None,
     ) -> bool:
-        """同身份 + 同作用域下，正文或任一来源事件已被删除 ⇒ 拒绝这次创建。
+        """正文或任一来源事件已被删除 ⇒ 拒绝这次创建。
 
-        逐字保留旧 `_is_tombstoned_replay` 的判据（content_hash ∈ content_hashes 或
-        source_hashes 有交集），只把载体从 SQLite 换成文件。扫描上界由 30 天保留策略
-        给出；单机部署里是几十~几百个小文件，属于常数级。
+        逐字保留旧 `_is_tombstoned_replay` 的**内容判据**（content_hash ∈
+        content_hashes 或 source_hashes 有交集）；#1495 去掉了身份/作用域前置条件——
+        它们描述的可见性集合已经不存在，留着只会让一次删除抑制在"换了身份"之后失效。
+        扫描上界由 30 天保留策略给出；单机部署里是几十~几百个小文件，属于常数级。
         """
         now_stamp = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
         content_digest = entry_digest(content)
@@ -317,13 +291,7 @@ class FileTombstoneStore:
             logger.warning("tombstone unreadable; refusing replay (fail-closed): %s", error)
             return True
         for payload in payloads:
-            if not (
-                payload.get("tenant_id") == trusted.tenant_id
-                and payload.get("user_id") == trusted.user_id
-                and payload.get("scope") == scope.value
-                and payload.get("project_id") == project_id
-                and str(payload.get("expires_at") or "") > now_stamp
-            ):
+            if not str(payload.get("expires_at") or "") > now_stamp:
                 continue
             if content_digest in (payload.get("content_hashes") or []):
                 return True

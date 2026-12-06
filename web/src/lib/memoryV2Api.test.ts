@@ -17,11 +17,9 @@ const v2Record = (overrides: Record<string, unknown> = {}) => ({
   root_id: 'root-1',
   version: 2,
   content: 'User prefers concise reports',
-  scope: 'user_global',
   tier: 'profile',
   status: 'active',
   kind: 'semantic',
-  project_id: null,
   source_type: 'user_edit',
   source_session_id: 's-1',
   source_event_ids: ['evt-1'],
@@ -69,20 +67,17 @@ describe('Memory V2 API adapter', () => {
       q: ' concise ',
       kind: 'semantic',
       status: 'active',
-      scope: 'user_global',
-      project_id: 'project 1',
     });
 
     const url = new URL(String(fetchMock.mock.calls[0][0]), 'http://localhost');
     expect(url.pathname).toBe('/api/memories');
+    // #1495：`scope` / `project_id` 已退役，适配器不再构造这两个参数。
     expect(Object.fromEntries(url.searchParams)).toEqual({
       limit: '25',
       offset: '50',
       q: 'concise',
       kind: 'semantic',
       status: 'active',
-      scope: 'user_global',
-      project_id: 'project 1',
     });
     expect(records.map((record) => record.id)).toEqual(['m-1', 'legacy-1']);
     expect(records[0]).toMatchObject({
@@ -126,44 +121,54 @@ describe('Memory V2 API adapter', () => {
     expect(String(fetchMock.mock.calls[0][0])).toBe('/api/memories/m%2Fone');
   });
 
-  it('passes the trusted project context through record operations and bulk deletion', async () => {
-    const projectRecord = v2Record({ project_id: 'project-1', scope: 'project' });
+  it('never sends the retired routing parameters on record operations', async () => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse(projectRecord))
-      .mockResolvedValueOnce(jsonResponse([projectRecord]))
-      .mockResolvedValueOnce(jsonResponse(projectRecord))
+      .mockResolvedValueOnce(jsonResponse(v2Record()))
+      .mockResolvedValueOnce(jsonResponse([v2Record()]))
+      .mockResolvedValueOnce(jsonResponse(v2Record()))
       .mockResolvedValueOnce(jsonResponse({ id: 'm-1', deleted: true }))
       .mockResolvedValueOnce(jsonResponse({ affected_count: 1, deleted_version_count: 2 }));
     vi.stubGlobal('fetch', fetchMock);
 
-    await getMemoryRecord('m-1', 'project-1');
-    await getMemoryVersions('m-1', 'project-1');
+    await getMemoryRecord('m-1');
+    await getMemoryVersions('m-1');
     await editMemoryRecord('m-1', {
       expected_version: 2,
       content: 'edited',
       payload: { kind: 'semantic', subject: 'user', fact: 'edited', category: 'preference' },
-    }, 'project-1');
-    await expect(deleteMemoryRecord('m-1', 'project-1')).resolves.toBe(true);
-    await bulkDeleteMemoryRecords(null, 'project-1');
+    });
+    await expect(deleteMemoryRecord('m-1')).resolves.toBe(true);
+    await bulkDeleteMemoryRecords(null);
 
     for (const [input] of fetchMock.mock.calls) {
-      expect(new URL(String(input), 'http://localhost').searchParams.get('project_id')).toBe('project-1');
+      const url = new URL(String(input), 'http://localhost');
+      expect(url.searchParams.has('project_id')).toBe(false);
+      expect(url.searchParams.has('scope')).toBe(false);
     }
+    expect(new URL(String(fetchMock.mock.calls[0][0]), 'http://localhost').pathname)
+      .toBe('/api/memories/m-1');
   });
 
-  it('counts global and selected-project roots once each for scoped bulk-delete preview', async () => {
+  it('counts every current root from authorized pages without routing context', async () => {
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = new URL(String(input), 'http://localhost');
-      const row = url.searchParams.has('project_id')
-        ? v2Record({ id: 'm-project', root_id: 'root-project', scope: 'project', project_id: 'project-1' })
-        : v2Record({ id: 'm-global', root_id: 'root-global' });
-      return Promise.resolve(jsonResponse([row]));
+      const second = url.searchParams.get('offset') === '200';
+      const rows = second
+        ? [v2Record({ id: 'm-late', root_id: 'root-late' })]
+        : Array.from({ length: 200 }, (_, index) =>
+          v2Record({ id: `m-${index}`, root_id: `root-${index}` }));
+      return Promise.resolve(jsonResponse(rows));
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    await expect(countMemoryRoots('semantic', 'project-1')).resolves.toEqual({ count: 2, exact: true });
+    await expect(countMemoryRoots('semantic')).resolves.toEqual({ count: 201, exact: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(new URL(String(fetchMock.mock.calls[1][0]), 'http://localhost').searchParams.get('project_id')).toBe('project-1');
+    for (const [input] of fetchMock.mock.calls) {
+      const url = new URL(String(input), 'http://localhost');
+      expect(url.searchParams.get('kind')).toBe('semantic');
+      expect(url.searchParams.has('project_id')).toBe(false);
+      expect(url.searchParams.has('scope')).toBe(false);
+    }
   });
 
   it('sends confirmed bulk deletes and settings updates using backend contract shapes', async () => {
@@ -228,27 +233,26 @@ describe('Memory V2 API adapter', () => {
     const tombstone = {
       id: 'm-deleted',
       root_id: 'root-deleted',
-      scope: 'user_global',
-      project_id: null,
       status: 'deleted',
       deleted_at: '2026-09-25T10:00:00Z',
     };
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse([tombstone]))
-      .mockResolvedValueOnce(jsonResponse([v2Record({
-        id: tombstone.id,
-        root_id: tombstone.root_id,
-        scope: tombstone.scope,
-        project_id: tombstone.project_id,
-        status: 'deleted',
-        content: 'must stay hidden',
-      })]))
-      .mockResolvedValueOnce(jsonResponse([{ ...tombstone, scope: 'project' }]));
+      .mockResolvedValueOnce(jsonResponse([{
+        ...v2Record({
+          id: tombstone.id,
+          root_id: tombstone.root_id,
+          status: 'deleted',
+          content: 'must stay hidden',
+        }),
+      }]))
+      // #1495：墓碑不再带 scope / project_id——出现这两个字段就是形状不符。
+      .mockResolvedValueOnce(jsonResponse([{ ...tombstone, scope: 'project', project_id: 'p-1' }]));
     vi.stubGlobal('fetch', fetchMock);
 
     const [record] = await listMemoryRecords(20, 0, { status: 'deleted' });
     const malformed = await listMemoryRecords(20, 0, { status: 'deleted' });
-    const invalidProject = await listMemoryRecords(20, 0, { status: 'deleted' });
+    const retiredFields = await listMemoryRecords(20, 0, { status: 'deleted' });
 
     expect(record).toMatchObject({
       id: 'm-deleted', root_id: 'root-deleted', status: 'deleted',
@@ -256,7 +260,7 @@ describe('Memory V2 API adapter', () => {
       created_at: tombstone.deleted_at, payload: null,
     });
     expect(malformed).toEqual([]);
-    expect(invalidProject).toEqual([]);
+    expect(retiredFields).toEqual([]);
     expect(String(fetchMock.mock.calls[0][0])).toContain('status=deleted');
   });
 
@@ -265,7 +269,7 @@ describe('Memory V2 API adapter', () => {
       .mockResolvedValueOnce(jsonResponse(v2Record({ version: 3, source_type: 'user_edit' })))
       .mockResolvedValueOnce(jsonResponse([{
         run_id: 'run-1', seq: 17, time: '2026-09-25T10:00:00Z', memories: [{
-          memory_id: 'm-1', kind: 'semantic', scope: 'user_global', source_type: 'automatic',
+          memory_id: 'm-1', kind: 'semantic', source_type: 'automatic',
           version: 3, source_session_id: null, source_event_ids: ['evt-1'],
           ranking: { dense: 0.8, score: 0.9, raw_evidence: 'private' },
           content: 'private content',

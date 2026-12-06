@@ -61,7 +61,6 @@ from agent_harness.memory.v2.runner import (
     run_slice_bounds,
 )
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.model.config import ModelConfig
 from agent_harness.model.fallback import is_transient_model_error
 from agent_harness.session import (
@@ -201,7 +200,7 @@ def _formation_candidate() -> str:
     return json.dumps({
         "decision": "CANDIDATES",
         "candidates": [{
-            "kind": "semantic", "tier": "collection", "scope": "user_global",
+            "kind": "semantic", "tier": "collection",
             "content": "用户偏好用 pnpm 安装依赖",
             "payload": {"kind": "semantic", "subject": "包管理器", "fact": "偏好 pnpm",
                         "category": "preference"},
@@ -223,7 +222,7 @@ def _add_verdict() -> str:
     return json.dumps({"results": [{
         "action": "ADD", "target_memory_id": None, "reason_code": "durable_new",
         "result": {
-            "kind": "semantic", "tier": "collection", "scope": "user_global",
+            "kind": "semantic", "tier": "collection",
             "content": "用户偏好用 pnpm 安装依赖",
             "payload": {"kind": "semantic", "subject": "包管理器", "fact": "偏好 pnpm",
                         "category": "preference"},
@@ -695,7 +694,6 @@ async def test_hard_kill_recovery_reuses_saved_candidates_without_duplicate_fact
     await jobs.initialize()
     job = await jobs.enqueue(
         idempotency_key=f"memory-v2:{run_id}",
-        trusted=TrustedMemoryIdentity(tenant_id="local", user_id="local"),
         session_id=session_id,
         run_id=run_id,
         protected_fact_token_budget=8_192,
@@ -830,16 +828,16 @@ async def test_two_runs_in_one_session_are_two_jobs(env: Env) -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_job_identity_comes_from_the_request_context(env: Env) -> None:
-    """job 的归属取**可信身份**，不取调用方自述、也不取事件内容（AC3 的伪造身份那一档）。
+async def test_jobs_and_records_carry_no_identity_dimension(env: Env) -> None:
+    """#1495 第 6 步：job 与记录都不再有归属列。
 
-    身份在 `notify_run_finished` 里取而不是在后台任务里取：`create_task` 快照的是**此刻**
-    的上下文，而请求中间件会在 run 收尾之后重置它。用例把上下文换成一个非常见值，所以
-    "取的是哪一份"是可判定的（默认值是 local/local）。
+    曾经这里钉的是"job 的归属取可信身份、不取调用方自述"。现在**没有归属可言**——
+    把身份上下文换成一个非常见值，落到盘上的 job 与记录里也不能出现它（AC3：活路径
+    不再传播旧三元键）。这条同时挡住"有人悄悄把 owner_id 加回来当替身"。
     """
     _seed_run(env)
     token = set_identity_context(
-        IdentityContext(tenant_id="tenant-z", user_id="user-z", scopes=["user", "session"]))
+        IdentityContext(tenant_id="tenant-z", user_id="user-z", scopes=["user"]))
     try:
         runner = _runner(env, _working())
         await _notify(runner, env)
@@ -847,41 +845,10 @@ async def test_the_job_identity_comes_from_the_request_context(env: Env) -> None
     finally:
         identity_context_var.reset(token)
 
-    row = _job_rows(env)[0]
-    assert (row["tenant_id"], row["user_id"]) == ("tenant-z", "user-z")
-    # 记录行的归属同源（不是从 job 内容或模型输出里读来的第二份）。
-    assert _memory_rows(env)[0]["user_id"] == "user-z"
-
-
-@pytest.mark.asyncio
-async def test_the_job_project_comes_from_the_trusted_session_binding(env: Env) -> None:
-    _seed_run(env)
-
-    class WorkspaceIndex:
-        def workspace_of_session(self, session_id: str):
-            assert session_id == SESSION
-            return type("Workspace", (), {"id": "project-x"})()
-
-    runner = _runner(env, _unscripted(), workspace_index=WorkspaceIndex())
-    await _notify(runner, env)
-    await runner.drain()
-
-    assert _job_rows(env)[0]["project_id"] == "project-x"
-
-
-@pytest.mark.asyncio
-async def test_a_failed_project_binding_narrows_the_job_to_user_global(env: Env) -> None:
-    _seed_run(env)
-
-    class BrokenWorkspaceIndex:
-        def workspace_of_session(self, _session_id: str):
-            raise RuntimeError("do not expose this detail")
-
-    runner = _runner(env, _unscripted(), workspace_index=BrokenWorkspaceIndex())
-    await _notify(runner, env)
-    await runner.drain()
-
-    assert _job_rows(env)[0]["project_id"] is None
+    retired = ("tenant_id", "user_id", "project_id", "scope")
+    for row in (_job_rows(env)[0], _memory_rows(env)[0]):
+        for name in retired:
+            assert name not in row, name
 
 
 @pytest.mark.parametrize(
@@ -926,27 +893,21 @@ async def test_opt_out_and_missing_model_reply_enqueue_nothing(env: Env) -> None
 
 @pytest.mark.asyncio
 async def test_durable_extraction_setting_gates_each_subsequent_run(env: Env) -> None:
-    identity = IdentityContext(tenant_id="local", user_id="local", scopes=["user", "session"])
-    token = set_identity_context(identity)
-    trusted = TrustedMemoryIdentity("local", "local")
+    await env.service.update_settings(extraction_enabled=False)
+    runner = _runner(env, _working(calls=1), memory_v2=env.service)
     try:
-        await env.service.update_settings(trusted, extraction_enabled=False)
-        runner = _runner(env, _working(calls=1), memory_v2=env.service)
-        try:
-            _seed_run(env, run_id="disabled-by-setting")
-            assert await _notify(runner, env, run_id="disabled-by-setting") is None
-            assert _job_rows(env) == []
+        _seed_run(env, run_id="disabled-by-setting")
+        assert await _notify(runner, env, run_id="disabled-by-setting") is None
+        assert _job_rows(env) == []
 
-            await env.service.update_settings(trusted, extraction_enabled=True)
-            _seed_run(env, run_id="enabled-by-setting")
-            assert await _notify(runner, env, run_id="enabled-by-setting") is not None
-            await runner.drain()
-            assert len(_job_rows(env)) == 1
-            assert len(_memory_rows(env)) == 1
-        finally:
-            await runner.aclose()
+        await env.service.update_settings(extraction_enabled=True)
+        _seed_run(env, run_id="enabled-by-setting")
+        assert await _notify(runner, env, run_id="enabled-by-setting") is not None
+        await runner.drain()
+        assert len(_job_rows(env)) == 1
+        assert len(_memory_rows(env)) == 1
     finally:
-        identity_context_var.reset(token)
+        await runner.aclose()
 
 
 @pytest.mark.asyncio
@@ -956,37 +917,31 @@ async def test_durable_fallback_setting_is_read_per_job_and_reaches_the_executor
     与 `extraction_enabled` 同链（`memory_v2.get_settings`），但读点在**执行时**：
     开关改变后，先入队后执行的 job 走的是新值——这正是"运行时生效"的含义。
     """
-    identity = IdentityContext(tenant_id="local", user_id="local", scopes=["user", "session"])
-    token = set_identity_context(identity)
-    try:
-        trusted = TrustedMemoryIdentity("local", "local")
-        await env.service.update_settings(trusted, fallback_enabled=False)
+    await env.service.update_settings(fallback_enabled=False)
 
-        seen: list[bool] = []
+    seen: list[bool] = []
 
-        class _RecordingExecutor:
-            async def run(self, job, *, worker_id, **kwargs):
-                seen.append(kwargs["fallback_enabled"])
-                # 终结本 job：按用户串行的认领锁要放掉，第二个 job 才跑得起来。
-                await env.jobs.transition(
-                    job_id=job.job_id, worker_id=worker_id,
-                    stage=MemoryJobStage.DEGRADED, state={"phase": "test"},
-                    reason="recording-only",
-                )
+    class _RecordingExecutor:
+        async def run(self, job, *, worker_id, **kwargs):
+            seen.append(kwargs["fallback_enabled"])
+            # 终结本 job：按用户串行的认领锁要放掉，第二个 job 才跑得起来。
+            await env.jobs.transition(
+                job_id=job.job_id, worker_id=worker_id,
+                stage=MemoryJobStage.DEGRADED, state={"phase": "test"},
+                reason="recording-only",
+            )
 
-        runner = _runner(env, executor=_RecordingExecutor(), memory_v2=env.service)
-        _seed_run(env, run_id="read-the-setting")
-        assert await _notify(runner, env, run_id="read-the-setting") is not None
-        await runner.drain()
-        assert seen == [False]
+    runner = _runner(env, executor=_RecordingExecutor(), memory_v2=env.service)
+    _seed_run(env, run_id="read-the-setting")
+    assert await _notify(runner, env, run_id="read-the-setting") is not None
+    await runner.drain()
+    assert seen == [False]
 
-        await env.service.update_settings(trusted, fallback_enabled=True)
-        _seed_run(env, run_id="re-read-the-setting")
-        await _notify(runner, env, run_id="re-read-the-setting")
-        await runner.drain()
-        assert seen == [False, True]
-    finally:
-        identity_context_var.reset(token)
+    await env.service.update_settings(fallback_enabled=True)
+    _seed_run(env, run_id="re-read-the-setting")
+    await _notify(runner, env, run_id="re-read-the-setting")
+    await runner.drain()
+    assert seen == [False, True]
 
 
 @pytest.mark.asyncio
@@ -1003,40 +958,35 @@ async def test_an_unreadable_settings_store_fails_closed_without_failing_the_job
     执行期那次读失败。`seen == [False]` 同时证明两件事——执行器被调到（未 JOB_FAILED）且
     拿到 fail-closed 的 False。
     """
-    identity = IdentityContext(tenant_id="local", user_id="local", scopes=["user", "session"])
-    token = set_identity_context(identity)
-    try:
-        seen: list[bool] = []
+    seen: list[bool] = []
 
-        class _RecordingExecutor:
-            async def run(self, job, *, worker_id, **kwargs):
-                seen.append(kwargs["fallback_enabled"])
-                await env.jobs.transition(
-                    job_id=job.job_id, worker_id=worker_id,
-                    stage=MemoryJobStage.DEGRADED, state={"phase": "test"},
-                    reason="recording-only",
-                )
+    class _RecordingExecutor:
+        async def run(self, job, *, worker_id, **kwargs):
+            seen.append(kwargs["fallback_enabled"])
+            await env.jobs.transition(
+                job_id=job.job_id, worker_id=worker_id,
+                stage=MemoryJobStage.DEGRADED, state={"phase": "test"},
+                reason="recording-only",
+            )
 
-        class _FlakySettings:
-            """第 1 次读（入队资格）成功；此后（执行期）失败。"""
+    class _FlakySettings:
+        """第 1 次读（入队资格）成功；此后（执行期）失败。"""
 
-            def __init__(self) -> None:
-                self.calls = 0
+        def __init__(self) -> None:
+            self.calls = 0
 
-            async def get_settings(self, trusted):
-                self.calls += 1
-                if self.calls == 1:
-                    return await env.service.get_settings(trusted)
-                raise RuntimeError("settings store unavailable")
+        async def get_settings(self):
+            self.calls += 1
+            if self.calls == 1:
+                return await env.service.get_settings()
+            raise RuntimeError("settings store unavailable")
 
-        runner = _runner(env, executor=_RecordingExecutor(), memory_v2=_FlakySettings())
-        _seed_run(env, run_id="unreadable-settings")
-        assert await _notify(runner, env, run_id="unreadable-settings") is not None
-        await runner.drain()
+    runner = _runner(env, executor=_RecordingExecutor(), memory_v2=_FlakySettings())
+    _seed_run(env, run_id="unreadable-settings")
+    assert await _notify(runner, env, run_id="unreadable-settings") is not None
+    await runner.drain()
 
-        assert seen == [False]
-    finally:
-        identity_context_var.reset(token)
+    assert seen == [False]
 
 
 # --------------------------------------------------------------------------------------
@@ -1055,7 +1005,7 @@ async def test_notify_then_pump_writes_one_memory_and_one_update_event(env: Env)
 
     records = _memory_rows(env)
     assert len(records) == 1
-    assert records[0]["user_id"] == "local"
+    assert "user_id" not in records[0]  # #1495：没有归属列
     assert _job_rows(env)[0]["outcome"] == MemoryJobOutcome.COMMITTED.value
 
     appended = [event for event in env.sessions.read_events(SESSION)
@@ -1124,8 +1074,7 @@ async def test_a_job_persisted_before_a_crash_recovers_from_the_log(env: Env) ->
     """
     _seed_run(env)
     await env.jobs.enqueue(
-        idempotency_key=idempotency_key(RUN), trusted=TrustedMemoryIdentity(
-            tenant_id="local", user_id="local"),
+        idempotency_key=idempotency_key(RUN),
         session_id=SESSION, run_id=RUN)
 
     runner = _runner(env, _working())
@@ -1145,8 +1094,7 @@ async def test_a_run_that_vanished_from_the_log_degrades_instead_of_looping(env:
     """
     runner = _runner(env)  # 不该被调用（默认替身被调用即响亮失败）
     await env.jobs.enqueue(
-        idempotency_key=idempotency_key(RUN), trusted=TrustedMemoryIdentity(
-            tenant_id="local", user_id="local"),
+        idempotency_key=idempotency_key(RUN),
         session_id="never-written", run_id=RUN)
 
     assert await runner.recover() == 1
@@ -1164,8 +1112,7 @@ async def test_a_pre_migration_job_without_run_id_degrades(env: Env) -> None:
     """T7 之前入队的行没有 `run_id`（迁移补列给 NULL）⇒ 同样收口成降级，而不是空转。"""
     runner = _runner(env)
     await env.jobs.enqueue(
-        idempotency_key="legacy", trusted=TrustedMemoryIdentity(
-            tenant_id="local", user_id="local"),
+        idempotency_key="legacy",
         session_id=SESSION)
 
     assert await runner.recover() == 1
@@ -1184,7 +1131,7 @@ async def test_an_error_outside_the_executor_contract_degrades_the_job(env: Env)
     """
 
     class ExplodingSearcher:
-        async def search(self, query, trusted, *, scope, limit):
+        async def search(self, query, *, limit):
             raise RuntimeError("the search layer is down")
 
     _seed_run(env)
@@ -1250,7 +1197,6 @@ async def _seed_independent_jobs(env: Env, count: int) -> None:
         _seed_run(env, session_id=session_id, run_id=f"run-{index}")
         await env.jobs.enqueue(
             idempotency_key=idempotency_key(f"run-{index}"),
-            trusted=TrustedMemoryIdentity(tenant_id="t", user_id=f"u{index}"),
             session_id=session_id, run_id=f"run-{index}")
 
 
@@ -1547,8 +1493,7 @@ async def test_history_is_not_merged_back_into_the_run_events(env: Env) -> None:
 
     runner = _runner(env)
     job = await env.jobs.enqueue(
-        idempotency_key="probe-history", trusted=TrustedMemoryIdentity(
-            tenant_id="local", user_id="local"),
+        idempotency_key="probe-history",
         session_id=SESSION, run_id="run-2")
     run_events, history = await runner._slice(job)
 
@@ -1572,7 +1517,7 @@ class _RecordingSearcher:
     def __init__(self) -> None:
         self.queries: list[str] = []
 
-    async def search(self, query, trusted, *, scope, limit):
+    async def search(self, query, *, limit):
         self.queries.append(query)
         return []
 
@@ -1610,8 +1555,7 @@ async def test_the_production_slice_grounds_formation_in_the_users_own_words(
 
     # ① + ②：直接问 runner 要切片（走 `_slice` 本身，不绕过它重算一遍区间）
     sealed = await env.jobs.enqueue(
-        idempotency_key="probe-slice", trusted=TrustedMemoryIdentity(
-            tenant_id="local", user_id="local"),
+        idempotency_key="probe-slice",
         session_id=SESSION, run_id=RUN)
     run_events, history = await runner._slice(sealed)
     formation = build_formation_input(run_events, history=history)

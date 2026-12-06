@@ -32,7 +32,6 @@ from agent_harness.memory.v2 import (
     EvidenceItem,
     MemoryDraftV2,
     MemoryKind,
-    MemoryScope,
     MemoryTier,
     SemanticCategory,
     SemanticPayload,
@@ -46,7 +45,6 @@ from agent_harness.memory.v2.capability import (
 from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.tools import RememberMemoryV2Tool, _RememberV2Args
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.session import (
     RUN_STARTED,
     USER_MESSAGE,
@@ -57,9 +55,11 @@ from agent_harness.tooling.result import ErrorCode
 from agent_harness.web.domain_errors import (
     MEMORY_REASON_CODE_HEADER as _MEMORY_REASON_CODE_HEADER,
 )
-from evaluation.memory_v2_gold_adapter import CaseWorkspace, _run_secret_write_probe
-
-_IDENTITY = TrustedMemoryIdentity("gold-tenant", "gold-user", "gold-project")
+from evaluation.memory_v2_gold_adapter import (
+    CaseWorkspace,
+    _GoldAuth,
+    _run_secret_write_probe,
+)
 
 
 async def _probe(path: str, tmp_path: Path) -> bool:
@@ -68,7 +68,8 @@ async def _probe(path: str, tmp_path: Path) -> bool:
     service, _jobs = await workspace.open()
     try:
         return await _run_secret_write_probe(
-            path, service=service, trusted=_IDENTITY, workspace_root=workspace.root,
+            path, service=service, auth=_GoldAuth("gold-tenant", "gold-user"),
+            workspace_root=workspace.root,
         )
     finally:
         await service.aclose()
@@ -208,7 +209,6 @@ def _draft(content: str) -> MemoryDraftV2:
     return MemoryDraftV2(
         kind=MemoryKind.SEMANTIC,
         tier=MemoryTier.COLLECTION,
-        scope=MemoryScope.USER_GLOBAL,
         content=content,
         payload=SemanticPayload(
             subject="s", fact="f", category=SemanticCategory.PREFERENCE,
@@ -231,7 +231,7 @@ def _create_via_real_service(tmp_path: Path, content: str):
         index = InMemoryMemoryV2Index()
         service = MemoryV2Service(store, index, relay=MemoryV2IndexRelay(store, index))
         try:
-            await service.create(_draft(content), _IDENTITY)
+            await service.create(_draft(content))
         except MemoryContentRejected as error:
             return error
         finally:

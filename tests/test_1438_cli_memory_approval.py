@@ -20,7 +20,6 @@ from agent_harness import cli
 from agent_harness.cli import _main_memory, _memory_command
 from agent_harness.config import Settings
 from agent_harness.memory.v2.assembly import build_memory_v2_service
-from agent_harness.memory.v2.commands import trusted_identity_for_session
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -36,8 +35,7 @@ async def _stage(settings: Settings, payload: dict) -> str:
     assert service.staged is not None
     pins, error = await service.staged.resolve_pins(payload)
     assert error is None, error
-    staged = await service.staged.stage(
-        payload, pins, trusted_identity_for_session("", None))
+    staged = await service.staged.stage(payload, pins)
     return staged.id
 
 

@@ -54,11 +54,8 @@ import pytest_asyncio
 
 from agent_harness.memory.v2.jobs import MemoryJobOutcome, MemoryV2JobStore
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
 from agent_harness.storage.sqlite import StorageBusyError
 from tests.memory.v2._records import make_draft
-
-USER_A = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a")
 
 
 class _LockHolder:
@@ -129,11 +126,11 @@ async def test_create_retries_through_transient_lock(store: SqliteMemoryV2Store)
     holder = _LockHolder(store.database_path, hold_seconds=0.2)
     holder.start()
     try:
-        created = await store.create(make_draft(), USER_A)
+        created = await store.create(make_draft())
     finally:
         holder.stop()
 
-    assert (await store.get(created.id, USER_A)).id == created.id
+    assert (await store.get(created.id)).id == created.id
 
 
 # --------------------------------------------------------------------------------------
@@ -204,7 +201,7 @@ async def test_create_exhaustion_raises_storage_busy(store: SqliteMemoryV2Store)
     holder.start()
     try:
         with pytest.raises(StorageBusyError) as excinfo:
-            await store.create(make_draft(), USER_A)
+            await store.create(make_draft())
     finally:
         holder.stop()
     assert isinstance(excinfo.value.__cause__, sqlite3.OperationalError)
@@ -235,7 +232,7 @@ async def test_commit_with_outcome_work_runs_once_under_commit_lock_error(
     这直接钉住 F1：若把本方法挂上 `retry_on_busy`，同一次 `work` 会被执行两遍
     （executor 的 apply 回调用它改写调用方的 `_RunState`，计数与 memory_ids 会翻倍）。
     """
-    await jobs.enqueue(idempotency_key="f1", trusted=USER_A, session_id="f1")
+    await jobs.enqueue(idempotency_key="f1", session_id="f1")
     claimed = await jobs.claim(worker_id="w1")
     assert claimed is not None
 

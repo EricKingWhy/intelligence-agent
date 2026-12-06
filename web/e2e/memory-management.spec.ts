@@ -7,11 +7,9 @@ const semantic = (id: string, content: string, over: Partial<MemoryFixture> = {}
   root_id: id,
   version: 1,
   content,
-  scope: 'user_global',
   tier: 'profile',
   status: 'active',
   kind: 'semantic',
-  project_id: null,
   source_type: 'automatic',
   source_session_id: 'source-session',
   source_event_ids: ['source-event'],
@@ -26,11 +24,9 @@ const episodic = (id: string, content: string): MemoryFixture => ({
   root_id: id,
   version: 1,
   content,
-  scope: 'project',
   tier: 'collection',
   status: 'active',
   kind: 'episodic',
-  project_id: 'project-1',
   source_type: 'explicit_command',
   source_session_id: null,
   source_event_ids: [],
@@ -132,19 +128,20 @@ test('AC1: search and all list filters are sent to the API and render its result
   await expect(panel(page).locator('.memory-row')).toHaveCount(2);
   await panel(page).getByLabel('类型', { exact: true }).selectOption('semantic');
   await panel(page).getByLabel('状态', { exact: true }).selectOption('active');
-  await panel(page).getByLabel('范围', { exact: true }).selectOption('user_global');
   await expect(panel(page).locator('.memory-row')).toHaveCount(1);
   await expect(panel(page).locator('.memory-row')).toContainText('specific semantic fact');
+  // #1495：`scope` / `project_id` 已退役，列表请求只带 q / kind / status。
   await expect.poll(() => requests.some((url) => url.searchParams.get('q') === 'specific'
     && url.searchParams.get('kind') === 'semantic'
-    && url.searchParams.get('status') === 'active'
-    && url.searchParams.get('scope') === 'user_global')).toBe(true);
+    && url.searchParams.get('status') === 'active')).toBe(true);
+  expect(requests.every((url) => !url.searchParams.has('scope')
+    && !url.searchParams.has('project_id'))).toBe(true);
 });
 
 test('AC2: deleted tombstones show only authorized metadata and content-free history', async ({ page }) => {
   const requested: URL[] = [];
   const tombstone = {
-    id: 'm-deleted-v2', root_id: 'root-deleted', scope: 'user_global', project_id: null,
+    id: 'm-deleted-v2', root_id: 'root-deleted',
     status: 'deleted', deleted_at: '2026-09-25T10:00:00Z',
   };
   await routeApi(page, {
@@ -195,7 +192,7 @@ test('AC2: deleted tombstones show only authorized metadata and content-free his
   await expect(history).not.toContainText('must stay hidden');
 });
 
-test('project memory operations carry its authorized context and bulk preview covers global plus project', async ({ page }) => {
+test('#1495: project-category facts are ordinary current facts and no routing context is sent', async ({ page }) => {
   const requested: URL[] = [];
   const bulkUrls: URL[] = [];
   page.on('request', (request) => {
@@ -213,10 +210,11 @@ test('project memory operations carry its authorized context and bulk preview co
   await page.goto('/');
   await openPanel(page);
 
-  await panel(page).getByLabel('项目范围').selectOption('project-1');
-  await expect(panel(page).locator('.memory-row')).toHaveCount(1);
-  await expect(panel(page).locator('.memory-row')).toContainText('project fact');
-  await expect.poll(() => requested.some((url) => url.searchParams.get('project_id') === 'project-1')).toBe(true);
+  // 项目类事实不再需要选项目才看得见——它就是当前事实集里的一条。
+  await expect(panel(page).locator('.memory-row')).toHaveCount(2);
+  await expect(panel(page).locator('.memory-row').filter({ hasText: 'project fact' })).toHaveCount(1);
+  await expect(panel(page).getByLabel('项目范围')).toHaveCount(0);
+  await expect(panel(page).getByLabel('范围', { exact: true })).toHaveCount(0);
 
   const row = panel(page).locator('.memory-row').filter({ hasText: 'project fact' });
   await row.getByRole('button', { name: '编辑' }).click();
@@ -225,24 +223,28 @@ test('project memory operations carry its authorized context and bulk preview co
   await row.getByRole('button', { name: '保存新版本' }).click();
   const updatedRow = panel(page).locator('.memory-row').filter({ hasText: 'edited project canonical' });
   await expect(updatedRow).toContainText('v2');
-  await expect.poll(() => requested.some((url) => url.pathname.endsWith('/m-project')
-    && url.searchParams.get('project_id') === 'project-1'
-    && url.pathname.startsWith('/api/memories/'))).toBe(true);
+  await expect.poll(() => requested.some((url) => url.pathname.endsWith('/m-project')))
+    .toBe(true);
 
   await updatedRow.getByRole('button', { name: '版本历史' }).click();
   await expect(updatedRow.locator('.memory-v2-history')).toContainText('v1');
-  await expect.poll(() => requested.some((url) => url.pathname.endsWith('/m-project-v2/versions')
-    && url.searchParams.get('project_id') === 'project-1')).toBe(true);
+  await expect.poll(() => requested.some((url) => url.pathname.endsWith('/m-project-v2/versions')))
+    .toBe(true);
 
   await panel(page).getByRole('button', { name: '预览删除' }).click();
   const confirmation = panel(page).getByRole('group', { name: '确认批量删除' });
-  await expect(confirmation).toContainText('全局和“Project One”项目中 2 条');
+  await expect(confirmation).toContainText('将永久删除 2 条记忆');
   await panel(page).getByRole('textbox', { name: '输入 DELETE 确认' }).fill('DELETE');
   await panel(page).getByRole('button', { name: '永久删除' }).click();
-  await expect.poll(() => bulkUrls.at(-1)?.searchParams.get('project_id')).toBe('project-1');
+  await expect.poll(() => bulkUrls.length).toBeGreaterThan(0);
+
+  // #1495：整轮操作里一次都不许出现旧路由参数——带上就是 400。
+  expect(requested.every((url) => !url.searchParams.has('scope')
+    && !url.searchParams.has('project_id'))).toBe(true);
+  expect(bulkUrls.every((url) => !url.searchParams.has('project_id'))).toBe(true);
 });
 
-test('deleting a project memory preserves its authorized context', async ({ page }) => {
+test('#1495: deleting a project-category fact sends no routing context', async ({ page }) => {
   const deleteUrls: URL[] = [];
   page.on('request', (request) => {
     if (request.method() === 'DELETE' && request.url().includes('/api/memories/')) {
@@ -255,14 +257,14 @@ test('deleting a project memory preserves its authorized context', async ({ page
   });
   await page.goto('/');
   await openPanel(page);
-  await panel(page).getByLabel('项目范围').selectOption('project-1');
 
   const row = panel(page).locator('.memory-row').filter({ hasText: 'project memory to delete' });
   await row.getByRole('button', { name: '删除这条记忆' }).click();
   await row.getByRole('button', { name: '确认删除' }).click();
   await expect(panel(page)).toContainText('已删除 1 条记忆');
   expect(deleteUrls).toHaveLength(1);
-  expect(deleteUrls[0].searchParams.get('project_id')).toBe('project-1');
+  expect(deleteUrls[0].pathname).toBe('/api/memories/m-delete-project');
+  expect(deleteUrls[0].searchParams.has('project_id')).toBe(false);
 });
 
 test('AC3 and AC8: editing validates fields, creates a user-edit version, and exposes history', async ({ page }) => {
@@ -523,7 +525,7 @@ test('AC6 and AC7: update content is fetched only on expansion and recall shows 
   ];
   const recall = [{
     run_id: 'run-memory', seq: 5, time: T, memories: [{
-      memory_id: 'm-notice', kind: 'semantic', scope: 'user_global', source_type: 'automatic',
+      memory_id: 'm-notice', kind: 'semantic', source_type: 'automatic',
       version: 1, source_session_id: 'source-session', source_event_ids: ['source-event'],
       ranking: { dense: 0.84, score: 0.91, private_prompt: 'must not render' },
     }],
@@ -536,7 +538,7 @@ test('AC6 and AC7: update content is fetched only on expansion and recall shows 
     sessions: [sessionRow('s-memory')],
     projects: [{ id: 'project-1', path: 'C:/project', title: 'Project One', session_ids: ['s-memory'] }],
     events,
-    memories: [semantic('m-notice', 'fresh authorized memory content', { scope: 'project', project_id: 'project-1' })],
+    memories: [semantic('m-notice', 'fresh authorized memory content')],
     memoryRecalls: recall,
   });
   await page.goto('/');
@@ -556,8 +558,9 @@ test('AC6 and AC7: update content is fetched only on expansion and recall shows 
   await expect(recalled).toContainText('0.84');
   await expect(recalled).not.toContainText('must not render');
   expect(requested.some((url) => url.includes('/api/memories/m-notice'))).toBe(true);
-  expect(requested.some((url) => url.includes('/api/memories/m-notice?project_id=project-1'))).toBe(true);
   expect(requested.some((url) => url.includes('/memory-recalls'))).toBe(true);
+  // #1495：召回卡不再展示 scope，详情读取也不再带项目上下文。
+  expect(requested.every((url) => !url.includes('project_id='))).toBe(true);
 });
 
 test('AC9: keyboard-only dialog navigation shows focus and Escape restores the opener', async ({ page }) => {

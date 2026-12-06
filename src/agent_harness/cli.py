@@ -3535,8 +3535,8 @@ def _main_memory(argv: list[str]) -> None:
       即 `store.py` 降级 warning 里那句运维指令的真实入口。
 
     与 web 的 `/api/memory-pending*` 是**同一条**领域路径（`StagedWriteStore`），CLI 只
-    做渲染。身份取本进程的 `get_identity_context()`（单用户部署下即 local/local），与
-    web 的 `_trusted_v2()` 同源。
+    做渲染。#1495：这些通道不再有身份 / scope 路由——当前记忆就是本机两个内容文件里的
+    已批条目，`authorize_memory_use()` 只判定授权、不产出路由。
 
     退出码：approve/reject 被拒（pin 失效、id 不存在）是**业务结果**不是进程失败，
     照常打印原因并退 0；命令自报失败才退 2 —— 迁移有未导出条目，或 `reproject` 未收敛
@@ -3689,8 +3689,7 @@ async def _memory_command(
         MEMORY_V2_DATABASE_NAME,
         build_memory_v2_service,
     )
-    from agent_harness.memory.v2.commands import trusted_identity_for_session
-
+    from agent_harness.memory.v2.commands import authorize_memory_use
     if args.command == "identity":
         # #1493：旧身份/版本映射。与 migrate 同法**不**装配服务——盘点/写文件都只碰
         # `memory-v2.db` 与 `memories/*.md`，装服务会顺手 purge 墓碑、起后台循环。
@@ -3791,7 +3790,10 @@ async def _memory_command(
 
     service = await build_memory_v2_service(settings)
     staged = service.staged
-    trusted = trusted_identity_for_session("", None)
+    try:
+        authorize_memory_use()
+    except PermissionError as error:
+        return f"记忆入口无权限：{error}", True
     if args.command == "reconcile":
         # #1494 AC3：对账是**显式**运维入口。启动时也跑一次，但这里要输出读数与退出码：
         # 需要人工裁决的回执（NEED_RECONCILE）不能只留在日志里。
@@ -3850,7 +3852,7 @@ async def _memory_command(
         lines = ["记忆投影对账："]
         failed_targets: list[str] = []
         for target in ([args.target] if args.target else ["memory", "user"]):
-            summary = await service.reproject(trusted, target)
+            summary = await service.reproject(target)
             lines.append(
                 f"  {target}: created={summary['created']} deleted={summary['deleted']} "
                 f"pending={summary['pending']} desired={summary['desired']}"
@@ -3885,9 +3887,9 @@ async def _memory_command(
         from agent_harness.memory.v2.types import MemoryStatus
 
         active = await service.list_records(
-            trusted, status=MemoryStatus.ACTIVE, limit=max(1, args.limit),
+            status=MemoryStatus.ACTIVE, limit=max(1, args.limit),
         )
-        payload = build_journey([await service.versions(record.root_id, trusted)
+        payload = build_journey([await service.versions(record.root_id)
                                  for record in active])
         if not payload["memory"]:
             return "（暂无记忆卡片）", False
@@ -3908,15 +3910,14 @@ async def _memory_command(
         if blocked_store is None:  # 装配层总是建它；这里只是不臆造第二种形状
             return "此部署没有被拦下的写入区。", False
         if args.command == "blocked":
-            items = await blocked_store.list_for(trusted.tenant_id, trusted.user_id)
+            items = await blocked_store.list_for()
             if not items:
                 return "（暂未被拦下的写入）", False
             lines = [f"被拦下的写入（{len(items)} 条）："]
             for item in items:
-                project = f"  project={item.project_id}" if item.project_id else ""
                 lines.append(
                     f"  id={item.id}  job={item.job_id}  origin={item.origin}  "
-                    f"reason={item.reason}  status={item.status}{project}  "
+                    f"reason={item.reason}  status={item.status}  "
                     f"created_at={item.created_at}"
                 )
                 if item.disposition_note:
@@ -3924,9 +3925,9 @@ async def _memory_command(
             return "\n".join(lines), False
         try:
             if args.command == "promote":
-                decision = await blocked_store.promote(args.blocked_id, trusted)
+                decision = await blocked_store.promote(args.blocked_id)
             else:
-                decision = await blocked_store.discard(args.blocked_id, trusted)
+                decision = await blocked_store.discard(args.blocked_id)
         except KeyError:
             return f"没有这条被拦下的写入：{args.blocked_id}", False
         if not decision.applied:
@@ -3940,7 +3941,7 @@ async def _memory_command(
     if staged is None:  # 装配层总是建它；这里只是不臆造第二种形状
         return "此部署没有待审写入区。", False
     if args.command == "pending":
-        items = await staged.pending(trusted)
+        items = await staged.pending()
         if not items:
             return "（暂无待审写入）", False
         lines = [f"待审写入（{len(items)} 条）："]
@@ -3954,7 +3955,7 @@ async def _memory_command(
             lines.append(f"    {str(body)[:200]}")
         return "\n".join(lines), False
     if args.command == "approve":
-        decision, response = await staged.approve(args.staged_id, trusted)
+        decision, response = await staged.approve(args.staged_id)
         if decision.blocked:
             return f"未落盘：{decision.message}", False
         # 不 repr 整个响应 dict：里面是 store 的内部形状（含完整条目回显）。
@@ -3962,7 +3963,7 @@ async def _memory_command(
         summary = payload.get("message") or "（存储未给出摘要）"
         target = payload.get("target") or "?"
         return f"已批准 {args.staged_id}（target={target}）：{summary}", False
-    decision = await staged.reject(args.staged_id, trusted)
+    decision = await staged.reject(args.staged_id)
     return decision.message or "已拒绝。", False
 
 

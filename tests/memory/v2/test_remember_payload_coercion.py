@@ -39,7 +39,7 @@ from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.tools import RememberMemoryV2Tool, _RememberV2Args
-from agent_harness.memory.v2.types import SemanticCategory, TrustedMemoryIdentity
+from agent_harness.memory.v2.types import SemanticCategory
 from agent_harness.session import (
     RUN_STARTED,
     USER_MESSAGE,
@@ -51,7 +51,6 @@ from agent_harness.tooling.result import ErrorCode
 from agent_harness.web.app import create_app
 
 IDENTITY = IdentityContext("tenant-a", "user-a", ["user"])
-TRUSTED = TrustedMemoryIdentity("tenant-a", "user-a")
 
 # 票面同形状：模型把 payload 整个转义成 JSON 字符串（双重编码）。
 STRING_PAYLOAD = json.dumps(
@@ -263,7 +262,7 @@ async def test_string_payload_record_lands_in_store(memory_service, tmp_path):
         result = await tool.execute(_RememberV2Args.model_validate(STRING_ARGS))
 
     assert result.ok, result.message
-    record = await store.get(result.data["memory_id"], TRUSTED)
+    record = await store.get(result.data["memory_id"])
     assert record.payload.fact == "喜欢喝美式"
     assert record.source_event_ids == [event_id]
 
@@ -279,7 +278,7 @@ async def test_dict_payload_record_lands_in_store(memory_service, tmp_path):
         result = await tool.execute(_RememberV2Args.model_validate(DICT_ARGS))
 
     assert result.ok, result.message
-    record = await store.get(result.data["memory_id"], TRUSTED)
+    record = await store.get(result.data["memory_id"])
     assert record.payload.fact == "喜欢喝美式"
 
 
@@ -387,7 +386,7 @@ async def test_stringified_remember_call_succeeds_on_first_attempt(memory_servic
         })
 
     assert execution.result.ok, execution.result.message
-    assert await store.get(execution.result.data["memory_id"], TRUSTED)
+    assert await store.get(execution.result.data["memory_id"])
 
 
 # ---------------------------------------------------------------------------

@@ -21,12 +21,10 @@ from agent_harness.memory.v2 import (
     EvidenceItem,
     MemoryDraftV2,
     MemoryKind,
-    MemoryScope,
     MemoryTier,
     SemanticCategory,
     SemanticPayload,
     SourceType,
-    TrustedMemoryIdentity,
 )
 from agent_harness.memory.v2._sqlite import connect
 from agent_harness.memory.v2.capability import MemoryV2Service
@@ -161,7 +159,6 @@ def test_seed_memory_tool_reaches_fts_like_service_create(tmp_path):
         from agent_harness.memory.v2.commit import build_markdown_commit
         commit = build_markdown_commit(markdown, tmp_path)
         service = MemoryV2Service(store, InMemoryMemoryV2Index(), commit=commit)
-        trusted = TrustedMemoryIdentity("gold-tenant", "gold-user", "gold-project")
         term = "quokka"
 
         tool = MemoryTool(commit, service=service)
@@ -175,7 +172,6 @@ def test_seed_memory_tool_reaches_fts_like_service_create(tmp_path):
         record = await service.create(MemoryDraftV2(
             kind=MemoryKind.SEMANTIC,
             tier=MemoryTier.COLLECTION,
-            scope=MemoryScope.USER_GLOBAL,
             content=f"The synthetic {term} prefers keyset pagination.",
             payload=SemanticPayload(
                 subject="synthetic fact", fact=f"{term} fact",
@@ -184,12 +180,12 @@ def test_seed_memory_tool_reaches_fts_like_service_create(tmp_path):
             importance=0.8, strength=0.9, source_type=SourceType.AUTOMATIC,
             source_session_id="gold-seed-session", source_event_ids=["gold-seed-event"],
             evidence=[EvidenceItem(role="user", excerpt=f"{term} fact", hash="0" * 64)],
-        ), trusted)
+        ))
         assert await fts_match_count(store.database_path, term) > 0
-        hits = await store.keyword_search(
-            [term], trusted, scope=MemoryScope.USER_GLOBAL, limit=6,
-        )
-        assert [hit.id for hit in hits] == [record.id]
+        hits = await store.keyword_search([term], limit=6)
+        # #1495：记录不再按身份分区，工具写入的那条也命中同一个 `term`。原先的
+        # `== [record.id]` 靠旧的归属过滤才成立；现在钉的是"服务侧写入确实进了 FTS"。
+        assert record.id in [hit.id for hit in hits]
         await service.aclose()
 
     asyncio.run(scenario())
@@ -298,7 +294,6 @@ def test_collapsing_executor_cannot_look_green(tmp_path, monkeypatch):
         observed.update({
             "action": "ADD",
             "kind": "semantic",
-            "scope": "project",
             "source_authority": ["user"],
             "written_count": 99,
             "add_update_record_count": 99,

@@ -19,7 +19,7 @@ Formation 把一次 run 压成 `CANDIDATES` 或 `NO_MEMORY`；Adjudication 对**
 2. **模式层**：pydantic，`extra="forbid"`。模型多写一个 `tenant_id` 不是"被忽略"而是
    解析失败——见下一节。
 3. **语义层**：跨字段搭配（`decision` 与 candidates/skip_reason、`action` 与
-   target/result、kind↔payload、tier/scope/project_id）。
+   target/result、kind↔payload、tier）。
 
 # 身份字段不在契约里（§6.2 末句）
 
@@ -27,6 +27,10 @@ Formation 把一次 run 压成 `CANDIDATES` 或 `NO_MEMORY`；Adjudication 对**
 落地方式是**根本不给模型位置**：候选里没有 `tenant_id` / `user_id` / `id` / `version` /
 时间戳，`extra="forbid"` 让模型一旦写了就解析失败（"forged identity" 因此不是被忽略，
 而是被拒绝）。
+
+#1495：`scope` / `project_id` 也已从候选契约里删除。写哪个文件由 `kind` / `tier` 决定
+（`markdown_store.target_for`），不再有第二套作用域词汇——模型写 `scope` 现在同样是
+解析失败，而不是"被悄悄忽略"。
 
 §6.3 说 adjudication 的 `result` 是 "complete MemoryRecordV2 candidate"。本模块读作
 **内容字段齐全**的 draft 形状，而不是含服务器拥有字段的完整信封：§6.1 把 id / version /
@@ -50,7 +54,6 @@ from agent_harness.memory.v2.types import (
     EVIDENCE_EXCERPT_MAX_CHARS,
     MemoryKind,
     MemoryPayload,
-    MemoryScope,
     MemoryTier,
     assert_content_contract,
 )
@@ -182,13 +185,12 @@ class CandidateEvidence(_ContractModel):
 class AdjudicatedContent(_ContractModel):
     """一条"内容字段齐全"的记忆内容（adjudication 的 `result` 用的就是它）。
 
-    模型响应不带任何身份字段或 `project_id`。项目作用域可先保持未绑定，之后由运行时从
-    `TrustedMemoryIdentity` 注入项目 ID；持久化的 `MemoryDraftV2` 仍要求该字段。
+    模型响应不带任何身份字段、`scope` 或 `project_id`（#1495：作用域已随身份路由退役）。
+    持久化的 `MemoryDraftV2` 与它同形——两边都没有可伪造的归属字段。
     """
 
     kind: MemoryKind
     tier: MemoryTier = MemoryTier.COLLECTION
-    scope: MemoryScope
     content: str = Field(min_length=1, max_length=CONTENT_MAX_CHARS)
     payload: MemoryPayload
     importance: float = Field(ge=0.0, le=1.0)
@@ -197,9 +199,7 @@ class AdjudicatedContent(_ContractModel):
 
     @model_validator(mode="after")
     def _enforce(self) -> Self:
-        assert_content_contract(
-            kind=self.kind, tier=self.tier, scope=self.scope,
-            project_id=None, payload=self.payload, allow_unbound_project=True)
+        assert_content_contract(kind=self.kind, tier=self.tier, payload=self.payload)
         return self
 
 

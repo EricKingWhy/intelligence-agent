@@ -35,10 +35,6 @@ from agent_harness.memory.v2.types import (
     MemoryKind,
     SemanticCategory,
     SemanticPayload,
-    TrustedMemoryIdentity,
-)
-from agent_harness.memory.v2.types import (
-    MemoryScope as MemoryScopeV2,
 )
 from agent_harness.session import Session
 from agent_harness.session.event import (
@@ -186,10 +182,7 @@ async def _seed(components: _FakeMemoryComponents, identity: IdentityContext,
 async def _contents(client: TestClient, identity: IdentityContext) -> list[str]:
     _registry, wiring = await client.app.state.agent.get_wiring()
     assert wiring.memory_v2 is not None
-    records = await wiring.memory_v2.list_active(
-        TrustedMemoryIdentity(identity.tenant_id, identity.user_id),
-        scope=MemoryScopeV2.USER_GLOBAL, limit=50,
-    )
+    records = await wiring.memory_v2.list_active(limit=50)
     return [record.content for record in records]
 
 
@@ -202,23 +195,32 @@ async def _seed_v2(client: TestClient, identity: IdentityContext, content: str):
             content=content,
             source_event_ids=[hashlib.sha256(content.encode("utf-8")).hexdigest()],
         ),
-        TrustedMemoryIdentity(identity.tenant_id, identity.user_id),
     )
 
 
 @pytest.mark.asyncio
-async def test_list_returns_only_the_callers_memories(memory_app):
-    """AC5 + AC7：列出的永远是**自己** namespace 的记忆（身份来自可信入口，不是参数）。"""
+async def test_list_returns_the_same_current_fact_set_for_every_authorized_caller(memory_app):
+    """AC1 + AC3：读侧不再按身份路由——当前事实就是 MEMORY.md / USER.md 里的条目。
+
+    #1495 之前这条断言的是"只列出调用者自己的 namespace"。三元键退役后没有可路由的
+    归属，两个已授权用户看到同一份当前事实；差别只剩授权本身（见下面缺 `user` scope 的
+    用例）。这里同时钉住响应里**没有** `scope` 字段——留着它等于暗示还有作用域。
+    """
     client, _vectors = memory_app
     await _seed_v2(client, _ALICE, "alice 喜欢 TypeScript")
     await _seed_v2(client, _BOB, "bob 的秘密")
 
-    resp = client.get("/api/memories", headers=_auth(_ALICE))
+    alice_view = client.get("/api/memories", headers=_auth(_ALICE))
+    bob_view = client.get("/api/memories", headers=_auth(_BOB))
 
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert [item["content"] for item in body] == ["alice 喜欢 TypeScript"]
-    assert body[0]["scope"] == "user_global"
+    assert alice_view.status_code == 200, alice_view.text
+    assert {item["content"] for item in alice_view.json()} == {
+        "alice 喜欢 TypeScript", "bob 的秘密",
+    }
+    assert [item["id"] for item in bob_view.json()] == [
+        item["id"] for item in alice_view.json()
+    ]
+    assert all("scope" not in item and "project_id" not in item for item in alice_view.json())
 
 
 @pytest.mark.asyncio
@@ -283,29 +285,31 @@ async def test_unknown_id_is_404(memory_app):
 
 
 @pytest.mark.asyncio
-async def test_deleting_someone_elses_memory_is_hidden_and_changes_nothing(memory_app):
-    """A foreign memory ID is hidden as absent, and the owner's record stays intact.
+async def test_deleting_a_record_written_by_another_caller_erases_the_one_fact(memory_app):
+    """AC3：删除不再做归属校验——没有归属可校验，当前的每一条都是共有事实。
 
-    这里 alice 直接拿着 bob 的 memory_id 来删——最坏形状。403（而不是伪装成 404），
-    因为领域层的归属校验本来就拒绝了，如实上报。
+    这条替换了 #1495 之前的"别人的 id 应当 404"。归属路由退役后，再按 `user_id`
+    去挡删除只会重新引入一个已经删掉的维度；真正的边界是 `authorize_memory_use()`
+    （缺 `user` scope ⇒ 403，见下一条用例）。
     """
     client, _vectors = memory_app
     bob_memory = (await _seed_v2(client, _BOB, "bob 的秘密")).id
 
     resp = client.delete(f"/api/memories/{bob_memory}", headers=_auth(_ALICE))
 
-    assert resp.status_code == 404, resp.text
-    assert await _contents(client, _BOB) == ["bob 的秘密"]
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"id": bob_memory, "deleted": True}
     assert await _contents(client, _ALICE) == []
+    assert await _contents(client, _BOB) == []
 
 
 @pytest.mark.asyncio
 async def test_list_without_user_scope_is_403_not_500(memory_app):
     """AC6：身份认证通过但缺 "user" scope → **403**，不是 500。
 
-    scope 授权由 `MemoryNamespace.of` 拒绝；不翻译就会以未登记领域异常的形状冒成 500，
-    正是 AC6 要挡的。归属校验不依赖 "user" scope，所以同一个身份拿别人的 id 去删也是 403
-    ——两个入口给出同一类明确状态码，且对方的记忆完好。
+    授权由 `authorize_memory_use()` 判定；不翻译就会以未登记领域异常的形状冒成 500，
+    正是 AC6 要挡的。这条也是三元键退役后**唯一**剩下的读侧边界——归属不再筛行，
+    所以授权这一层必须仍然真的挡人。
     """
     client, _vectors = memory_app
     alice_memory = (await _seed_v2(client, _ALICE, "alice 的偏好")).id
@@ -455,14 +459,14 @@ def test_origin_gate_is_wired_on_memory_routes(tmp_path: Path, monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_v2_list_filters_detail_versions_edit_stale_version_and_identity(memory_app):
+async def test_v2_list_filters_detail_versions_and_edit_stale_version(memory_app):
     client, _vectors = memory_app
     record = await _seed_v2(client, _ALICE, "用户偏好简洁的解释")
     case_folded = await _seed_v2(client, _ALICE, "用户使用 TypeScript")
     headers = _auth(_ALICE)
 
     listed = client.get(
-        "/api/memories?q=解释&kind=semantic&status=active&scope=user_global&limit=10&offset=0",
+        "/api/memories?q=解释&kind=semantic&status=active&limit=10&offset=0",
         headers=headers,
     )
     assert listed.status_code == 200, listed.text
@@ -471,7 +475,10 @@ async def test_v2_list_filters_detail_versions_edit_stale_version_and_identity(m
         "/api/memories?q=typescript&kind=semantic", headers=headers,
     ).json()[0]["id"] == case_folded.id
     assert client.get("/api/memories?kind=episodic", headers=headers).json() == []
-    assert client.get("/api/memories?scope=project", headers=headers).json() == []
+    # #1495：旧 `scope` 查询参数 ⇒ 显式 400，绝不静默降级成全局查询。
+    retired = client.get("/api/memories?scope=project", headers=headers)
+    assert retired.status_code == 400
+    assert retired.json()["detail"]["code"] == "memory_routing_retired"
     all_v2 = client.get("/api/memories?kind=semantic&limit=10", headers=headers).json()
     second_page = client.get(
         "/api/memories?kind=semantic&limit=1&offset=1", headers=headers,
@@ -523,7 +530,8 @@ async def test_v2_list_filters_detail_versions_edit_stale_version_and_identity(m
     assert stale.status_code == 409
     assert len(client.get(f"/api/memories/{record.id}/versions", headers=headers).json()) == 2
 
-    assert client.get(f"/api/memories/{record.id}", headers=_auth(_BOB)).status_code == 404
+    # #1495：读取不再按归属可见——BOB 看到的是同一当前事实集。
+    assert client.get(f"/api/memories/{record.id}", headers=_auth(_BOB)).status_code == 200
     forged = {**edit_body, "user_id": "bob"}
     assert client.patch(
         f"/api/memories/{record.id}", headers=headers, json=forged,
@@ -531,39 +539,41 @@ async def test_v2_list_filters_detail_versions_edit_stale_version_and_identity(m
 
 
 @pytest.mark.asyncio
-async def test_v2_project_filter_uses_resolved_workspace_and_identity(memory_app, tmp_path):
+async def test_v2_retired_scope_and_project_filters_are_explicit_400(memory_app, tmp_path):
+    """#1495 AC3：旧 `scope` / `project_id` 查询参数必须显式报错，不得静默全局查询。
+
+    判别性：若任一参数被悄悄忽略，这里会拿到 200 而不是 400——那正是"静默降级成
+    全局查询"这个 bug 的形状。
+    """
     client, _components = memory_app
     state = client.app.state.agent
     await state.ensure_stores()
     project_path = tmp_path / "authorized-project"
     project_path.mkdir()
     workspace = await state.workspace_index.create(project_path, title="Authorized project")
-    _registry, wiring = await state.get_wiring()
-    assert wiring.memory_v2 is not None
-    trusted = TrustedMemoryIdentity(_ALICE.tenant_id, _ALICE.user_id, workspace.id)
-    record = await wiring.memory_v2.create(make_draft(
-        scope=MemoryScopeV2.PROJECT, project_id=workspace.id,
-        content="project-only preference", source_event_ids=["project-api-event"],
-    ), trusted)
+    await _seed_v2(client, _ALICE, "project preference")
 
-    response = client.get(
-        f"/api/memories?scope=project&project_id={workspace.id}", headers=_auth(_ALICE),
-    )
-    assert response.status_code == 200, response.text
-    assert [item["id"] for item in response.json()] == [record.id]
-    assert client.get(
-        "/api/memories?scope=project&project_id=unknown-project", headers=_auth(_ALICE),
-    ).status_code == 404
+    for query in (
+        "?scope=project",
+        "?project_id=unknown-project",
+        f"?scope=project&project_id={workspace.id}",
+    ):
+        response = client.get(f"/api/memories{query}", headers=_auth(_ALICE))
+        assert response.status_code == 400, (query, response.text)
+        assert response.json()["detail"]["code"] == "memory_routing_retired"
 
 
 @pytest.mark.asyncio
-async def test_web_remember_tool_uses_project_scope_from_workspace_ledger(memory_app, tmp_path):
+async def test_web_remember_tool_writes_a_project_fact_without_project_routing(
+    memory_app, tmp_path,
+):
+    """#1495：`remember_this` 不再把 workspace 解析成作用域；`project_fact` 只是类目。"""
     client, _components = memory_app
     state = client.app.state.agent
     await state.ensure_stores()
     project_path = tmp_path / "remember-project"
     project_path.mkdir()
-    workspace = await state.workspace_index.create(project_path, title="Remember project")
+    await state.workspace_index.create(project_path, title="Remember project")
     session_id = "remember-project-session"
     session = Session.start(state.store, session_id=session_id, cwd=project_path)
     session.append(USER_MESSAGE, {"content": "Please remember this project uses pnpm"})
@@ -571,7 +581,6 @@ async def test_web_remember_tool_uses_project_scope_from_workspace_ledger(memory
 
     _registry, wiring = await state.get_wiring()
     remember = next(tool for tool in wiring.tools if tool.name == "remember_this")
-    assert remember._workspace_index is state.workspace_index
     assert wiring.memory_v2 is not None
 
     identity_token = set_identity_context(_ALICE)
@@ -590,10 +599,10 @@ async def test_web_remember_tool_uses_project_scope_from_workspace_ledger(memory
         identity_context_var.reset(identity_token)
 
     assert result.ok
-    trusted = TrustedMemoryIdentity(_ALICE.tenant_id, _ALICE.user_id, workspace.id)
-    record = await wiring.memory_v2._store.get(result.data["memory_id"], trusted)
-    assert record.scope is MemoryScopeV2.PROJECT
-    assert record.project_id == workspace.id
+    record = await wiring.memory_v2._store.get(result.data["memory_id"])
+    assert record.payload.category is SemanticCategory.PROJECT_FACT
+    for retired in ("scope", "project_id"):
+        assert not hasattr(record, retired)
 
 
 @pytest.mark.asyncio
@@ -606,33 +615,32 @@ async def test_v2_delete_is_idempotent_erases_index_and_leaves_only_tombstone(me
     _registry, wiring = await client.app.state.agent.get_wiring()
     service = wiring.memory_v2
     assert service is not None
-    trusted = TrustedMemoryIdentity("acme", "alice")
     await MemoryV2IndexRelay(service._store, service._index).flush()
-    assert await service.search(
-        "删除前存在", trusted, scope=MemoryScopeV2.USER_GLOBAL, limit=10,
-    )
+    assert await service.search("删除前存在", limit=10)
 
     deleted = client.delete(f"/api/memories/{record.id}", headers=_auth(_ALICE))
     replay = client.delete(f"/api/memories/{record.id}", headers=_auth(_ALICE))
     assert deleted.status_code == 200 and deleted.json() == {"id": record.id, "deleted": True}
     assert replay.status_code == 200 and replay.json() == {"id": record.id, "deleted": False}
-    assert await service.search(
-        "删除前存在", trusted, scope=MemoryScopeV2.USER_GLOBAL, limit=10,
-    ) == []
+    assert await service.search("删除前存在", limit=10) == []
 
     async with connect(service._store.database_path) as connection:
-        async with connection.execute("SELECT * FROM memory_v2_tombstones") as cursor:
-            legacy_tombstones = await cursor.fetchall()
+        async with connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name='memory_v2_tombstones'",
+        ) as cursor:
+            legacy_table = await cursor.fetchall()
         async with connection.execute("SELECT content FROM memory_v2_records") as cursor:
             records = await cursor.fetchall()
     assert records == []
-    assert legacy_tombstones == [], "墓碑已迁到文件 owner（ADR-0058 D7），旧表不再写入"
+    # 墓碑已迁到文件 owner（ADR-0058 D7）：新库连旧表都不建，更不会往里写。
+    assert legacy_table == []
     tombstone = read_json(service._store._tombstones.path_for(record.id))
     assert tombstone is not None
+    # #1495：墓碑文件里不再有归属路由四件套——墓碑只回答"这条曾经存在、何时被删"。
     assert set(tombstone) == {
-        "schema", "memory_id", "root_id", "tenant_id", "user_id", "scope",
-        "project_id", "version", "deleted_at", "expires_at", "deletion_reason",
-        "content_hashes", "source_hashes",
+        "schema", "memory_id", "root_id", "version", "deleted_at", "expires_at",
+        "deletion_reason", "content_hashes", "source_hashes",
     }
     assert "只在删除前存在的正文" not in str(tombstone)
     assert tombstone["content_hashes"] and tombstone["source_hashes"]
@@ -644,27 +652,24 @@ async def test_v2_tombstone_reads_are_authorized_and_content_free(memory_app):
     first = await _seed_v2(client, _ALICE, "只在删除前存在的敏感正文")
     _registry, wiring = await client.app.state.agent.get_wiring()
     assert wiring.memory_v2 is not None
-    trusted = TrustedMemoryIdentity(_ALICE.tenant_id, _ALICE.user_id)
     edited = await wiring.memory_v2.edit(
-        first.id, trusted, expected_version=1,
+        first.id, expected_version=1,
         content="只在删除前存在的另一段敏感正文",
         payload=SemanticPayload(
             subject="风格", fact="简洁", category=SemanticCategory.PREFERENCE,
         ),
     )
     latest_id = edited.id
-    receipt = await wiring.memory_v2.delete(first.id, trusted)
+    receipt = await wiring.memory_v2.delete(first.id)
     assert receipt.deleted
 
     listed = client.get("/api/memories?status=deleted&limit=10", headers=_auth(_ALICE))
     assert listed.status_code == 200, listed.text
     tombstones = listed.json()
     assert {item["id"] for item in tombstones} == {first.id, latest_id}
-    assert all(set(item) == {
-        "id", "root_id", "scope", "project_id", "status", "deleted_at",
-    } for item in tombstones)
+    assert all(set(item) == {"id", "root_id", "status", "deleted_at"} for item in tombstones)
     assert all(item["root_id"] == first.root_id for item in tombstones)
-    assert all(item["status"] == "deleted" and item["scope"] == "user_global" for item in tombstones)
+    assert all(item["status"] == "deleted" for item in tombstones)
     assert all(isinstance(item["deleted_at"], str) and item["deleted_at"] for item in tombstones)
     assert "敏感正文" not in listed.text
     assert "content_hashes" not in listed.text and "source_hashes" not in listed.text
@@ -689,11 +694,18 @@ async def test_v2_tombstone_reads_are_authorized_and_content_free(memory_app):
         "/api/memories?status=deleted&kind=semantic", headers=_auth(_ALICE),
     ).json() == []
 
-    assert client.get(f"/api/memories/{first.id}", headers=_auth(_BOB)).status_code == 404
+    # #1495：墓碑读侧同样只判定授权，不再按身份筛行——另一个已授权用户看到同一批墓碑。
+    assert client.get(f"/api/memories/{first.id}", headers=_auth(_BOB)).status_code == 200
     assert client.get(
         f"/api/memories/{first.id}/versions", headers=_auth(_BOB),
-    ).status_code == 404
-    assert client.get("/api/memories?status=deleted", headers=_auth(_BOB)).json() == []
+    ).status_code == 200
+    assert {item["id"] for item in client.get(
+        "/api/memories?status=deleted", headers=_auth(_BOB),
+    ).json()} == {first.id, latest_id}
+    # 但没有 "user" scope 的身份仍然被授权边界挡住（唯一的读侧边界）。
+    assert client.get(
+        "/api/memories?status=deleted", headers=_auth(_NO_USER_SCOPE),
+    ).status_code == 403
 
     # 墓碑 owner 已是文件（ADR-0058 D7）：过期判定改写在文件里，旧 SQLite 表不参与。
     tombstones_dir = wiring.memory_v2._store._tombstones.root.tombstones_dir
@@ -714,76 +726,55 @@ async def test_v2_tombstone_reads_are_authorized_and_content_free(memory_app):
 
 
 @pytest.mark.asyncio
-async def test_v2_project_tombstone_reads_require_the_matching_trusted_project(memory_app, tmp_path):
+async def test_v2_project_fact_tombstone_needs_no_project_routing(memory_app):
+    """AC3：项目类事实的墓碑也不再按项目路由——旧 `project_id` 参数直接 400。
+
+    #1495 之前这里验收"只有匹配的可信项目才读得到项目墓碑"。项目三元键退役后，
+    项目类事实就是一条普通的当前事实（`payload.category` 仍然是 `project_fact`，
+    那是**内容**属性，不是路由）；读墓碑只需要授权。
+    """
     client, _components = memory_app
-    state = client.app.state.agent
-    await state.ensure_stores()
-    project_path = tmp_path / "tombstone-project"
-    project_path.mkdir()
-    workspace = await state.workspace_index.create(project_path, title="Tombstone project")
-    other_project_path = tmp_path / "other-tombstone-project"
-    other_project_path.mkdir()
-    other_workspace = await state.workspace_index.create(
-        other_project_path, title="Other tombstone project",
-    )
-    _registry, wiring = await state.get_wiring()
+    _registry, wiring = await client.app.state.agent.get_wiring()
     assert wiring.memory_v2 is not None
-    trusted = TrustedMemoryIdentity(_ALICE.tenant_id, _ALICE.user_id, workspace.id)
     record = await wiring.memory_v2.create(make_draft(
-        scope=MemoryScopeV2.PROJECT,
-        project_id=workspace.id,
         content="项目记忆删除前的正文",
+        payload=SemanticPayload(
+            subject="构建", fact="项目用 pnpm",
+            category=SemanticCategory.PROJECT_FACT,
+        ),
         source_event_ids=["project-tombstone-source"],
-    ), trusted)
-    receipt = await wiring.memory_v2.delete(record.id, trusted)
+    ))
+    receipt = await wiring.memory_v2.delete(record.id)
     assert receipt.deleted
 
-    assert client.get("/api/memories?status=deleted", headers=_auth(_ALICE)).json() == []
-    scoped = client.get(
-        f"/api/memories?status=deleted&scope=project&project_id={workspace.id}",
-        headers=_auth(_ALICE),
-    )
-    assert scoped.status_code == 200, scoped.text
-    assert [item["id"] for item in scoped.json()] == [record.id]
-    assert scoped.json()[0]["project_id"] == workspace.id
-    assert "项目记忆删除前的正文" not in scoped.text
+    listed = client.get("/api/memories?status=deleted", headers=_auth(_ALICE))
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()] == [record.id]
+    assert "项目记忆删除前的正文" not in listed.text
 
-    authorized_detail = client.get(
-        f"/api/memories/{record.id}?project_id={workspace.id}", headers=_auth(_ALICE),
-    )
-    authorized_history = client.get(
-        f"/api/memories/{record.id}/versions?project_id={workspace.id}",
-        headers=_auth(_ALICE),
-    )
-    assert authorized_detail.status_code == 200
-    assert authorized_detail.json() == scoped.json()[0]
-    assert authorized_history.status_code == 200
-    assert authorized_history.json() == [scoped.json()[0]]
+    detail = client.get(f"/api/memories/{record.id}", headers=_auth(_ALICE))
+    history = client.get(f"/api/memories/{record.id}/versions", headers=_auth(_ALICE))
+    assert detail.status_code == 200 and detail.json() == listed.json()[0]
+    assert history.status_code == 200 and history.json() == [listed.json()[0]]
 
-    other_project_list = client.get(
-        f"/api/memories?status=deleted&scope=project&project_id={other_workspace.id}",
-        headers=_auth(_ALICE),
-    )
-    assert other_project_list.status_code == 200 and other_project_list.json() == []
-    assert client.get(
-        f"/api/memories/{record.id}?project_id={other_workspace.id}",
-        headers=_auth(_ALICE),
-    ).status_code == 404
-    assert client.get(
-        f"/api/memories/{record.id}/versions?project_id={other_workspace.id}",
-        headers=_auth(_ALICE),
-    ).status_code == 404
+    # 旧路由参数不是"过滤不出东西"，而是显式拒绝——静默返回全局结果会骗人。
+    for path in (
+        f"/api/memories?status=deleted&project_id={record.root_id}",
+        f"/api/memories/{record.id}?project_id={record.root_id}",
+        f"/api/memories/{record.id}/versions?project_id={record.root_id}",
+        "/api/memories?status=deleted&scope=project",
+    ):
+        rejected = client.get(path, headers=_auth(_ALICE))
+        assert rejected.status_code == 400, (path, rejected.text)
+        assert rejected.json()["detail"]["code"] == "memory_routing_retired"
 
+    # 已授权的另一个调用者看到同一批墓碑；没有 "user" scope 的仍被授权边界挡住。
     assert client.get(
-        f"/api/memories/{record.id}", headers=_auth(_ALICE),
-    ).status_code == 404
+        f"/api/memories/{record.id}", headers=_auth(_BOB),
+    ).json() == listed.json()[0]
     assert client.get(
-        f"/api/memories?status=deleted&scope=project&project_id={workspace.id}",
-        headers=_auth(_BOB),
-    ).json() == []
-    assert client.get(
-        f"/api/memories/{record.id}?project_id={workspace.id}", headers=_auth(_BOB),
-    ).status_code == 404
+        "/api/memories?status=deleted", headers=_auth(_NO_USER_SCOPE),
+    ).status_code == 403
 
 
 @pytest.mark.asyncio
@@ -797,7 +788,6 @@ async def test_v2_index_failure_reports_committed_delete_and_retains_retry(
     _registry, wiring = await client.app.state.agent.get_wiring()
     service = wiring.memory_v2
     assert service is not None
-    trusted = TrustedMemoryIdentity("acme", "alice")
     await MemoryV2IndexRelay(service._store, service._index).flush()
     original_delete = service._index.delete
 
@@ -810,11 +800,9 @@ async def test_v2_index_failure_reports_committed_delete_and_retains_retry(
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "memory_index_delete_pending"
     with pytest.raises(KeyError):
-        await service.read(record.id, trusted)
+        await service.read(record.id)
     assert [item.operation.value for item in await service._store.pending()] == ["delete"]
-    assert await service.search(
-        "索引故障", trusted, scope=MemoryScopeV2.USER_GLOBAL, limit=10,
-    ) == []
+    assert await service.search("索引故障", limit=10) == []
 
     monkeypatch.setattr(service._index, "delete", original_delete)
     await service._relay.flush()
@@ -950,7 +938,7 @@ async def test_v2_bulk_confirmation_settings_and_session_recall_redaction(memory
         data={"memories": [{
             "memory_id": recalled.id, "version": recalled.version,
             "content": "不可信的事件正文", "ranking": {
-                "ranking_version": "hybrid-v1", "score": 0.91,
+                "ranking_version": "hybrid-v2", "score": 0.91,
                 "private_note": "不允许透传",
             },
         }]},
@@ -962,13 +950,18 @@ async def test_v2_bulk_confirmation_settings_and_session_recall_redaction(memory
     payload = explanation.json()[0]
     assert payload["memories"][0]["memory_id"] == recalled.id
     assert payload["memories"][0]["ranking"] == {
-        "ranking_version": "hybrid-v1", "score": 0.91,
+        "ranking_version": "hybrid-v2", "score": 0.91,
     }
     assert "不可信的事件正文" not in explanation.text
     assert "不允许透传" not in explanation.text
+    # #1495：召回解释也不再按身份隐藏——事件里点名的记录就是当前事实集里那条；
+    # 仍受授权闸约束（没有 "user" scope 的身份 403）。
     assert client.get(
         f"/api/sessions/{session_id}/memory-recalls", headers=_auth(_BOB),
-    ).json() == []
+    ).json() == explanation.json()
+    assert client.get(
+        f"/api/sessions/{session_id}/memory-recalls", headers=_auth(_NO_USER_SCOPE),
+    ).status_code == 403
 
 
 @pytest.mark.asyncio

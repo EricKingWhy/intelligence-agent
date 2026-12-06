@@ -16,8 +16,7 @@ import pytest
 
 from agent_harness.memory.v2._sqlite import stamp
 from agent_harness.memory.v2.file_state import write_json
-from agent_harness.memory.v2.types import TrustedMemoryIdentity
-from agent_harness.memory.v2.write_approval import PENDING, _identity
+from agent_harness.memory.v2.write_approval import PENDING
 from tests.web import test_memory_api as _shared
 from tests.web.test_memory_api import _ALICE, _auth
 
@@ -25,7 +24,9 @@ from tests.web.test_memory_api import _ALICE, _auth
 # 以原名注册进本模块，复用它那套真 app 装配。
 memory_app = _shared.memory_app
 
-_TRUSTED = TrustedMemoryIdentity(_ALICE.tenant_id, _ALICE.user_id)
+#: 旧文件里的 `identity` 原文字段（#1495 起只是迁移来源标签，不参与可见性判定）。
+_LEGACY_IDENTITY = '{"project_id":null,"tenant_id":"acme","user_id":"alice"}'
+
 
 
 async def _staged_store(client):
@@ -39,7 +40,7 @@ async def _stage(client, payload: dict):
     staged = await _staged_store(client)
     pins, error = await staged.resolve_pins(payload)
     assert error is None, error
-    return await staged.stage(payload, pins, _TRUSTED)
+    return await staged.stage(payload, pins)
 
 
 def _memory_file(client) -> Path:
@@ -144,8 +145,7 @@ async def test_legacy_record_without_pin_is_refused_not_reresolved(memory_app):
     write_json(staged.path_for("stg_legacy"), {
         "schema": 1,
         "id": "stg_legacy",
-        "identity": _identity(_TRUSTED),
-        "project_id": _TRUSTED.project_id,
+        "identity": _LEGACY_IDENTITY,
         "payload": payload,
         "pinned_entry": None,
         "status": PENDING,

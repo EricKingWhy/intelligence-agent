@@ -2,10 +2,11 @@
 
 边界：
 
-- 管理入口只读取 V2 SQLite 权威状态；tenant/user 来自 `AuthSeamMiddleware`，归属校验
-  仍由领域能力执行。审计写结构化日志，不写 `SessionEvent`。
-- V2 why-recalled 入口只从当前身份与 WorkspaceIndex 解析可信项目，再按每个 memory ID
-  调用 SQLite 权威读取；响应不含正文或证据。
+- 管理入口读取的**当前事实**是 MEMORY.md / USER.md 的已批条目（#1495 单元一）；
+  鉴权仍由 `authorize_memory_use()` 执行（只看 `user` scope，不返回路由）。
+- 旧 `scope` / `project_id` 查询参数已退役：传值即 400（`memory_routing_retired`），
+  绝不静默降级成全局查询。审计写结构化日志，不写 `SessionEvent`。
+- V2 why-recalled 入口按每个 memory ID 调用权威读取；响应不含正文或证据。
 
 来源闸复用项目 API 的 `require_trusted_origin`（ADR-0025 D1）：本地信任模式下只接受本机
 来源；配置了 `jwt_secret` 时由认证层接管。**刻意不复制一份**——安全规则有两份副本就是两个
@@ -21,7 +22,6 @@ from fastapi import Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agent_harness.capability.base import DegradeReason
-from agent_harness.identity import get_identity_context
 from agent_harness.memory.audit import (
     ENTRY_API,
     OUTCOME_ABSENT,
@@ -38,17 +38,16 @@ from agent_harness.memory.v2.capability import (
     MemoryIndexDeletePending,
     StaleMemoryVersion,
 )
-from agent_harness.memory.v2.recall import RANKING_VERSION, trusted_identity_for_session
+from agent_harness.memory.v2.commands import authorize_memory_use
+from agent_harness.memory.v2.recall import RANKING_VERSION
 from agent_harness.memory.v2.types import (
     MemoryKind as MemoryKindV2,
 )
 from agent_harness.memory.v2.types import (
     MemoryPayload,
     MemoryRecordV2,
+    MemoryRoutingRetired,
     MemoryTombstoneV2,
-)
-from agent_harness.memory.v2.types import (
-    MemoryScope as MemoryScopeV2,
 )
 from agent_harness.memory.v2.types import (
     MemoryStatus as MemoryStatusV2,
@@ -119,7 +118,6 @@ class MemorySummary(BaseModel):
 
     id: str
     content: str
-    scope: str
     metadata: dict = Field(default_factory=dict)
     created_at: str
     root_id: str | None = None
@@ -127,7 +125,6 @@ class MemorySummary(BaseModel):
     kind: str | None = None
     tier: str | None = None
     status: str | None = None
-    project_id: str | None = None
     source_type: str | None = None
     source_session_id: str | None = None
     source_event_ids: list[str] | None = None
@@ -136,14 +133,16 @@ class MemorySummary(BaseModel):
 
 
 class MemoryTombstoneSummary(BaseModel):
-    """Authorized deletion marker; deliberately contains no content or hashes."""
+    """Authorized deletion marker; deliberately contains no content or hashes.
+
+    #1495：没有 `scope` / `project_id`——墓碑不再按身份路由，删除标记只说明这条
+    记录曾存在、何时被删；来源解释走只读迁移档案。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     id: str
     root_id: str
-    scope: MemoryScopeV2
-    project_id: str | None
     status: Literal["deleted"] = "deleted"
     deleted_at: str
 
@@ -223,7 +222,6 @@ class MemoryBlockedWrite(BaseModel):
 
     id: str
     job_id: str
-    project_id: str | None = None
     origin: str
     reason: str
     status: str
@@ -265,11 +263,13 @@ class MemoryJourneyResponse(BaseModel):
 
 
 class MemoryRecallExplanation(BaseModel):
-    """Redacted explanation; intentionally has no record content or raw evidence."""
+    """Redacted explanation; intentionally has no record content or raw evidence.
+
+    #1495：`scope` 随路由退役。召回解释回答"这条为什么被想起"，归属不是它的维度。
+    """
 
     memory_id: str
     kind: str
-    scope: str
     source_type: str
     version: int
     source_session_id: str | None
@@ -286,10 +286,10 @@ class SessionMemoryRecall(BaseModel):
 
 def _v2_summary(record: MemoryRecordV2) -> MemorySummary:
     return MemorySummary(
-        id=record.id, content=record.content, scope=record.scope.value,
+        id=record.id, content=record.content,
         metadata={}, created_at=record.created_at, root_id=record.root_id,
         version=record.version, kind=record.kind.value, tier=record.tier.value,
-        status=record.status.value, project_id=record.project_id,
+        status=record.status.value,
         source_type=record.source_type.value, source_session_id=record.source_session_id,
         source_event_ids=list(record.source_event_ids), payload=record.payload.model_dump(),
         evidence=[{"role": item.role, "hash": item.hash} for item in record.evidence],
@@ -300,8 +300,6 @@ def _v2_tombstone_summary(tombstone: MemoryTombstoneV2) -> MemoryTombstoneSummar
     return MemoryTombstoneSummary(
         id=tombstone.id,
         root_id=tombstone.root_id,
-        scope=tombstone.scope,
-        project_id=tombstone.project_id,
         deleted_at=tombstone.deleted_at,
     )
 
@@ -321,24 +319,26 @@ def register_memory_routes(app: FastAPI) -> None:
             )
         return service
 
-    async def _trusted_v2(project_id: str | None = None):
-        identity = get_identity_context()
-        if "user" not in identity.scopes:
-            raise HTTPException(status_code=403, detail="user memory scope is not authorized")
-        if project_id is None:
-            from agent_harness.memory.v2.types import TrustedMemoryIdentity
+    async def _authorize_v2() -> None:
+        """记忆入口授权（**只判定，不返回路由**，见 `authorize_memory_use`）。
 
-            return TrustedMemoryIdentity(identity.tenant_id, identity.user_id)
-        state = app.state.agent
-        await state.ensure_stores()
-        workspace = state.workspace_index.get(project_id)
-        if workspace is None:
-            # The caller supplied only a selector; it becomes trusted project context only
-            # after the server resolves it through the initialized project ledger.
-            raise HTTPException(status_code=404, detail="project not found")
-        from agent_harness.memory.v2.types import TrustedMemoryIdentity
+        #1495：原先这里按 `project_id` 解析可信项目再拼三元身份。现在没有可解析的
+        路由了；保留这个函数只是为了把 403 的翻译留在同一处。
+        """
+        try:
+            authorize_memory_use()
+        except PermissionError as error:
+            raise memory_http_error(error) from error
 
-        return TrustedMemoryIdentity(identity.tenant_id, identity.user_id, workspace.id)
+    def _reject_retired(**params: object) -> None:
+        """旧 `scope` / `project_id` 查询参数 → 显式 400，绝不静默降级成全局查询。"""
+        try:
+            MemoryRoutingRetired.reject_if_present(**params)
+        except MemoryRoutingRetired as error:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "memory_routing_retired", "message": str(error)},
+            ) from error
 
     @app.get("/api/memories")
     async def list_memories(
@@ -347,27 +347,26 @@ def register_memory_routes(app: FastAPI) -> None:
         q: str | None = Query(None, max_length=500),
         kind: Annotated[MemoryKindV2 | None, Query(description="记忆类型筛选")] = None,
         status: Annotated[MemoryStatusV2 | None, Query(description="生命周期筛选")] = None,
-        scope: Annotated[MemoryScopeV2 | None, Query(description="归属范围筛选")] = None,
-        project_id: str | None = Query(None, min_length=1, max_length=256),
+        scope: str | None = Query(None, description="已退役（#1495）：传值即 400"),
+        project_id: str | None = Query(None, description="已退役（#1495）：传值即 400"),
         _: None = Depends(require_trusted_origin),
     ) -> list[MemorySummary | MemoryTombstoneSummary]:
-        """List only V2 records visible to the current identity from the authoritative store."""
+        """List current V2 records (the approved entries in MEMORY.md / USER.md)."""
         service = await _v2_service()
-        trusted = await _trusted_v2(project_id)
+        await _authorize_v2()
+        _reject_retired(scope=scope, project_id=project_id)
         try:
             page_count = limit + offset
             tombstones = []
             if status is MemoryStatusV2.DELETED:
                 if kind is None:
                     tombstones = await service.list_tombstones(
-                        trusted, query=q, scope=scope, project_id=project_id,
-                        limit=page_count, offset=0,
+                        query=q, limit=page_count, offset=0,
                     )
                 v2_records = []
             else:
                 v2_records = await service.list_records(
-                    trusted, query=q, kind=kind, status=status, scope=scope,
-                    project_id=project_id, limit=page_count, offset=0,
+                    query=q, kind=kind, status=status, limit=page_count, offset=0,
                 )
         except PermissionError as error:
             # 认证通过但身份没有 "user" scope（`MemoryNamespace.of` 的授权校验）。不翻译就会
@@ -386,14 +385,15 @@ def register_memory_routes(app: FastAPI) -> None:
     @app.delete("/api/memories/{memory_id}")
     async def forget_memory(
         memory_id: str,
-        project_id: str | None = Query(None, min_length=1, max_length=256),
+        project_id: str | None = Query(None, description="已退役（#1495）：传值即 400"),
         _: None = Depends(require_trusted_origin),
     ) -> MemoryDeleted:
         """Delete V2 authoritatively; no legacy store is consulted."""
         service = await _v2_service()
-        trusted = await _trusted_v2(project_id)
+        await _authorize_v2()
+        _reject_retired(project_id=project_id)
         try:
-            receipt = await service.delete(memory_id, trusted)
+            receipt = await service.delete(memory_id)
         except StorageBusyError as error:
             raise _storage_busy_error(error) from error
         except KeyError as error:
@@ -434,35 +434,37 @@ def register_memory_routes(app: FastAPI) -> None:
     @app.get("/api/memories/{memory_id}")
     async def get_memory(
         memory_id: str,
-        project_id: str | None = Query(None, min_length=1, max_length=256),
+        project_id: str | None = Query(None, description="已退役（#1495）：传值即 400"),
         _: None = Depends(require_trusted_origin),
     ) -> MemorySummary | MemoryTombstoneSummary:
         service = await _v2_service()
-        trusted = await _trusted_v2(project_id)
+        await _authorize_v2()
+        _reject_retired(project_id=project_id)
         try:
-            return _v2_summary(await service.read(memory_id, trusted))
+            return _v2_summary(await service.read(memory_id))
         except KeyError:
             try:
-                return _v2_tombstone_summary(await service.read_tombstone(memory_id, trusted))
+                return _v2_tombstone_summary(await service.read_tombstone(memory_id))
             except KeyError as error:
                 raise HTTPException(status_code=404, detail="memory not found") from error
 
     @app.get("/api/memories/{memory_id}/versions")
     async def get_memory_versions(
         memory_id: str,
-        project_id: str | None = Query(None, min_length=1, max_length=256),
+        project_id: str | None = Query(None, description="已退役（#1495）：传值即 400"),
         _: None = Depends(require_trusted_origin),
     ) -> list[MemorySummary | MemoryTombstoneSummary]:
         service = await _v2_service()
-        trusted = await _trusted_v2(project_id)
+        await _authorize_v2()
+        _reject_retired(project_id=project_id)
         try:
             try:
-                record = await service.read(memory_id, trusted)
+                record = await service.read(memory_id)
             except KeyError:
-                tombstone = await service.read_tombstone(memory_id, trusted)
-                tombstones = await service.tombstone_versions(tombstone.root_id, trusted)
+                tombstone = await service.read_tombstone(memory_id)
+                tombstones = await service.tombstone_versions(tombstone.root_id)
                 return [_v2_tombstone_summary(item) for item in tombstones]
-            versions = await service.versions(record.root_id, trusted)
+            versions = await service.versions(record.root_id)
         except KeyError as error:
             raise HTTPException(status_code=404, detail="memory not found") from error
         return [_v2_summary(item) for item in versions]
@@ -471,14 +473,15 @@ def register_memory_routes(app: FastAPI) -> None:
     async def edit_memory(
         memory_id: str,
         request: MemoryEditRequest,
-        project_id: str | None = Query(None, min_length=1, max_length=256),
+        project_id: str | None = Query(None, description="已退役（#1495）：传值即 400"),
         _: None = Depends(require_trusted_origin),
     ) -> MemorySummary:
         service = await _v2_service()
-        trusted = await _trusted_v2(project_id)
+        await _authorize_v2()
+        _reject_retired(project_id=project_id)
         try:
             record = await service.edit(
-                memory_id, trusted, expected_version=request.expected_version,
+                memory_id, expected_version=request.expected_version,
                 content=request.content, payload=request.payload,
                 importance=request.importance, strength=request.strength,
             )
@@ -508,13 +511,14 @@ def register_memory_routes(app: FastAPI) -> None:
     @app.post("/api/memories/bulk-delete")
     async def bulk_delete_memories(
         request: MemoryBulkDeleteRequest,
-        project_id: str | None = Query(None, min_length=1, max_length=256),
+        project_id: str | None = Query(None, description="已退役（#1495）：传值即 400"),
         _: None = Depends(require_trusted_origin),
     ) -> dict[str, int]:
         service = await _v2_service()
-        trusted = await _trusted_v2(project_id)
+        await _authorize_v2()
+        _reject_retired(project_id=project_id)
         try:
-            receipts = await service.bulk_delete(trusted, kind=request.kind)
+            receipts = await service.bulk_delete(kind=request.kind)
         except StorageBusyError as error:
             raise _storage_busy_error(error) from error
         except PermissionError as error:
@@ -547,8 +551,8 @@ def register_memory_routes(app: FastAPI) -> None:
         _: None = Depends(require_trusted_origin),
     ) -> MemorySettingsResponse:
         service = await _v2_service()
-        trusted = await _trusted_v2()
-        settings = await service.get_settings(trusted)
+        await _authorize_v2()
+        settings = await service.get_settings()
         return MemorySettingsResponse(
             extraction_enabled=settings.extraction_enabled,
             recall_enabled=settings.recall_enabled,
@@ -562,10 +566,10 @@ def register_memory_routes(app: FastAPI) -> None:
         _: None = Depends(require_trusted_origin),
     ) -> MemorySettingsResponse:
         service = await _v2_service()
-        trusted = await _trusted_v2()
+        await _authorize_v2()
         try:
             settings = await service.update_settings(
-                trusted, extraction_enabled=request.extraction_enabled,
+                extraction_enabled=request.extraction_enabled,
                 recall_enabled=request.recall_enabled,
                 fallback_enabled=request.fallback_enabled,
                 write_approval=request.write_approval,
@@ -600,7 +604,7 @@ def register_memory_routes(app: FastAPI) -> None:
 
     @app.get("/api/memory-journey")
     async def get_memory_journey(
-        project_id: str | None = Query(None, min_length=1, max_length=256),
+        project_id: str | None = Query(None, description="已退役（#1495）：传值即 400"),
         limit: int = Query(50, ge=1, le=_MAX_LIMIT),
         _: None = Depends(require_trusted_origin),
     ) -> MemoryJourneyResponse:
@@ -613,16 +617,16 @@ def register_memory_routes(app: FastAPI) -> None:
         from agent_harness.memory.v2.journey import build_journey
 
         service = await _v2_service()
-        trusted = await _trusted_v2(project_id)
+        await _authorize_v2()
+        _reject_retired(project_id=project_id)
         try:
             active = await service.list_records(
-                trusted, status=MemoryStatusV2.ACTIVE, project_id=project_id,
-                limit=limit, offset=0,
+                status=MemoryStatusV2.ACTIVE, limit=limit, offset=0,
             )
             histories = []
             for record in active:
                 try:
-                    histories.append(await service.versions(record.root_id, trusted))
+                    histories.append(await service.versions(record.root_id))
                 except KeyError:
                     # 版本链在两次读之间被删干净：这一条已不是 active 记忆，跳过而不是
                     # 让整个时间线 500。
@@ -641,10 +645,10 @@ def register_memory_routes(app: FastAPI) -> None:
         _: None = Depends(require_trusted_origin),
     ) -> list[MemoryPendingWrite]:
         staged = await _staged_v2()
-        trusted = await _trusted_v2()
+        await _authorize_v2()
         return [
             MemoryPendingWrite(id=item.id, payload=item.payload, created_at=item.created_at)
-            for item in await staged.pending(trusted)
+            for item in await staged.pending()
         ]
 
     @app.post("/api/memory-pending/{staged_id}/approve")
@@ -653,9 +657,9 @@ def register_memory_routes(app: FastAPI) -> None:
         _: None = Depends(require_trusted_origin),
     ) -> dict:
         staged = await _staged_v2()
-        trusted = await _trusted_v2()
+        await _authorize_v2()
         try:
-            decision, response = await staged.approve(staged_id, trusted)
+            decision, response = await staged.approve(staged_id)
         except StorageBusyError as error:
             raise _storage_busy_error(error) from error
         if decision.blocked:
@@ -675,8 +679,8 @@ def register_memory_routes(app: FastAPI) -> None:
         _: None = Depends(require_trusted_origin),
     ) -> dict:
         staged = await _staged_v2()
-        trusted = await _trusted_v2()
-        decision = await staged.reject(staged_id, trusted)
+        await _authorize_v2()
+        decision = await staged.reject(staged_id)
         if decision.blocked:
             raise HTTPException(
                 status_code=404,
@@ -712,20 +716,20 @@ def register_memory_routes(app: FastAPI) -> None:
 
     @app.get("/api/memory-blocked")
     async def list_blocked_memory_writes(
-        project_id: str | None = Query(None, min_length=1, max_length=256),
+        project_id: str | None = Query(None, description="已退役（#1495）：传值即 400"),
         _: None = Depends(require_trusted_origin),
     ) -> list[MemoryBlockedWrite]:
         blocked = await _blocked_v2()
-        trusted = await _trusted_v2()
+        await _authorize_v2()
+        _reject_retired(project_id=project_id)
         return [
             MemoryBlockedWrite(
-                id=item.id, job_id=item.job_id, project_id=item.project_id,
+                id=item.id, job_id=item.job_id,
                 origin=item.origin, reason=item.reason, status=item.status,
                 payload=item.payload, disposition_note=item.disposition_note,
                 created_at=item.created_at, disposed_at=item.disposed_at,
             )
-            for item in await blocked.list_for(
-                trusted.tenant_id, trusted.user_id, project_id=project_id)
+            for item in await blocked.list_for()
         ]
 
     @app.post("/api/memory-blocked/{blocked_id}/promote")
@@ -734,9 +738,9 @@ def register_memory_routes(app: FastAPI) -> None:
         _: None = Depends(require_trusted_origin),
     ) -> dict:
         blocked = await _blocked_v2()
-        trusted = await _trusted_v2()
+        await _authorize_v2()
         try:
-            decision = await blocked.promote(blocked_id, trusted)
+            decision = await blocked.promote(blocked_id)
         except KeyError as error:
             raise _blocked_missing(blocked_id) from error
         except StorageBusyError as error:
@@ -760,9 +764,9 @@ def register_memory_routes(app: FastAPI) -> None:
         _: None = Depends(require_trusted_origin),
     ) -> dict:
         blocked = await _blocked_v2()
-        trusted = await _trusted_v2()
+        await _authorize_v2()
         try:
-            decision = await blocked.discard(blocked_id, trusted)
+            decision = await blocked.discard(blocked_id)
         except KeyError as error:
             raise _blocked_missing(blocked_id) from error
         if not decision.applied:
@@ -789,14 +793,11 @@ def register_memory_routes(app: FastAPI) -> None:
         except (InvalidSessionId, SessionNotFound) as error:
             raise http_error(error) from error
         service = await _v2_service()
-        try:
-            trusted = trusted_identity_for_session(session_id, state.workspace_index)
-        except PermissionError as error:
-            raise memory_http_error(error) from error
+        await _authorize_v2()
 
         ranking_fields = {
             "ranking_version", "dense", "keyword", "importance", "strength",
-            "source_authority", "kind_weight", "scope_weight", "age_days", "decay", "score",
+            "source_authority", "kind_weight", "age_days", "decay", "score",
         }
         results: list[SessionMemoryRecall] = []
         for event in events:
@@ -810,7 +811,7 @@ def register_memory_routes(app: FastAPI) -> None:
                 if not isinstance(raw, dict) or not isinstance(raw.get("memory_id"), str):
                     continue
                 try:
-                    record = await service.read(raw["memory_id"], trusted)
+                    record = await service.read(raw["memory_id"])
                 except KeyError:
                     # Do not reveal whether an event named a record owned by another identity.
                     continue
@@ -829,7 +830,6 @@ def register_memory_routes(app: FastAPI) -> None:
                 explanations.append(MemoryRecallExplanation(
                     memory_id=record.id,
                     kind=record.kind.value,
-                    scope=record.scope.value,
                     source_type=record.source_type.value,
                     version=record.version,
                     source_session_id=record.source_session_id,

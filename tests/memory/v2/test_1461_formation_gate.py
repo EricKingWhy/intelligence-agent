@@ -55,9 +55,7 @@ from agent_harness.memory.v2.roles import MemoryModelRoles
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.types import (
     MemoryDraftV2,
-    MemoryScope,
     MemoryStatus,
-    TrustedMemoryIdentity,
 )
 from agent_harness.memory.v2.write_approval import (
     BLOCKED,
@@ -67,7 +65,6 @@ from agent_harness.memory.v2.write_approval import (
     PROMOTED,
     BlockedWrite,
     BlockedWriteStore,
-    _identity,
 )
 from agent_harness.model.config import ModelConfig
 from agent_harness.session import (
@@ -96,9 +93,6 @@ from tests.web.test_memory_api import _ALICE, _BOB, _auth
 # pytest 按**模块属性名**注册 fixture：赋值一次即复用真 app 装配（真 JWT、真 wiring）。
 memory_app = _shared.memory_app
 
-USER_A = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a")
-PROJECT_X = TrustedMemoryIdentity(tenant_id="tenant-a", user_id="user-a", project_id="project-x")
-LOCAL = TrustedMemoryIdentity(tenant_id="local", user_id="local")
 
 SESSION = "session-1"
 RUN = "run-1"
@@ -161,11 +155,11 @@ def _seed_run(
 
 
 async def _job(
-    gate: Gate, *, key: str = f"memory-v2:{RUN}", trusted: TrustedMemoryIdentity = USER_A,
+    gate: Gate, *, key: str = f"memory-v2:{RUN}",
     session_id: str = SESSION, run_id: str = RUN,
 ):
     await gate.jobs.enqueue(
-        idempotency_key=key, trusted=trusted, session_id=session_id, run_id=run_id)
+        idempotency_key=key, session_id=session_id, run_id=run_id)
     job = await gate.jobs.claim(worker_id=WORKER)
     assert job is not None, "freshly enqueued job must be claimable"
     return job
@@ -197,11 +191,11 @@ async def _run(
 
 
 async def _blocked(gate: Gate) -> list[BlockedWrite]:
-    return await gate.service.blocked.list_for(USER_A.tenant_id, USER_A.user_id)
+    return await gate.service.blocked.list_for()
 
 
-async def _active(gate: Gate, trusted: TrustedMemoryIdentity = USER_A) -> list:
-    return await gate.service.list_active(trusted, scope=MemoryScope.USER_GLOBAL, limit=50)
+async def _active(gate: Gate) -> list:
+    return await gate.service.list_active(limit=50)
 
 
 def _memory_file(gate: Gate) -> Path:
@@ -217,20 +211,16 @@ def _record_count(database: Path) -> int:
 
 
 async def _insert_blocked_row(
-    blocked: BlockedWriteStore, *, trusted: TrustedMemoryIdentity, project_id: str | None = None,
-    content: str = CONTENT,
+    blocked: BlockedWriteStore, *, content: str = CONTENT,
 ) -> str:
     """按真实 store 的写入段插一行（CLI/Web 两侧只验**处置面**，不重跑整条提炼）。"""
-    scope = MemoryScope.PROJECT if project_id is not None else MemoryScope.USER_GLOBAL
     payload = {"actions": [{
-        "action": "add", "scope": scope.value,
-        "draft": make_draft(content=content, scope=scope, project_id=project_id).model_dump(
+        "action": "add",
+        "draft": make_draft(content=content).model_dump(
             mode="json"),
         "pin": None,
     }]}
-    blocked_id = await blocked.insert(
-        job_id="job-manual", identity=_identity(trusted),
-        project_id=project_id, payload=payload)
+    blocked_id = await blocked.insert(job_id="job-manual", payload=payload)
     assert blocked_id is not None, "the manual row must be unique inside this workspace"
     return blocked_id
 
@@ -242,10 +232,10 @@ async def _insert_blocked_row(
 
 @pytest.mark.asyncio
 async def test_ac1_gate_on_stages_the_intent_without_writing_any_record(gate: Gate) -> None:
-    seeded = await gate.service.create(make_draft(content="用户的编辑器是 Vim"), USER_A)
+    seeded = await gate.service.create(make_draft(content="用户的编辑器是 Vim"))
     markdown = _memory_file(gate)
     bytes_before = markdown.read_bytes()
-    staged_before = await gate.service.staged.pending(USER_A)
+    staged_before = await gate.service.staged.pending()
     _seed_run(gate)
 
     job, result, sink = await _run(gate, _scripted())
@@ -259,18 +249,19 @@ async def test_ac1_gate_on_stages_the_intent_without_writing_any_record(gate: Ga
     assert [record.content for record in await _active(gate)] == [seeded.content]
     assert _record_count(gate.database) == 1
     assert markdown.read_bytes() == bytes_before, "markdown 权威面不得被拦下的写入改动"
-    assert await gate.service.staged.pending(USER_A) == staged_before == []
+    assert await gate.service.staged.pending() == staged_before == []
     # 执行器一条记录都没写 ⇒ 不发 memory/updated（人面事件归 runner 的 BLOCKED 分支）
     assert sink.types() == []
 
     [row] = await _blocked(gate)
     assert (row.job_id, row.origin, row.reason, row.status) == (
         job.job_id, "background_review", BLOCKED_REASON, BLOCKED)
-    assert (row.project_id, row.identity) == (None, _identity(USER_A))
+    # #1495：blocked 行不再带 identity / scope——归属不再是可见性或动作的坐标。
+    assert not hasattr(row, "identity")
     assert list(row.payload) == ["actions"]
     [item] = row.payload["actions"]
-    assert set(item) == {"action", "scope", "draft", "pin"}
-    assert (item["action"], item["scope"], item["pin"]) == ("add", "user_global", None)
+    assert set(item) == {"action", "draft", "pin"}
+    assert (item["action"], item["pin"]) == ("add", None)
     assert item["draft"]["content"] == CONTENT
 
     persisted = await gate.jobs.get(job.job_id)
@@ -302,9 +293,9 @@ async def test_ac1_runner_reports_human_blocked_with_counts_only(
     assert runner.memory_v2 is not None
 
     # gate 状态是**持久设置**（runner 每个 job 从库里读），不是构造参数。
-    await runner.memory_v2.update_settings(USER_A, write_approval=True)
+    await runner.memory_v2.update_settings(write_approval=True)
     token = set_identity_context(
-        IdentityContext(USER_A.tenant_id, USER_A.user_id, ["user", "session"]))
+        IdentityContext("tenant-a", "user-a", ["user", "session"]))
     try:
         job = await runner.notify_run_finished(
             session_id=SESSION, run_id=RUN, terminal_status="completed",
@@ -326,7 +317,7 @@ async def test_ac1_runner_reports_human_blocked_with_counts_only(
     persisted = await jobs.get(job.job_id)
     assert (persisted.stage, persisted.outcome) == (
         MemoryJobStage.COMPLETED, MemoryJobOutcome.BLOCKED)
-    rows = await runner.memory_v2.blocked.list_for(USER_A.tenant_id, USER_A.user_id)
+    rows = await runner.memory_v2.blocked.list_for()
     assert [row.id for row in rows] == [blocked_id]
 
 
@@ -356,16 +347,16 @@ async def test_ac1_settings_read_failure_keeps_the_gate_closed_for_writes(
     real_get_settings = runner.memory_v2.get_settings
     calls = 0
 
-    async def _flaky(trusted):
+    async def _flaky():
         nonlocal calls
         calls += 1
         if calls == 1:  # 入队那一次（extraction_enabled）照常，抖动发生在 job 执行期
-            return await real_get_settings(trusted)
+            return await real_get_settings()
         raise sqlite3.OperationalError("settings table is locked")
 
     monkeypatch.setattr(runner.memory_v2, "get_settings", _flaky)
     token = set_identity_context(
-        IdentityContext(USER_A.tenant_id, USER_A.user_id, ["user", "session"]))
+        IdentityContext("tenant-a", "user-a", ["user", "session"]))
     try:
         job = await runner.notify_run_finished(
             session_id=SESSION, run_id=RUN, terminal_status="completed",
@@ -382,7 +373,7 @@ async def test_ac1_settings_read_failure_keeps_the_gate_closed_for_writes(
     persisted = await jobs.get(job.job_id)
     assert (persisted.stage, persisted.outcome) == (
         MemoryJobStage.COMPLETED, MemoryJobOutcome.BLOCKED)
-    rows = await runner.memory_v2.blocked.list_for(USER_A.tenant_id, USER_A.user_id)
+    rows = await runner.memory_v2.blocked.list_for()
     assert len(rows) == 1, "读设置失败时写入必须被拦下，不得直落盘"
     database = Path(settings.workspace_dir) / assembly.MEMORY_V2_DATABASE_NAME
     assert _record_count(database) == 0
@@ -450,7 +441,7 @@ async def test_ac3_gate_off_commits_like_the_baseline(gate: Gate) -> None:
 
 @pytest.mark.asyncio
 async def test_ac4_promote_replays_the_payload_verbatim(gate: Gate) -> None:
-    existing = await gate.service.create(make_draft(content=OLD_CONTENT), USER_A)
+    existing = await gate.service.create(make_draft(content=OLD_CONTENT))
     _seed_run(gate)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
@@ -460,7 +451,8 @@ async def test_ac4_promote_replays_the_payload_verbatim(gate: Gate) -> None:
 
     [row] = await _blocked(gate)
     [item] = row.payload["actions"]
-    assert (item["action"], item["scope"]) == ("update", "user_global")
+    assert item["action"] == "update"
+    assert "scope" not in item
     assert item["pin"] == {
         "memory_id": existing.id, "root_id": existing.root_id,
         "version": existing.version, "updated_at": existing.updated_at,
@@ -471,18 +463,18 @@ async def test_ac4_promote_replays_the_payload_verbatim(gate: Gate) -> None:
     assert MemoryDraftV2.model_validate(draft.model_dump(mode="json")) == draft
     assert MemoryDraftV2.model_validate(item["draft"]) == draft
 
-    decision = await gate.service.blocked.promote(row.id, USER_A)
+    decision = await gate.service.blocked.promote(row.id)
 
     assert decision.applied is True
     assert decision.reason == "已放行并落盘。"
     [created] = decision.records
     # records 与 payload **逐字一致**：payload 里存的是一份完整的 draft
-    for field in ("kind", "tier", "scope", "project_id", "content", "payload", "importance",
+    for field in ("kind", "tier", "content", "payload", "importance",
                   "strength", "source_type", "source_session_id", "source_event_ids",
                   "evidence"):
         assert getattr(created, field) == getattr(draft, field), field
     assert (created.root_id, created.version) == (existing.root_id, 2)
-    assert (await gate.service.read(existing.id, USER_A)).status is MemoryStatus.SUPERSEDED
+    assert (await gate.service.read(existing.id)).status is MemoryStatus.SUPERSEDED
 
     text = _memory_file(gate).read_text(encoding="utf-8")
     assert NEW_CONTENT in text, "放行后 markdown 权威面必须新增这条记忆"
@@ -493,7 +485,7 @@ async def test_ac4_promote_replays_the_payload_verbatim(gate: Gate) -> None:
     assert (promoted.status, promoted.disposition_note) == (PROMOTED, None)
     assert promoted.disposed_at is not None
 
-    again = await gate.service.blocked.promote(row.id, USER_A)
+    again = await gate.service.blocked.promote(row.id)
     assert (again.applied, again.reason) == (False, "这条写入已被处置（promoted）。")
     assert again.records == ()
     assert _record_count(gate.database) == 2, "二次 promote 不得新增任何记录"
@@ -510,7 +502,7 @@ async def test_ac4_promote_of_an_invalidate_drops_the_content_from_markdown(
     `_apply` 相同：`records` 只给 ACTIVE。
     """
     _seed_run(gate)
-    existing = await gate.service.create(make_draft(content=OLD_CONTENT), USER_A)
+    existing = await gate.service.create(make_draft(content=OLD_CONTENT))
     assert OLD_CONTENT in _memory_file(gate).read_text(encoding="utf-8")
 
     invoker = FakeInvoker(
@@ -521,11 +513,11 @@ async def test_ac4_promote_of_an_invalidate_drops_the_content_from_markdown(
     [row] = await _blocked(gate)
     assert [item["action"] for item in row.payload["actions"]] == ["invalidate"]
 
-    decision = await gate.service.blocked.promote(row.id, USER_A)
+    decision = await gate.service.blocked.promote(row.id)
 
     assert decision.applied is True
     # SQLite 侧：目标行确实是 INVALIDATED，没有新记录
-    assert (await gate.service.read(existing.id, USER_A)).status is MemoryStatus.INVALIDATED
+    assert (await gate.service.read(existing.id)).status is MemoryStatus.INVALIDATED
     assert _record_count(gate.database) == 1
 
     # markdown 侧：被撤回的内容彻底消失（僵尸回路的唯一观测面）
@@ -542,8 +534,8 @@ async def test_ac4_concurrent_promotes_apply_the_payload_exactly_once(gate: Gate
     [row] = await _blocked(gate)
 
     decisions = await asyncio.gather(
-        gate.service.blocked.promote(row.id, USER_A),
-        gate.service.blocked.promote(row.id, USER_A),
+        gate.service.blocked.promote(row.id),
+        gate.service.blocked.promote(row.id),
     )
 
     assert sorted(decision.applied for decision in decisions) == [False, True]
@@ -562,7 +554,7 @@ async def test_ac4_concurrent_promotes_apply_the_payload_exactly_once(gate: Gate
 
 @pytest.mark.asyncio
 async def test_ac5_promote_refuses_a_drifted_target(gate: Gate) -> None:
-    existing = await gate.service.create(make_draft(content=OLD_CONTENT), USER_A)
+    existing = await gate.service.create(make_draft(content=OLD_CONTENT))
     _seed_run(gate)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
@@ -572,10 +564,10 @@ async def test_ac5_promote_refuses_a_drifted_target(gate: Gate) -> None:
 
     # 直接改目标 record 的 version（block 之后有人写了这条记忆）
     bumped = await gate.service.update(
-        existing.id, make_draft(content="用户偏好用 yarn 安装依赖"), USER_A)
+        existing.id, make_draft(content="用户偏好用 yarn 安装依赖"))
     assert bumped.version == existing.version + 1
 
-    decision = await gate.service.blocked.promote(row.id, USER_A)
+    decision = await gate.service.blocked.promote(row.id)
 
     assert decision.applied is False
     assert decision.reason == f"目标已漂移（{existing.id}），整条拒绝；记录保持 blocked。"
@@ -601,7 +593,7 @@ async def test_ac6_discard_writes_nothing(gate: Gate) -> None:
     [row] = await _blocked(gate)
     markdown_existed = _memory_file(gate).exists()
 
-    decision = await gate.service.blocked.discard(row.id, USER_A)
+    decision = await gate.service.blocked.discard(row.id)
 
     assert (decision.applied, decision.reason) == (True, "已丢弃，未写入任何记忆。")
     assert decision.records == ()
@@ -614,9 +606,9 @@ async def test_ac6_discard_writes_nothing(gate: Gate) -> None:
 
 @pytest.mark.asyncio
 async def test_ac6_cli_discard_is_audited(gate: Gate, caplog) -> None:
-    blocked_id = await _insert_blocked_row(gate.service.blocked, trusted=USER_A)
+    blocked_id = await _insert_blocked_row(gate.service.blocked)
     token = set_identity_context(
-        IdentityContext(USER_A.tenant_id, USER_A.user_id, ["user"]))
+        IdentityContext("tenant-a", "user-a", ["user"]))
     try:
         with caplog.at_level(logging.INFO, logger="agent_harness.memory.audit"):
             output, failed = await cli._memory_command(
@@ -645,7 +637,7 @@ async def test_ac6_web_discard_is_audited(memory_app, caplog) -> None:
     client, _vectors = memory_app
     blocked = await _wiring_blocked(client)
     blocked_id = await _insert_blocked_row(
-        blocked, trusted=TrustedMemoryIdentity("acme", "alice"))
+        blocked)
 
     with caplog.at_level(logging.INFO, logger="agent_harness.memory.audit"):
         response = client.post(
@@ -663,9 +655,9 @@ async def test_ac6_web_discard_is_audited(memory_app, caplog) -> None:
 @pytest.mark.asyncio
 async def test_ac6_cli_promote_is_audited(gate: Gate, caplog) -> None:
     """P3-3②：promote 与 discard 同形，CLI 侧留一条审计。"""
-    blocked_id = await _insert_blocked_row(gate.service.blocked, trusted=USER_A)
+    blocked_id = await _insert_blocked_row(gate.service.blocked)
     token = set_identity_context(
-        IdentityContext(USER_A.tenant_id, USER_A.user_id, ["user"]))
+        IdentityContext("tenant-a", "user-a", ["user"]))
     try:
         with caplog.at_level(logging.INFO, logger="agent_harness.memory.audit"):
             output, failed = await cli._memory_command(
@@ -689,7 +681,7 @@ async def test_ac6_web_promote_is_audited(memory_app, caplog) -> None:
     client, _vectors = memory_app
     blocked = await _wiring_blocked(client)
     blocked_id = await _insert_blocked_row(
-        blocked, trusted=TrustedMemoryIdentity("acme", "alice"))
+        blocked)
 
     with caplog.at_level(logging.INFO, logger="agent_harness.memory.audit"):
         response = client.post(
@@ -710,7 +702,7 @@ async def test_web_promote_rejection_returns_403_and_reason_code(memory_app) -> 
     blocked = await _wiring_blocked(client)
     secret = "my api key is sk-live-abcdefghijklmnopqrstuvwxyz012345"
     blocked_id = await _insert_blocked_row(
-        blocked, trusted=TrustedMemoryIdentity("acme", "alice"), content=secret)
+        blocked, content=secret)
 
     response = client.post(
         f"/api/memory-blocked/{blocked_id}/promote", headers=_auth(_ALICE))
@@ -745,7 +737,7 @@ async def test_ac7_hard_kill_before_commit_recovers_to_one_blocked_row(
     jobs = MemoryV2JobStore(database)
     await jobs.initialize()
     job = await jobs.enqueue(
-        idempotency_key=f"memory-v2:{run_id}", trusted=LOCAL,
+        idempotency_key=f"memory-v2:{run_id}",
         session_id=session_id, run_id=run_id)
 
     child = Path(__file__).with_name("_blocked_write_kill_child.py")
@@ -793,7 +785,7 @@ async def test_ac7_hard_kill_before_commit_recovers_to_one_blocked_row(
         )
         # #1494 / ADR-0058 D5：blocked 是文件 owner，先于 job 终态持久。崩溃点因此
         # 是「文件已有一行、job 仍未终结」；恢复必须复用同一个确定性 id，而不是再插一行。
-        at_barrier_rows = await at_barrier.list_for(LOCAL.tenant_id, LOCAL.user_id)
+        at_barrier_rows = await at_barrier.list_for()
         assert len(at_barrier_rows) == 1
         assert not (await jobs.get(job.job_id)).stage.is_terminal
 
@@ -825,7 +817,7 @@ async def test_ac7_hard_kill_before_commit_recovers_to_one_blocked_row(
         run_events=sessions.read_events(session_id), roles=_ROLES, write_approval=True)
 
     assert result is not None and result.outcome is MemoryJobOutcome.BLOCKED
-    rows = await service.blocked.list_for(LOCAL.tenant_id, LOCAL.user_id)
+    rows = await service.blocked.list_for()
     assert len(rows) == 1, "崩溃恢复必须恰好收敛到一行：0 = 静默丢掉，2 = 重复拦下"
     assert rows[0].id == at_barrier_rows[0].id, "恢复必须复用崩溃前那条确定性 id"
     assert list(result.blocked_ids) == [rows[0].id]
@@ -860,7 +852,7 @@ async def test_ac7_a_duplicate_intent_is_suppressed_on_the_second_job(gate: Gate
     # P2-1：查重**不分 status**。首行先被 discard（人的结论已经下过），同内容再来一次
     # 仍然不得重新问一遍——否则 AC7② 的「相同存活集」只钉住了 blocked 那一态。
     [first_row] = await _blocked(gate)
-    assert (await gate.service.blocked.discard(first_row.id, USER_A)).applied is True
+    assert (await gate.service.blocked.discard(first_row.id)).applied is True
     third = await _job(gate, key="duplicate-after-discard")
     _job3, result3, _sink3 = await _run(gate, _scripted(), job=third)
 
@@ -874,25 +866,24 @@ async def test_ac7_a_duplicate_intent_is_suppressed_on_the_second_job(gate: Gate
 
 
 # --------------------------------------------------------------------------------------
-# AC8：PROJECT 作用域的被拦行在两个列表面上都能查到
+# AC8：被拦行在两个列表面上都能查到（#1495：不再按项目/身份分片）
 # --------------------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_ac8_project_blocked_row_is_visible_to_the_cli(gate: Gate) -> None:
+async def test_ac8_blocked_row_is_visible_to_the_cli(gate: Gate) -> None:
     _seed_run(gate)
-    job = await _job(gate, trusted=PROJECT_X)
+    job = await _job(gate)
     invoker = FakeInvoker(
-        formation=[_formation_candidates(_candidate(scope="project"))],
-        adjudication=[_adjudication(_add(scope="project"))])
+        formation=[_formation_candidates(_candidate())],
+        adjudication=[_adjudication(_add())])
     _job1, result, _sink = await _run(gate, invoker, job=job)
 
     assert result is not None and result.outcome is MemoryJobOutcome.BLOCKED
     [row] = await _blocked(gate)
-    assert row.project_id == PROJECT_X.project_id
 
     token = set_identity_context(
-        IdentityContext(USER_A.tenant_id, USER_A.user_id, ["user"]))
+        IdentityContext("tenant-a", "user-a", ["user"]))
     try:
         output, failed = await cli._memory_command(
             gate.settings, argparse.Namespace(command="blocked", blocked_id=None))
@@ -901,26 +892,23 @@ async def test_ac8_project_blocked_row_is_visible_to_the_cli(gate: Gate) -> None
 
     assert failed is False
     assert f"id={row.id}" in output
-    assert "project=project-x" in output
 
 
 @pytest.mark.asyncio
-async def test_ac8_project_blocked_row_is_visible_over_http(memory_app) -> None:
+async def test_ac8_blocked_row_is_visible_over_http(memory_app) -> None:
     client, _vectors = memory_app
     blocked = await _wiring_blocked(client)
     blocked_id = await _insert_blocked_row(
-        blocked, trusted=TrustedMemoryIdentity("acme", "alice", "project-x"),
-        project_id="project-x")
+        blocked)
 
     response = client.get("/api/memory-blocked", headers=_auth(_ALICE))
 
     assert response.status_code == 200, response.text
     [item] = response.json()
-    assert (item["id"], item["project_id"], item["status"]) == (
-        blocked_id, "project-x", BLOCKED)
+    assert (item["id"], item["status"]) == (blocked_id, BLOCKED)
     assert [action["action"] for action in item["payload"]["actions"]] == ["add"]
-    # 归属隔离：同一租户的另一个用户看不到这一行
-    assert client.get("/api/memory-blocked", headers=_auth(_BOB)).json() == []
+    # #1495：待审区没有身份分片——另一个用户看到的是同一份队列。
+    assert client.get("/api/memory-blocked", headers=_auth(_BOB)).json() == [item]
 
 
 # --------------------------------------------------------------------------------------
@@ -934,10 +922,10 @@ async def test_ac9_promote_still_applies_after_the_gate_is_turned_off(gate: Gate
     await _run(gate, _scripted(), write_approval=True)
     [row] = await _blocked(gate)
 
-    await gate.service.update_settings(USER_A, write_approval=False)
-    assert (await gate.service.get_settings(USER_A)).write_approval is False
+    await gate.service.update_settings(write_approval=False)
+    assert (await gate.service.get_settings()).write_approval is False
 
-    decision = await gate.service.blocked.promote(row.id, USER_A)
+    decision = await gate.service.blocked.promote(row.id)
 
     assert decision.applied is True
     assert [record.content for record in await _active(gate)] == [CONTENT]
