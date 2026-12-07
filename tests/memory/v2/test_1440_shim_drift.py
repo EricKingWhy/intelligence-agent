@@ -22,7 +22,6 @@ from agent_harness.identity import (
 from agent_harness.memory.types import memory_session_var
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.commit import build_markdown_commit
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.tools import RememberMemoryV2Tool, _RememberV2Args
@@ -59,9 +58,7 @@ _BAK = re.compile(r"\.bak\.\d+$")
 async def service_store(tmp_path):
     store = SqliteMemoryV2Store(tmp_path / "memory-v2.db")
     await store.initialize()
-    index = InMemoryMemoryV2Index()
-    relay = MemoryV2IndexRelay(store, index)
-    return MemoryV2Service(store, index, relay=relay), store
+    return MemoryV2Service(store), store
 
 
 async def _write_user_turn(sessions: JsonlSessionStore, session_id: str, text: str) -> str:
@@ -452,12 +449,10 @@ async def test_budget_overrun_returns_budget_exhausted_with_three_part_message(t
     """§4 AC2（复刻 b-05）：预算超限 → `BUDGET_EXHAUSTED` + 当前用量/上限/全部条目。"""
     store = SqliteMemoryV2Store(tmp_path / "memory-v2.db")
     await store.initialize()
-    index = InMemoryMemoryV2Index()
-    relay = MemoryV2IndexRelay(store, index)
     markdown = MarkdownMemoryStore(memory_dir=tmp_path / "memories", memory_char_limit=200)
     markdown.load_from_disk()
     commit = build_markdown_commit(markdown, tmp_path)
-    service = MemoryV2Service(store, index, relay=relay, commit=commit)
+    service = MemoryV2Service(store, commit=commit)
 
     fill = "y" * 190
     assert (await commit.add("memory", fill))["success"] is True

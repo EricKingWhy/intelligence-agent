@@ -36,7 +36,6 @@ from agent_harness.identity import (
 )
 from agent_harness.memory.types import memory_session_var
 from agent_harness.memory.v2.capability import MemoryV2Service
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.tools import RememberMemoryV2Tool, _RememberV2Args
 from agent_harness.memory.v2.types import SemanticCategory
@@ -207,9 +206,7 @@ async def memory_service(tmp_path):
     """service + store 成对返回（index 不被任何用例直接使用，不再返回第三元）。"""
     store = SqliteMemoryV2Store(tmp_path / "memory-v2.db")
     await store.initialize()
-    index = InMemoryMemoryV2Index()
-    relay = MemoryV2IndexRelay(store, index)
-    return MemoryV2Service(store, index, relay=relay), store
+    return MemoryV2Service(store), store
 
 
 async def _write_user_turn(sessions: JsonlSessionStore, session_id: str, text: str) -> str:

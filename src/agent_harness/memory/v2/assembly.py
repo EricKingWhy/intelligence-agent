@@ -42,9 +42,12 @@ job 会排在这一轮新 job 后面，而按用户串行的 `claim` 会把它�
 # 检索：FTS5 词法腿，无派生索引后端
 
 #1353 §5 删掉了 dense 语义腿：`MemoryV2Service.hybrid_search` 走 SQLite 的
-`memory_v2_fts`，命中随后回 `memory_v2_records` 做身份、项目、active 状态复核。
-`InMemoryMemoryV2Index` 仍作为 outbox 投影的进程内落点保留（契约不变、可重建），
-但它不再是任何检索的入口。
+`memory_v2_fts`，命中随后回 `memory_v2_records` 与文件条目求交（只剩 active 复核，
+#1495 起不再有身份/项目维度）。
+#1496 第 7 步删除了派生索引的运行时装配：`MemoryV2IndexRelay` 与 `InMemoryMemoryV2Index`
+不再由本模块构造，outbox 与投影账本降为「只在 `capability.reproject` 等显式入口排空」
+的半自动账本（生产无 drainer，ADR-0056 §3.8）。索引端口与 relay 的合同本体仍在
+`index.py`（测试与评测用作测试替身），但没有任何生产路径经过它们。
 """
 
 from __future__ import annotations
@@ -57,7 +60,6 @@ from agent_harness.config import Settings
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.commit import build_markdown_commit
 from agent_harness.memory.v2.executor import MemoryJobExecutor
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.jobs import MemoryV2JobStore
 from agent_harness.memory.v2.legacy_import import import_legacy_state
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
@@ -82,7 +84,7 @@ MEMORIES_DIRECTORY_NAME = "memories"
 
 
 async def build_memory_v2_service(settings: Settings) -> MemoryV2Service:
-    """Build SQLite authority and its derived index independently of the formation model."""
+    """Build the SQLite record layer and markdown authority independently of the formation model."""
     workspace = Path(settings.workspace_dir)
     database = workspace / MEMORY_V2_DATABASE_NAME
     markdown = MarkdownMemoryStore(
@@ -107,12 +109,9 @@ async def build_memory_v2_service(settings: Settings) -> MemoryV2Service:
     report = await commit.reconcile()
     if not report.ok:
         logger.warning("memory commit reconcile not clean: %s", report.as_dict())
-    index = InMemoryMemoryV2Index()
-    relay = MemoryV2IndexRelay(store, index)
     staged = StagedWriteStore(state_root, commit, store=store)
     await staged.initialize()
-    # #1437：审批重放的写入也投影进派生层（与工具直写同一入口）。
-    service = MemoryV2Service(store, index, relay=relay, commit=commit, staged=staged)
+    service = MemoryV2Service(store, commit=commit, staged=staged)
     service.record_legacy_import(import_report)
     # #1461：被审批门拦下的后台写入。writer 就是本 service——promote 用 executor 那套
     # `*_in` 在它自己的事务里重放。

@@ -29,7 +29,6 @@ from agent_harness.memory.v2.executor import (
     MemoryModelStage,
     _discard_key,
 )
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index
 from agent_harness.memory.v2.jobs import (
     MemoryFormationJob,
     MemoryJobOutcome,
@@ -274,7 +273,6 @@ class _Rejected(Exception):
 class Env:
     store: SqliteMemoryV2Store
     jobs: MemoryV2JobStore
-    index: InMemoryMemoryV2Index
     service: MemoryV2Service
 
 
@@ -285,8 +283,7 @@ async def env(tmp_path) -> Env:
     await store.initialize()
     jobs = MemoryV2JobStore(path)
     await jobs.initialize()
-    index = InMemoryMemoryV2Index()
-    return Env(store=store, jobs=jobs, index=index, service=MemoryV2Service(store, index))
+    return Env(store=store, jobs=jobs, service=MemoryV2Service(store))
 
 
 def _model_config(provider: str) -> ModelConfig:
@@ -550,7 +547,6 @@ async def test_observer_failure_does_not_change_a_committed_memory_job(env: Env)
 
     searchable = await env.service.create(
         make_draft(content="Synthetic recall remains searchable after observer failure"),     )
-    await env.index.upsert(searchable)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
         adjudication=[_adjudication(_add())],
@@ -684,7 +680,6 @@ async def test_repeated_evidence_references_are_deduplicated_but_all_kept(env: E
 async def test_an_update_supersedes_the_target(env: Env) -> None:
     existing = await env.service.create(
         make_draft(content="用户偏好用 pnpm 安装依赖"))
-    await env.index.upsert(existing)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
         adjudication=[_adjudication(_update(existing.id, content="用户偏好 pnpm"))])
@@ -706,7 +701,6 @@ async def test_an_update_supersedes_the_target(env: Env) -> None:
 async def test_an_invalidate_keeps_the_content_but_drops_it_from_active(env: Env) -> None:
     content = "用户偏好用 pnpm 安装依赖"
     existing = await env.service.create(make_draft(content=content))
-    await env.index.upsert(existing)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
         adjudication=[_adjudication(_invalidate(existing.id))])
@@ -731,7 +725,6 @@ async def test_a_candidate_with_a_project_category_can_invalidate_a_project_fact
     """
     content = "项目使用 pnpm 安装依赖"
     existing = await env.service.create(make_draft(content=content))
-    await env.index.upsert(existing)
     project_candidate = _candidate(
         content=content,
         payload={"kind": "semantic", "subject": "包管理器", "fact": "项目使用 pnpm",
@@ -1144,7 +1137,7 @@ async def test_a_failed_apply_leaves_zero_records_and_a_degraded_job(env: Env) -
 
     class ExplodingWriter:
         async def create_in(self, connection, draft):
-            raise RuntimeError("index side down")
+            raise RuntimeError("write side down")
 
         async def update_in(self, connection, previous_id, draft):
             raise RuntimeError("unreachable")
@@ -1262,20 +1255,10 @@ async def test_a_worker_without_the_lease_applies_nothing(env: Env) -> None:
 
 @pytest.mark.asyncio
 async def test_adjudication_sees_bounded_relevant_active_memories(env: Env) -> None:
-    # 进程内索引是**子串匹配**（`InMemoryMemoryV2Index` 的朴素语义，见它的 docstring）：
-    # 命中条件是 `query in content`，所以让既有记忆的内容包含候选内容才能命中。检索语义
-    # 本身属 MEM-V2-6，这里只钉"执行器把检索结果按最小可见面喂给了裁决"。
+    # #1496：检索腿只剩 FTS5（写事务内维护），写完即可见；原用例里"扮演 relay 跑一遍"
+    # 的那一步已随派生索引装配删除。这里只钉"执行器把检索结果按最小可见面喂给了裁决"。
     content = "用户偏好用 pnpm 安装依赖"
     existing = await env.service.create(make_draft(content=content))
-    # 写记录与索引收敛是两件事（`MemoryV2Service.search` 刻意不顺手 flush）：这里显式
-    # 扮演 relay 跑过一遍，否则检索看不到刚写的那条。
-    #
-    # ⚠ **这一行是本用例唯一一处"生产到不了的世界"**（T8 两轴审查 P2 指出，保留但显式登记）：
-    # `MemoryV2IndexRelay.flush()` 目前**没有任何生产驱动**（全仓只有用例调它，见 ADR-0043
-    # §D11）⇒ 真实部署里索引恒空、"相似记忆"恒为空。所以本用例证明的是"**检索非空时**执行器
-    # 把结果按最小可见面喂给裁决"，而不是"生产里裁决一定看得到相似记忆"——后者要等召回那一票
-    # 把 relay 驱动接上。断言不因此失效：R2 的字面上界（≤ 10）两边都成立。
-    await env.index.upsert(existing)
     invoker = FakeInvoker(
         formation=[_formation_candidates(_candidate())],
         adjudication=[_adjudication(_noop())])

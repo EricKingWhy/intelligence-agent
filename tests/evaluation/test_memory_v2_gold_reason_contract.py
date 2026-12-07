@@ -42,7 +42,6 @@ from agent_harness.memory.v2.capability import (
     MemoryRejectionReason,
     MemoryV2Service,
 )
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.tools import RememberMemoryV2Tool, _RememberV2Args
 from agent_harness.session import (
@@ -159,8 +158,7 @@ def test_explicit_remember_rejection_carries_the_same_reason_code(tmp_path):
     async def _run() -> object:
         store = SqliteMemoryV2Store(tmp_path / "explicit.db")
         await store.initialize()
-        index = InMemoryMemoryV2Index()
-        service = MemoryV2Service(store, index, relay=MemoryV2IndexRelay(store, index))
+        service = MemoryV2Service(store)
         sessions = JsonlSessionStore(root=tmp_path / "sessions")
         tool = RememberMemoryV2Tool(service, sessions)
         session_id = "explicit-secret"
@@ -228,8 +226,7 @@ def _create_via_real_service(tmp_path: Path, content: str):
     async def _run():
         store = SqliteMemoryV2Store(tmp_path / "reject.db")
         await store.initialize()
-        index = InMemoryMemoryV2Index()
-        service = MemoryV2Service(store, index, relay=MemoryV2IndexRelay(store, index))
+        service = MemoryV2Service(store)
         try:
             await service.create(_draft(content))
         except MemoryContentRejected as error:

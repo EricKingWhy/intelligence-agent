@@ -17,7 +17,6 @@ from agent_harness.memory.v2 import (
     MemoryV2Capability,
 )
 from agent_harness.memory.v2.capability import MemoryV2Service
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from tests.memory.v2._records import make_draft
 
@@ -26,8 +25,7 @@ from tests.memory.v2._records import make_draft
 async def service(tmp_path):
     store = SqliteMemoryV2Store(tmp_path / "memory-v2.db")
     await store.initialize()
-    index = InMemoryMemoryV2Index()
-    return MemoryV2Service(store, index), store, index
+    return MemoryV2Service(store), store
 
 
 # --------------------------------------------------------------------------------------
@@ -36,11 +34,10 @@ async def service(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_created_memory_becomes_searchable_after_index_converges(service) -> None:
-    capability, store, index = service
+async def test_created_memory_becomes_searchable_via_the_lexical_lane(service) -> None:
+    capability, _store = service
 
     created = await capability.create(make_draft(content="用户偏好深色主题"))
-    await MemoryV2IndexRelay(store, index).flush()
 
     hits = await capability.search("深色", limit=10)
 
@@ -51,14 +48,12 @@ async def test_created_memory_becomes_searchable_after_index_converges(service) 
 @pytest.mark.asyncio
 async def test_searched_memory_never_exposes_superseded_or_invalidated(service) -> None:
     """AC5 经 Protocol：两种"不再有效"的版本都不得出现在检索结果里。"""
-    capability, store, index = service
-    relay = MemoryV2IndexRelay(store, index)
+    capability, _store = service
 
     superseded = await capability.create(make_draft(content="偏好浅色主题"))
     current = await capability.update(superseded.id, make_draft(content="偏好深色主题"))
     invalidated = await capability.create(make_draft(content="偏好中等主题"))
     await capability.invalidate(invalidated.id)
-    await relay.flush()
 
     hits = await capability.search("主题", limit=10)
 
@@ -68,7 +63,7 @@ async def test_searched_memory_never_exposes_superseded_or_invalidated(service) 
 
 @pytest.mark.asyncio
 async def test_tombstone_purger_repeats_and_stops_with_service(service) -> None:
-    capability, store, _index = service
+    capability, store = service
     calls = 0
 
     async def purge():
@@ -90,9 +85,8 @@ async def test_tombstone_purger_repeats_and_stops_with_service(service) -> None:
 @pytest.mark.asyncio
 async def test_read_takes_no_identity_so_a_second_identity_cannot_hide_it(service) -> None:
     """#1495：`read` 只按 id 取，第二个参数根本不存在（不是"传了被静默忽略"）。"""
-    capability, store, index = service
+    capability, _store = service
     created = await capability.create(make_draft(content="用户偏好深色主题"))
-    await MemoryV2IndexRelay(store, index).flush()
 
     with pytest.raises(TypeError):
         await capability.read(created.id, object())  # type: ignore[call-arg]
@@ -103,7 +97,7 @@ async def test_read_takes_no_identity_so_a_second_identity_cannot_hide_it(servic
 @pytest.mark.asyncio
 async def test_rejected_write_leaves_no_record_and_no_index_intent(service) -> None:
     """AC2：拒绝必须**什么都不留下**——没有记录行，也没有留给 relay 的索引意图。"""
-    capability, store, _index = service
+    capability, store = service
 
     with pytest.raises(PermissionError):
         await capability.create(make_draft(content="我的 key 是 sk-abcdefghijklmnopqrstuv"))
@@ -123,7 +117,7 @@ async def test_invalid_draft_cannot_be_constructed_at_all() -> None:
 
 @pytest.mark.asyncio
 async def test_lifecycle_is_versioned_and_status_is_observable_via_protocol(service) -> None:
-    capability, _store, _index = service
+    capability, _store = service
     first = await capability.create(make_draft(content="v1"))
     second = await capability.update(first.id, make_draft(content="v2"))
 

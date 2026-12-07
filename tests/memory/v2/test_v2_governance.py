@@ -17,13 +17,12 @@ from agent_harness.identity import (
 )
 from agent_harness.memory.types import memory_session_var
 from agent_harness.memory.v2._sqlite import connect
-from agent_harness.memory.v2.capability import MemoryIndexDeletePending, MemoryV2Service
+from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.commands import (
     explicit_forget_query_matches,
     explicit_remember_matches,
     has_forget_intent,
 )
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.memory.v2.tools import (
     ForgetMemoryV2Tool,
@@ -59,9 +58,7 @@ IDENTITY = IdentityContext("tenant-a", "user-a", ["user"])
 async def governance(tmp_path):
     store = SqliteMemoryV2Store(tmp_path / "memory-v2.db")
     await store.initialize()
-    index = InMemoryMemoryV2Index()
-    relay = MemoryV2IndexRelay(store, index)
-    return MemoryV2Service(store, index, relay=relay), store, index
+    return MemoryV2Service(store), store
 
 
 async def _write_user_turn(sessions: JsonlSessionStore, session_id: str, text: str) -> str:
@@ -84,10 +81,9 @@ def _semantic_payload(fact: str) -> SemanticPayload:
 
 @pytest.mark.asyncio
 async def test_delete_erases_all_versions_and_keeps_only_content_free_tombstones(governance):
-    service, store, index = governance
+    service, store = governance
     first = await service.create(make_draft(content="最初的偏好"))
     second = await service.update(first.id, make_draft(content="修订后的偏好"))
-    await MemoryV2IndexRelay(store, index).flush()
 
     receipt = await service.delete(second.id)
 
@@ -95,7 +91,7 @@ async def test_delete_erases_all_versions_and_keeps_only_content_free_tombstones
     for memory_id in (first.id, second.id):
         with pytest.raises(KeyError):
             await store.get(memory_id)
-    assert await index.search("偏好", 10) == []
+    assert await service.search("偏好", limit=10) == []
     pending = await store.pending()
     assert {item.operation.value for item in pending} == {"delete"}
     assert all(item.record is None for item in pending)
@@ -161,31 +157,33 @@ async def test_legacy_routing_tombstones_are_imported_into_the_file_owner(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_index_delete_failure_keeps_durable_delete_and_stale_hits_unreadable(governance):
-    service, store, index = governance
-    record = await service.create(make_draft(content="index delete retry"))
-    await service._relay.flush()
-    index.fail_delete = RuntimeError("injected index failure")
+async def test_delete_commits_tombstone_and_makes_content_unreadable(governance):
+    """#1496：派生索引删除分支已删，删除只陈述权威面的三条既有性质。
 
-    with pytest.raises(MemoryIndexDeletePending) as pending:
-        await service.delete(record.id)
-    assert pending.value.memory_ids == (record.id,)
+    原用例注入索引删除故障并断言一个「派生索引待删」异常（→ web 503）。#1496 第 7 步
+    删除 `_delete_vectors` 与该异常类后，故障注入面不再存在；墓碑在、记录不可读、
+    检索不可见这三条**与索引无关**的性质必须仍然成立。
+    """
+    service, store = governance
+    record = await service.create(make_draft(content="index delete retry"))
+
+    receipt = await service.delete(record.id)
+
+    assert receipt.deleted
+    assert {item.memory_id for item in receipt.memories} == {record.id}
     with pytest.raises(KeyError):
         await store.get(record.id)
-    assert [change.operation.value for change in await store.pending()] == ["delete"]
-    assert await service.search(
-        "index delete", limit=10,
-    ) == []
-
-    index.fail_delete = None
-    await service._relay.flush()
-    assert await store.pending() == []
-    assert await index.search("index delete", 10) == []
+    assert await service.search("index delete", limit=10) == []
+    tombstone_ids = {
+        json.loads(path.read_text(encoding="utf-8"))["memory_id"]
+        for path in store.state_root.tombstones_dir.glob("*.json")
+    }
+    assert tombstone_ids == {record.id}
 
 
 @pytest.mark.asyncio
 async def test_deleted_automatic_sources_cannot_replay_but_new_explicit_command_can(governance):
-    service, store, _index = governance
+    service, store = governance
     deleted = await service.create(make_draft(content="用户偏好简洁直接的回答"))
     await service.delete(deleted.id)
 
@@ -202,7 +200,7 @@ async def test_deleted_automatic_sources_cannot_replay_but_new_explicit_command_
 
 @pytest.mark.asyncio
 async def test_bulk_delete_is_atomic_and_covers_invalidated_records(governance, monkeypatch):
-    service, store, _index = governance
+    service, store = governance
     active = await service.create(make_draft(content="active root"))
     invalidated = await service.create(make_draft(
         content="invalidated root", source_event_ids=["event-invalidated"],
@@ -316,7 +314,7 @@ async def test_legacy_identity_keyed_settings_are_imported_with_the_fallback_def
 
 @pytest.mark.asyncio
 async def test_durable_recall_setting_gates_the_existing_context_provider(governance):
-    service, _store, _index = governance
+    service, _store = governance
 
     class _Provider:
         def __init__(self):
@@ -376,7 +374,7 @@ async def test_recall_settings_failure_is_a_single_redacted_degradation(tmp_path
 
 @pytest.mark.asyncio
 async def test_automatic_evidence_cannot_supersede_or_invalidate_user_edit(governance):
-    service, store, _index = governance
+    service, store = governance
     first = await service.create(make_draft(content="原始事实"))
     edited = await service.edit(
         first.id, expected_version=1, content="用户权威修订",
@@ -395,7 +393,7 @@ async def test_automatic_evidence_cannot_supersede_or_invalidate_user_edit(gover
 async def test_edit_cannot_resurrect_a_memory_deleted_after_its_initial_read(
     governance, monkeypatch,
 ):
-    service, store, _index = governance
+    service, store = governance
     original = await service.create(make_draft(content="需要删除的权威事实"))
     insert_started = asyncio.Event()
     resume_insert = asyncio.Event()
@@ -427,7 +425,7 @@ async def test_edit_cannot_resurrect_a_memory_deleted_after_its_initial_read(
 async def test_invalidate_cannot_overwrite_a_version_superseded_after_its_initial_read(
     governance, monkeypatch,
 ):
-    service, store, _index = governance
+    service, store = governance
     original = await service.create(make_draft(content="等待失效的事实"))
     read_complete = asyncio.Event()
     resume_invalidation = asyncio.Event()
@@ -771,7 +769,7 @@ def test_remember_args_accept_negation_without_rewriting_it():
 async def test_remember_tool_requires_current_user_consent_and_writes_typed_source(
     governance, tmp_path,
 ):
-    service, store, _index = governance
+    service, store = governance
     sessions = JsonlSessionStore(root=tmp_path / "sessions")
     explicit_session = "explicit-session"
     event_id = await _write_user_turn(
@@ -824,7 +822,7 @@ async def test_remember_tool_rejects_negated_content(governance, tmp_path):
     把闸门降为 add 软校验后这两条应当**成功**——硬保留就是本票要修的 F-05 本身。
     否定/撤回同意类用例全部保留（那是信任边界，见 `_REMEMBER_NEGATION`）。
     """
-    service, store, _index = governance
+    service, store = governance
     sessions = JsonlSessionStore(root=tmp_path / "sessions")
     cases = (
         ("negated", "You should not remember this: I prefer tea", "I prefer tea"),
@@ -899,7 +897,7 @@ async def test_remember_tool_rejects_negated_content(governance, tmp_path):
 async def test_remember_tool_rejects_whole_message_when_any_fact_is_opted_out(
     governance, tmp_path,
 ):
-    service, store, _index = governance
+    service, store = governance
     sessions = JsonlSessionStore(root=tmp_path / "sessions")
     text = "Remember I prefer tea, and keep my diagnosis out of memory: I have lupus"
     await _write_user_turn(sessions, "safe-fact-session", text)
@@ -937,7 +935,7 @@ async def test_explicit_remember_writes_a_project_fact_without_any_project_conte
     governance, tmp_path,
 ):
     """#1495：`project_fact` 是内容类目，不是落点——没有项目上下文也照写。"""
-    service, store, _index = governance
+    service, store = governance
     sessions = JsonlSessionStore(root=tmp_path / "sessions")
     session_id = "project-session"
     await _write_user_turn(sessions, session_id, "Remember this project uses pnpm")
@@ -968,7 +966,7 @@ async def test_explicit_remember_writes_a_project_fact_without_any_project_conte
 @pytest.mark.asyncio
 async def test_edit_can_rewrite_a_memory_into_a_project_fact_without_a_project(governance):
     """旧规则"project_fact 需要项目作用域"随作用域一起退役。"""
-    service, store, _index = governance
+    service, store = governance
     original = await service.create(make_draft(content="偏好简洁回答"))
 
     edited = await service.edit(
@@ -984,7 +982,7 @@ async def test_edit_can_rewrite_a_memory_into_a_project_fact_without_a_project(g
 
 @pytest.mark.asyncio
 async def test_negated_forget_tool_does_not_delete_matching_memory(governance, tmp_path):
-    service, store, _index = governance
+    service, store = governance
     sessions = JsonlSessionStore(root=tmp_path / "sessions")
     record = await service.create(make_draft(content="my preferred editor is VS Code"))
     tool = ForgetMemoryV2Tool(service, sessions)
@@ -1014,7 +1012,7 @@ async def test_negated_forget_tool_does_not_delete_matching_memory(governance, t
 
 @pytest.mark.asyncio
 async def test_remember_tool_rejects_credentials_without_persisting_them(governance, tmp_path):
-    service, store, _index = governance
+    service, store = governance
     sessions = JsonlSessionStore(root=tmp_path / "sessions")
     session_id = "credential-session"
     content = "API key: sk-test-abcdefghijklmnopqrstuv"
@@ -1039,7 +1037,7 @@ async def test_remember_tool_rejects_credentials_without_persisting_them(governa
 
 @pytest.mark.asyncio
 async def test_forget_tool_returns_ambiguous_selection_without_mutating(governance, tmp_path):
-    service, store, _index = governance
+    service, store = governance
     first = await service.create(make_draft(content="常用编辑器是 VS Code"))
     second = await service.create(make_draft(
         content="常用编辑器是 Neovim", source_event_ids=["editor-event-2"],

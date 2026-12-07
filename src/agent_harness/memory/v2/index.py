@@ -8,6 +8,15 @@
 所以本模块把复核做成检索路径上的**必经函数**（`resolve_active_hits`），
 而不是调用方的可选步骤。
 
+# #1496 第 7 步的存废结论（裁决 16 钉在第 7 步同批处置）
+
+- **保留**：`MemoryV2IndexRelay.flush()`（`_flush`/`_apply`/失败计数）与 `InMemoryMemoryV2Index`
+  ——outbox ack / replay / 失败合同的本体，`tests/memory/v2/test_v2_index.py` 是唯一守卫。
+- **已删**：`MemoryV2IndexRelay.delete_now`（唯一调用方 `_delete_vectors` 同批删除）与
+  `MemoryV2IndexRelay.rebuild_from_authority`（零调用者；运维脚本已不在仓库中）。
+- 生产装配已不再构造本模块的任何对象（`assembly` 删除），outbox 降为半自动账本
+  （ADR-0056 §3.8：「生产无 drainer」）。
+
 # 为什么 relay 是一个新类而不是复用 V1 的 `OutboxRelay`
 
 V1 的 relay 绑定 V1 的 `PendingMemory`（携带 `MemoryEntry`）与 V1 的 `VectorIndexStore`。
@@ -131,24 +140,6 @@ class MemoryV2IndexRelay:
     async def flush(self) -> int:
         async with self._lock:
             return await self._flush()
-
-    async def rebuild_from_authority(self) -> int:
-        """Rebuild the derived index from SQLite and fail if the outbox does not drain.
-
-        The operator command must hold the workspace lock, publish its startup fence, and
-        reject active bypass leases so no application process can race a stale in-flight write.
-        """
-        queued_count = await self._store.enqueue_active_index_rebuild()
-        await self.flush()
-        if await self._store.pending(limit=1):
-            raise RuntimeError("memory index rebuild did not converge; outbox remains pending")
-        return queued_count
-
-    async def delete_now(self, memories) -> None:
-        """Remove vectors after authoritative tombstones commit, under the relay lock."""
-        async with self._lock:
-            for memory in memories:
-                await self._index.delete(memory.memory_id)
 
     async def _flush(self) -> int:
         count = 0

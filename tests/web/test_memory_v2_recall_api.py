@@ -12,7 +12,6 @@ from agent_harness.capability.base import CapabilityRegistry
 from agent_harness.capability.wiring import CapabilityWiring
 from agent_harness.config import Settings
 from agent_harness.memory.v2.capability import MemoryV2Service
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
 from agent_harness.session import MEMORY_RECALLED, Session
 from agent_harness.web.app import create_app
@@ -34,7 +33,7 @@ def test_session_recall_api_returns_authorized_redacted_explanations(tmp_path) -
     async def seed():
         store = SqliteMemoryV2Store(tmp_path / "memory-v2.db")
         await store.initialize()
-        service = MemoryV2Service(store, InMemoryMemoryV2Index())
+        service = MemoryV2Service(store)
         own = await service.create(make_draft(content="PRIVATE OWN MEMORY CONTENT"))
         foreign = await service.create(make_draft(content="PRIVATE OTHER USER CONTENT"))
         return service, own, foreign

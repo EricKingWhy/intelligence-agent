@@ -22,7 +22,6 @@ from agent_harness.memory.v2 import origin, reprojection
 from agent_harness.memory.v2 import store as store_module
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.commit import build_markdown_commit
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore, entry_digest
 from agent_harness.memory.v2.memory_tool import MemoryTool, _MemoryArgs
 from agent_harness.memory.v2.search_tool import RetrieveMemoryV2Tool
@@ -51,7 +50,7 @@ async def build(tmp_path: Path):
     engine.load_from_disk()
     commit = build_markdown_commit(engine, tmp_path)
     markdown = AuthorityHarness(engine, commit)
-    service = MemoryV2Service(store, InMemoryMemoryV2Index(), commit=commit)
+    service = MemoryV2Service(store, commit=commit)
     return store, markdown, service
 
 

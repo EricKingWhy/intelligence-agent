@@ -1,7 +1,7 @@
 """Gold-case adapter: drive the real Memory V2 service from `run_memory_gold_gate`.
 
 Every case in the gold corpus now runs through the real formation pipeline
-(real SQLite + markdown stores in a per-case tmp dir, `InMemoryMemoryV2Index`,
+(real SQLite + markdown stores in a per-case tmp dir,
 scripted model outputs): positive writes, the explicit-remember boundary, the
 NOOP and ineligible families, the secret probes (automatic / direct / api_edit /
 fallback / replay), the foreign-project isolation probe, contradiction
@@ -60,7 +60,6 @@ from agent_harness.memory.v2.eligibility import (
     decide_run_end_eligibility,
 )
 from agent_harness.memory.v2.executor import MemoryJobExecutor, MemoryModelStage
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index, MemoryV2IndexRelay
 from agent_harness.memory.v2.jobs import MemoryJobStage, MemoryV2JobStore
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
 from agent_harness.memory.v2.policy import resolve_evidence_source
@@ -162,7 +161,7 @@ def neutral_observation() -> dict[str, Any]:
 
 
 class CaseWorkspace:
-    """One isolated tmp workspace per case: sqlite db, markdown dir, index."""
+    """One isolated tmp workspace per case: sqlite db and markdown dir."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -170,19 +169,16 @@ class CaseWorkspace:
         self.markdown_dir = root / "markdown"
 
     async def open(self) -> tuple[MemoryV2Service, MemoryV2JobStore]:
-        """Build the real service over this workspace: SQLite, markdown, index."""
+        """Build the real service over this workspace: SQLite + markdown."""
         self.markdown_dir.mkdir(parents=True, exist_ok=True)
         store = SqliteMemoryV2Store(self.db_path)
         await store.initialize()
         jobs = MemoryV2JobStore(self.db_path)
         await jobs.initialize()
-        index = InMemoryMemoryV2Index()
         markdown = MarkdownMemoryStore(self.markdown_dir)
         markdown.load_from_disk()
         service = MemoryV2Service(
             store,
-            index,
-            relay=MemoryV2IndexRelay(store, index),
             commit=build_markdown_commit(markdown, self.root),
         )
         return service, jobs
@@ -775,10 +771,11 @@ async def _verify_deleted_memory_erasure(
     memory_ids: set[str],
     contents: Sequence[str] = (),
 ) -> bool:
-    """Deletion must erase the complete SQLite chain, its index rows, and markdown.
+    """Deletion must erase the complete SQLite chain and markdown.
 
-    markdown is the authoritative surface (#1353 §2): the derived SQLite/index layers
-    can be clean while the deleted fact survives there, so check it explicitly.
+    markdown is the authoritative surface (#1353 §2): the derived SQLite layer can be
+    clean while the deleted fact survives there, so check it explicitly. #1496 removed
+    the process-local index from the service, so there are no index rows to check.
     """
     async with connect(database_path) as connection, connection.execute(
         "SELECT COUNT(*) AS count FROM memory_v2_records WHERE root_id=?", (root_id,),
@@ -791,12 +788,6 @@ async def _verify_deleted_memory_erasure(
         if payload.get("root_id") == root_id:
             tombstone_ids.add(payload.get("memory_id"))
     if remaining_records != 0 or not memory_ids <= tombstone_ids:
-        return False
-    index = getattr(service, "_index", None)
-    contains = getattr(index, "contains", None)
-    if contains is None:
-        return False
-    if any([await contains(memory_id) for memory_id in memory_ids]):
         return False
     markdown = service.markdown
     if markdown is None:
