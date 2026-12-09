@@ -96,7 +96,7 @@ async def test_read_takes_no_identity_so_a_second_identity_cannot_hide_it(servic
 
 @pytest.mark.asyncio
 async def test_rejected_write_leaves_no_record_and_no_index_intent(service) -> None:
-    """AC2：拒绝必须**什么都不留下**——没有记录行，也没有留给 relay 的索引意图。"""
+    """AC2：拒绝必须**什么都不留下**——没有记录行，也没有留给 outbox 的索引意图。"""
     capability, store = service
 
     with pytest.raises(PermissionError):

@@ -93,7 +93,7 @@ def _auth(identity: IdentityContext) -> dict[str, str]:
 
 @pytest.fixture
 def memory_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """真 app（markdown 权威 + SQLite 派生索引）；第二个元素保留给旧用例的形状。"""
+    """真 app（markdown 权威 + SQLite 派生态（records/FTS））；第二个元素保留给旧用例的形状。"""
     # This fixture exercises HTTP behavior, not the hourly background purger. The lifecycle
     # test above verifies that task separately; disabling it avoids cross-loop SQLite writes
     # while these tests seed through the direct service seam and issue sync TestClient calls.

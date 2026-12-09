@@ -19,6 +19,7 @@ from agent_harness.identity import (
     set_identity_context,
 )
 from agent_harness.memory.types import memory_session_var
+from agent_harness.memory.v2 import capability as capability_module
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.recall import (
     COLLECTION_TOKEN_BUDGET,
@@ -26,6 +27,7 @@ from agent_harness.memory.v2.recall import (
     RANKING_VERSION,
     MemoryV2ContextProvider,
     MemoryV2RecallCapability,
+    rank_memory,
 )
 from agent_harness.memory.v2.search_tool import RetrieveMemoryV2Tool
 from agent_harness.memory.v2.store import MemoryOperationV2, SqliteMemoryV2Store
@@ -61,15 +63,25 @@ async def recall(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_hybrid_search_keeps_only_lexical_matches(recall) -> None:
-    """#1353 §5：dense 腿已删除 —— 只有词法命中的记录可召回。
+async def test_hybrid_search_keeps_only_lexical_matches(recall, monkeypatch) -> None:
+    """#1353 §5：dense 腿已删除 —— 结果集合 = FTS5 词法命中集合，绝无语义召回。
 
-    第二段是**反控**：即使派生索引声称有一条语义命中，它也不能进入结果
-    （旧实现会把它并进来）；否则"删掉 dense 腿"这件事没有被任何断言钉住。
+    `hybrid_search` 固定以 `dense=0.0` 调 `rank_memory`（`capability.py` 的常量实参），
+    所以这里用 monkeypatch 捕获每次调用的实参来钉死这一点；另用同一 record 在
+    `dense=0.0` 与 `dense=0.9` 下的分数对照，证明这个参数真的参与打分——
+    否则「恒定传 0」本身没有判别力（传什么都一样）。
     """
     service, _store = recall
     lexical = await service.create(make_draft(content="PostgreSQL stores the project records."))
     await service.create(make_draft(content="The database is a relational engine."))
+
+    calls: list[dict[str, float]] = []
+
+    def spy(record, *, dense: float, keyword: float, as_of=None):
+        calls.append({"dense": float(dense), "keyword": float(keyword)})
+        return rank_memory(record, dense=float(dense), keyword=float(keyword), as_of=as_of)
+
+    monkeypatch.setattr(capability_module, "rank_memory", spy)
 
     hits = await service.hybrid_search(
         "PostgreSQL", limit=10,
@@ -80,6 +92,16 @@ async def test_hybrid_search_keeps_only_lexical_matches(recall) -> None:
     assert by_id[lexical.id].explanation["keyword"] > 0
     assert by_id[lexical.id].explanation["dense"] == 0
     assert all(hit.explanation["ranking_version"] == RANKING_VERSION for hit in hits)
+    assert calls, "rank_memory 一次都没被调用 —— 上面的实参捕获形同虚设"
+    assert [call["dense"] for call in calls] == [0.0], calls
+    assert all(call["keyword"] > 0 for call in calls), calls
+
+    # 机制对照：dense 真参与打分 ⇒ 0.0 与 0.9 的分数必须不同。
+    record = await service.read(lexical.id)
+    zero = rank_memory(record, dense=0.0, keyword=1.0)
+    hot = rank_memory(record, dense=0.9, keyword=1.0)
+    assert zero["score"] != hot["score"], (zero["score"], hot["score"])
+    assert zero["score"] < hot["score"]
 
 
 @pytest.mark.asyncio
@@ -113,10 +135,13 @@ async def test_hybrid_search_rejects_retired_scope_arguments(recall) -> None:
 @pytest.mark.parametrize(
     "status", [MemoryStatus.SUPERSEDED, MemoryStatus.INVALIDATED, MemoryStatus.DELETED],
 )
-async def test_hybrid_search_rejects_non_current_records_while_outbox_is_pending(
+async def test_hybrid_search_rejects_non_current_records(
     recall, status: MemoryStatus,
 ) -> None:
-    """#1496：派生索引不再参与检索；形态改为「outbox 有待收敛的删除意图时仍不可见」。"""
+    """#1496：不可见来自 `current_records()` 的 active/当前集过滤（非 outbox 因果）。
+
+    outbox 的 DELETE 意图是同时存在的附带观察，不是不可见的原因。
+    """
     service, store = recall
     stale = await service.create(make_draft(content="obsolete pending marker"))
 
