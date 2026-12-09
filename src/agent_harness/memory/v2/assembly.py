@@ -45,9 +45,10 @@ job 会排在这一轮新 job 后面，而按用户串行的 `claim` 会把它�
 `memory_v2_fts`，命中随后回 `memory_v2_records` 与文件条目求交（只剩 active 复核，
 #1495 起不再有身份/项目维度）。
 #1496 第 7 步删除了派生索引的运行时装配：`MemoryV2IndexRelay` 与 `InMemoryMemoryV2Index`
-不再由本模块构造，outbox 与投影账本降为「只在 `capability.reproject` 等显式入口排空」
-的半自动账本（生产无 drainer，ADR-0056 §3.8）。索引端口与 relay 的合同本体仍在
-`index.py`（测试与评测用作测试替身），但没有任何生产路径经过它们。
+不再由本模块构造。投影账本由 `capability.reproject` / `reprojection.drain_pending` 排空；
+**outbox 在装配删除后无任何生产排空入口**（其行只作为未收敛标记保留，实体退役归另票，
+ADR-0056 §3.8）。索引端口与 relay 的合同本体仍在 `index.py`（测试用作测试替身），
+但没有任何生产路径经过它们。
 """
 
 from __future__ import annotations

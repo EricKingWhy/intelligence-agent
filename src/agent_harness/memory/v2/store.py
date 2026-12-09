@@ -15,9 +15,10 @@ tombstone / staged / blocked / jobs / receipt）由 `memory-state/` 下的文件
 （#1494 / ADR-0056 §3 / ADR-0058），不从 SQLite 重建。records / outbox / FTS 三者都可从
 Markdown 重建（#1496 起进程内派生索引没有生产装配）。
 写入一律"记录行 + outbox 意图"同事务提交，FTS 行在**同一写事务内**维护
-（所以 `create/update/invalidate` 返回即代表词法检索已更新）。outbox 与投影账本
-是半自动账本：#1496 删除了派生索引装配后**生产无 drainer**，只在 `capability.reproject`
-等显式入口排空（ADR-0056 §3.8）。
+（所以 `create/update/invalidate` 返回即代表词法检索已更新）。投影账本是半自动账本：
+#1496 删除了派生索引装配后，它由 `capability.reproject` / `reprojection.drain_pending`
+排空；**outbox 则没有任何生产排空入口**（`MemoryV2IndexRelay` 不再装配），其行只作为
+未收敛标记保留（ADR-0056 §3.8）。
 
 # 版本与 active 不变量（R3/R4）
 
@@ -350,7 +351,9 @@ async def _migrate_derived_schema(connection) -> None:
     迁移是**保内容不保路由**：版本链、状态、provenance 原样搬过去，旧三元键丢弃
     （它们只在只读映射档案里作为来源标签，见 #1493）。`rebuildable` 的代价是
     outbox 与 projection_pending 都是可从 records 重建的账本实体；「哪些行进 outbox」
-    由写事务决定，「何时排空」只在显式入口（`capability.reproject`）发生（#1496）。
+    由写事务决定。排空入口按实体分开：projection_pending 由 `capability.reproject` /
+    `reprojection.drain_pending` 排空；outbox 在 #1496 删除派生索引装配后**无任何生产
+    排空入口**（其唯一读者 `MemoryV2IndexRelay._flush` 不再被装配），行只作未收敛标记留存。
     projection_pending 的未决行按内容保留，避免一次升级丢掉待收敛的账本。
 
     旧 `projection_pending` 的主键是 `(tenant, user, target, digest)`，新表是

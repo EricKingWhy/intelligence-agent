@@ -131,18 +131,23 @@ ID/root/version/状态/来源、staged 审批 payload 与 pin、outbox 派生动
   1. **运维重建入口已删除**：`scripts/rebuild_memory_v2_index.py`（早已不在树上）、
      `MemoryV2IndexRelay.rebuild_from_authority` 与 `SqliteMemoryV2Store.enqueue_active_index_rebuild`
      同批删除；本 ADR 与 ADR-0042 D7.1 不再登记「待裁缺口」。派生索引全损后**不重建**。
-  2. **outbox 与投影账本降为半自动账本**：写侧照常入队（每写事务，`ON CONFLICT` 单行/ID），
-     但**生产无 drainer**——`MemoryV2IndexRelay` 与 `InMemoryMemoryV2Index` 不再由 `assembly`
-     装配，`hybrid_search` 也不再 flush 索引。排空入口只有显式动作：`capability.reproject`
-     （投影账本 + `reprojection.drain_pending`）与显式运维调用；未排空的行作为可观察的
-     「未收敛」标记留存。
+  2. **投影账本与 outbox 在装配删除后都不再有生产 drainer**：写侧照常入队（每写事务，
+     `ON CONFLICT` 单行/ID），但 `MemoryV2IndexRelay` 与 `InMemoryMemoryV2Index` 不再由
+     `assembly` 装配，`hybrid_search` 也不再 flush 索引。**投影账本**由
+     `capability.reproject` / `reprojection.drain_pending` 排空；**outbox 没有任何生产排空
+     入口**（其唯一读者就是已不装配的 `MemoryV2IndexRelay._flush`），其行只作为「未收敛」
+     标记保留，实体退役归另票。
   3. **派生索引装配已移除，检索只走 FTS5 + `current_records()` 求交**：索引端口
      （`MemoryV2VectorIndex` / `InMemoryMemoryV2Index` / `MemoryV2IndexRelay.flush` 合同）仍在
-     `index.py` 供测试与评测用作测试替身，但没有任何生产路径经过它们。
+     `index.py` 供测试用作测试替身，但没有任何生产路径经过它们。
 - **数据格式决策去向**：派生态格式不承载事实，**不影响切换**；`index.py` 与 outbox 合同的
   逐项存废已按裁决 16 在第 7 步裁清（#1496）。
+- **残余登记（#1496 复审 P3）**：`InstanceLock.allow_memory_index_rebuild` 与
+  `MEMORY_INDEX_REBUILD_FENCE_FILENAME`（`instance_lock.py`）的唯一协调器
+  `scripts/rebuild_memory_v2_index.py` 与 `MemoryV2IndexRelay.rebuild_from_authority` 均已不在
+  树上，现仅 `tests/test_instance_lock.py` 消费；清理归另票。
 - **完成判据**：清空可重建的内存检索后，同集合/同 revision 可恢复（#1495 AC4）；
-  Memory **操作状态**不创建 DB（#1496 AC1，读法见 §1.6 与 #1496 裁决甲）；
+  Memory **操作状态**不创建 DB（#1496 AC1，读法见 ADR-0056 §3.2–§3.6 与 #1496 裁决甲）；
   `memory-v2.db` 作为派生态保留并如实登记。
 - **状态**：**不阻塞切换**；第 7 步的删除已落地（#1496）。
 

@@ -3,10 +3,15 @@
 # 为什么索引需要"复核"（AC7 / PRD §6.6）
 
 派生索引不是事实源。任何一条检索命中在被送进模型上下文之前，
-都必须回到 SQLite 确认三件事：记录存在、状态是 active、调用方对它有权。
-少了这一步，"索引里残留一条已失效/跨用户的向量"就等于"把别人的内容注入本轮对话"。
+都必须回到 SQLite 确认记录存在、状态是 active（#1495 起身份/项目维度已退役，
+历史语义含"调用方对它有权"）。
+少了这一步，"索引里残留一条已失效的向量"就等于"把过时内容注入本轮对话"。
 所以本模块把复核做成检索路径上的**必经函数**（`resolve_active_hits`），
 而不是调用方的可选步骤。
+
+**#1496 起本模块是测试替身合同面**：`resolve_active_hits` 在 `src/` 内零调用
+（基线 #1495 后同样零调用），生产复核由 `capability.hybrid_search` 的
+`current_records()` 求交承担，见下方存废结论。
 
 # #1496 第 7 步的存废结论（裁决 16 钉在第 7 步同批处置）
 
@@ -14,8 +19,10 @@
   ——outbox ack / replay / 失败合同的本体，`tests/memory/v2/test_v2_index.py` 是唯一守卫。
 - **已删**：`MemoryV2IndexRelay.delete_now`（唯一调用方 `_delete_vectors` 同批删除）与
   `MemoryV2IndexRelay.rebuild_from_authority`（零调用者；运维脚本已不在仓库中）。
-- 生产装配已不再构造本模块的任何对象（`assembly` 删除），outbox 降为半自动账本
-  （ADR-0056 §3.8：「生产无 drainer」）。
+- 生产装配已不再构造本模块的任何对象（`assembly` 删除）。投影账本由
+  `capability.reproject` / `reprojection.drain_pending` 排空；**outbox 没有任何生产排空
+  入口**（唯一读者 `MemoryV2IndexRelay._flush` 不再被装配），行只作未收敛标记留存
+  （ADR-0056 §3.8）。
 
 # 为什么 relay 是一个新类而不是复用 V1 的 `OutboxRelay`
 
@@ -116,8 +123,9 @@ class MemoryV2IndexRelay:
     账本故障改用**独立**计数器（`_count_ack_failure`）在连续 `MAX_CONSECUTIVE_FAILURES` 次后
     升级到 `ERROR`：只把"账本卡死"变得可观察，不把它变成死信。
 
-    刻意没有 asyncio 锁：`acknowledge` 是按 `revision` 原子匹配的，两个并发 flush
-    只会有一个 ack 成功、另一个返回 `False`（不重复计数）；upsert/delete 自身幂等。
+    串行化用的是 `self._lock`（一把 asyncio 锁）：`_flush` 取完一页、逐条 ack 的过程中
+    不并发跑第二个 flush，避免同一批 outbox 行被两个 flush 同时处理（`acknowledge` 按
+    `revision` 原子匹配、upsert/delete 自身幂等，所以并发也不算错，锁只是省掉重复工作）。
     """
 
     MAX_CONSECUTIVE_FAILURES = 5
@@ -125,8 +133,8 @@ class MemoryV2IndexRelay:
     def __init__(self, store: SqliteMemoryV2Store, index: MemoryV2VectorIndex) -> None:
         self._store = store
         self._index = index
-        # Serialize fetched outbox work with governance deletion so a stale upsert
-        # cannot finish after a delete and recreate the derived vector.
+        # 串行化同一 relay 的并发 flush，避免两个 flush 同时处理同一批 outbox 行。
+        # （#1496 删除 `delete_now` 后，已无治理删除路径与这把锁竞争。）
         self._lock = asyncio.Lock()
         self._failure_counts: dict[str, int] = {}
         self._failure_revisions: dict[str, str] = {}
