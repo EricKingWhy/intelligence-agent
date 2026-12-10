@@ -64,7 +64,7 @@ async def recall(tmp_path):
 
 @pytest.mark.asyncio
 async def test_hybrid_search_keeps_only_lexical_matches(recall, monkeypatch) -> None:
-    """#1353 §5：dense 腿已删除 —— 结果集合 = FTS5 词法命中集合，绝无语义召回。
+    """#1353 §5：dense 腿已删除 —— 结果集合 = （FTS5 词法命中 ∩ `current_records()`）；绝无语义召回。
 
     `hybrid_search` 固定以 `dense=0.0` 调 `rank_memory`（`capability.py` 的常量实参），
     所以这里用 monkeypatch 捕获每次调用的实参来钉死这一点；另用同一 record 在

@@ -131,7 +131,7 @@ ID/root/version/状态/来源、staged 审批 payload 与 pin、outbox 派生动
   1. **运维重建入口已删除**：`scripts/rebuild_memory_v2_index.py`（早已不在树上）、
      `MemoryV2IndexRelay.rebuild_from_authority` 与 `SqliteMemoryV2Store.enqueue_active_index_rebuild`
      同批删除；本 ADR 与 ADR-0042 D7.1 不再登记「待裁缺口」。派生索引全损后**不重建**。
-  2. **投影账本与 outbox 在装配删除后都不再有生产 drainer**：写侧照常入队（每写事务，
+  2. **投影账本只剩显式排空入口，outbox 无任何生产排空入口**：写侧照常入队（每写事务，
      `ON CONFLICT` 单行/ID），但 `MemoryV2IndexRelay` 与 `InMemoryMemoryV2Index` 不再由
      `assembly` 装配，`hybrid_search` 也不再 flush 索引。**投影账本**由
      `capability.reproject` / `reprojection.drain_pending` 排空；**outbox 没有任何生产排空
