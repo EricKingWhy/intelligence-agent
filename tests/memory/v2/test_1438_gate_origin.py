@@ -25,7 +25,6 @@ from agent_harness.memory.types import memory_session_var
 from agent_harness.memory.v2 import origin
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.commit import build_markdown_commit
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index
 from agent_harness.memory.v2.jobs import MemoryV2JobStore
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
 from agent_harness.memory.v2.memory_tool import MemoryTool, _MemoryArgs
@@ -227,9 +226,7 @@ async def executor_env(tmp_path):
     await store.initialize()
     jobs = MemoryV2JobStore(path)
     await jobs.initialize()
-    index = InMemoryMemoryV2Index()
-    return SimpleNamespace(
-        store=store, jobs=jobs, index=index, service=MemoryV2Service(store, index))
+    return SimpleNamespace(store=store, jobs=jobs, service=MemoryV2Service(store))
 
 
 @pytest.mark.asyncio

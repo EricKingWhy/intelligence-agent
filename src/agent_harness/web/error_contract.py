@@ -59,8 +59,9 @@ _ENVELOPE = {"$ref": _ENVELOPE_REF}
 _CODE_ENVELOPE_REF = "#/components/schemas/ErrorCodeEnvelope"
 
 #: 带机读码的错误信封：`{"detail": {"code": "<码>", "message": "<文本>"}}`。memory 族的 503
-#: 用这个形状（装配降级 `{code: <DegradeReason>}` / `memory_index_delete_pending` /
-#: #376-1 的 `storage_busy`）——同一状态码下已有多个原因 ⇒ 按 ADR-0035 §3 必须带码。
+#: 用这个形状（装配降级 `{code: <DegradeReason>}` / #376-1 的 `storage_busy`）——
+#: 同一状态码下已有多个原因 ⇒ 按 ADR-0035 §3 必须带码。派生索引待删的那一类 503
+#: 已随 #1496 删除（其异常类与 detail code 均不再存在）。
 #: 组件 schema 由本模块注册。
 _ERROR_CODE_ENVELOPE_SCHEMA: dict[str, Any] = {
     "title": "ErrorCodeEnvelope",
@@ -115,9 +116,9 @@ _503_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
 
 #: (path, method) → 真实可能返回 503 且**带机读码**（`ErrorCodeEnvelope`）的写端点。
 #: #376-1：memory-v2 族 4 个写端点。它们的 503 一律是 `{code, message}` 形状——重试耗尽
-#: 的 `storage_busy`、派生索引待删的 `memory_index_delete_pending`、装配降级的
-#: `<DegradeReason>`——而非 #515 那种字符串 detail，所以**另立一张表**，声明形状与
-#: `_503_OPERATIONS` 不同（ADR-0035；不加进上面那张会让声明与真实体不符）。
+#: 的 `storage_busy`、装配降级的 `<DegradeReason>`——而非 #515 那种字符串 detail，所以
+#: **另立一张表**，声明形状与 `_503_OPERATIONS` 不同（ADR-0035；不加进上面那张会让声明与
+#: 真实体不符）。#1496 删除派生索引待删那一类后，该形状只剩 `storage_busy` 与装配降级两类。
 _503_CODED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
     {
         ("/api/memories/{memory_id}", "delete"),

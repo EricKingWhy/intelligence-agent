@@ -28,7 +28,6 @@ from agent_harness.memory.v2 import (
 )
 from agent_harness.memory.v2._sqlite import connect
 from agent_harness.memory.v2.capability import MemoryV2Service
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
 from agent_harness.memory.v2.memory_tool import MemoryTool, _MemoryArgs
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
@@ -158,7 +157,7 @@ def test_seed_memory_tool_reaches_fts_like_service_create(tmp_path):
         markdown.load_from_disk()
         from agent_harness.memory.v2.commit import build_markdown_commit
         commit = build_markdown_commit(markdown, tmp_path)
-        service = MemoryV2Service(store, InMemoryMemoryV2Index(), commit=commit)
+        service = MemoryV2Service(store, commit=commit)
         term = "quokka"
 
         tool = MemoryTool(commit, service=service)

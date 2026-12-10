@@ -93,7 +93,7 @@ def _auth(identity: IdentityContext) -> dict[str, str]:
 
 @pytest.fixture
 def memory_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """真 app（markdown 权威 + SQLite 派生索引）；第二个元素保留给旧用例的形状。"""
+    """真 app（markdown 权威 + SQLite 派生态（records/FTS））；第二个元素保留给旧用例的形状。"""
     # This fixture exercises HTTP behavior, not the hourly background purger. The lifecycle
     # test above verifies that task separately; disabling it avoids cross-loop SQLite writes
     # while these tests seed through the direct service seam and issue sync TestClient calls.
@@ -606,16 +606,14 @@ async def test_web_remember_tool_writes_a_project_fact_without_project_routing(
 
 
 @pytest.mark.asyncio
-async def test_v2_delete_is_idempotent_erases_index_and_leaves_only_tombstone(memory_app):
+async def test_v2_delete_is_idempotent_erases_records_and_leaves_only_tombstone(memory_app):
     from agent_harness.memory.v2._sqlite import connect
-    from agent_harness.memory.v2.index import MemoryV2IndexRelay
 
     client, _components = memory_app
     record = await _seed_v2(client, _ALICE, "只在删除前存在的正文")
     _registry, wiring = await client.app.state.agent.get_wiring()
     service = wiring.memory_v2
     assert service is not None
-    await MemoryV2IndexRelay(service._store, service._index).flush()
     assert await service.search("删除前存在", limit=10)
 
     deleted = client.delete(f"/api/memories/{record.id}", headers=_auth(_ALICE))
@@ -778,35 +776,28 @@ async def test_v2_project_fact_tombstone_needs_no_project_routing(memory_app):
 
 
 @pytest.mark.asyncio
-async def test_v2_index_failure_reports_committed_delete_and_retains_retry(
-    memory_app, monkeypatch: pytest.MonkeyPatch,
-):
-    from agent_harness.memory.v2.index import MemoryV2IndexRelay
+async def test_v2_delete_never_reports_the_retired_index_pending_503(memory_app):
+    """#1496：派生索引删除分支已删 ⇒ 删除端点只剩「200 + 记录不可读」。
 
+    原用例注入索引删除故障并断言 503 + outbox 待重试。#1496（裁决甲 · D-4）删除
+    `_delete_vectors`、对应异常类与 web 503 合同后，同一输入下的可观察面只剩这两条。
+    outbox 仍写一条 delete 意图（排空入口已改为半自动账本，ADR-0056 §3.8），但
+    **不再有索引待删的状态**可对外报告。
+    """
     client, _vectors = memory_app
     record = await _seed_v2(client, _ALICE, "索引故障时仍已删除")
     _registry, wiring = await client.app.state.agent.get_wiring()
     service = wiring.memory_v2
     assert service is not None
-    await MemoryV2IndexRelay(service._store, service._index).flush()
-    original_delete = service._index.delete
-
-    async def _boom(*_args, **_kwargs):
-        raise RuntimeError("injected index failure")
-
-    monkeypatch.setattr(service._index, "delete", _boom)
 
     response = client.delete(f"/api/memories/{record.id}", headers=_auth(_ALICE))
-    assert response.status_code == 503
-    assert response.json()["detail"]["code"] == "memory_index_delete_pending"
+
+    assert response.status_code == 200
+    assert response.json() == {"id": record.id, "deleted": True}
     with pytest.raises(KeyError):
         await service.read(record.id)
-    assert [item.operation.value for item in await service._store.pending()] == ["delete"]
     assert await service.search("索引故障", limit=10) == []
-
-    monkeypatch.setattr(service._index, "delete", original_delete)
-    await service._relay.flush()
-    assert await service._store.pending() == []
+    assert [item.operation.value for item in await service._store.pending()] == ["delete"]
 
 
 @pytest.mark.parametrize(

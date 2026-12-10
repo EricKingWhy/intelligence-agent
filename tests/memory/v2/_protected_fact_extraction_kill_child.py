@@ -9,7 +9,6 @@ from pathlib import Path
 
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.executor import MemoryJobExecutor, MemoryModelStage
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index
 from agent_harness.memory.v2.jobs import MemoryV2JobStore
 from agent_harness.memory.v2.roles import MemoryModelRoles
 from agent_harness.memory.v2.store import SqliteMemoryV2Store
@@ -82,12 +81,8 @@ async def main() -> None:
     )
     executor = MemoryJobExecutor(
         jobs=jobs,
-        writer=MemoryV2Service(
-            SqliteMemoryV2Store(database), InMemoryMemoryV2Index(),
-        ),
-        searcher=MemoryV2Service(
-            SqliteMemoryV2Store(database), InMemoryMemoryV2Index(),
-        ),
+        writer=MemoryV2Service(SqliteMemoryV2Store(database)),
+        searcher=MemoryV2Service(SqliteMemoryV2Store(database)),
         invoker=invoker,
         session_store=sessions,
     )

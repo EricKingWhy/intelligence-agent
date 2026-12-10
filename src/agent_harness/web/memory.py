@@ -35,7 +35,6 @@ from agent_harness.memory.v2.capability import (
     InvalidMemoryPayload,
     MarkdownAuthorityError,
     MemoryContentRejected,
-    MemoryIndexDeletePending,
     StaleMemoryVersion,
 )
 from agent_harness.memory.v2.commands import authorize_memory_use
@@ -91,8 +90,8 @@ _DEGRADED_MESSAGE: dict[DegradeReason, str] = {
 }
 
 #: #376-1：memory-v2 写锁重试耗尽（`StorageBusyError`）的机读码。memory 族的 503 一律带码
-#: （装配降级 `{code: <DegradeReason>}`、`memory_index_delete_pending`），同一状态码下已有
-#: 多个原因 ⇒ 按 ADR-0035 §3 必须给码，前端只按码分支（`memoryV2Api.ts` 已读 `detail.code`）。
+#: （装配降级 `{code: <DegradeReason>}`、`storage_busy`），同一状态码下已有多个原因 ⇒
+#: 按 ADR-0035 §3 必须给码，前端只按码分支（`memoryV2Api.ts` 已读 `detail.code`）。
 #: 该码只表达「这个端点是哪一类 503」（存储写竞争、可稍后重试），不细分内部机理。
 _MEMORY_STORAGE_BUSY_CODE = "storage_busy"
 
@@ -402,23 +401,6 @@ def register_memory_routes(app: FastAPI) -> None:
         except PermissionError as error:
             record_forget(entry_point=ENTRY_API, memory_id=memory_id, outcome=OUTCOME_DENIED)
             raise memory_http_error(error) from error
-        except MemoryIndexDeletePending as error:
-            # SQLite deletion is committed before derived-index deletion. The durable
-            # outbox remains for retry; report that pending state without leaking details.
-            record_forget(
-                entry_point=ENTRY_API, memory_id=memory_id, outcome=OUTCOME_FORGOTTEN,
-            )
-            record_memory_change(
-                entry_point=ENTRY_API, action="delete_index_pending",
-                memory_ids=error.memory_ids, affected_count=error.affected_count,
-            )
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "memory_index_delete_pending",
-                    "message": "V2 记忆已从权威记录删除，派生索引删除待重试。",
-                },
-            ) from None
         record_forget(
             entry_point=ENTRY_API, memory_id=memory_id,
             outcome=OUTCOME_FORGOTTEN if receipt.deleted else OUTCOME_ABSENT,
@@ -523,15 +505,6 @@ def register_memory_routes(app: FastAPI) -> None:
             raise _storage_busy_error(error) from error
         except PermissionError as error:
             raise memory_http_error(error) from error
-        except MemoryIndexDeletePending as error:
-            record_memory_change(
-                entry_point=ENTRY_API, action="bulk_delete_index_pending",
-                memory_ids=error.memory_ids, affected_count=error.affected_count,
-            )
-            raise HTTPException(
-                status_code=503,
-                detail={"code": "memory_index_delete_pending", "message": "V2 删除已提交，派生索引仍待重试。"},
-            ) from None
         deleted_receipts = [receipt for receipt in receipts if receipt.deleted]
         memory_ids = [
             memory.memory_id for receipt in deleted_receipts for memory in receipt.memories

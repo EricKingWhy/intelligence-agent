@@ -19,7 +19,6 @@ from pathlib import Path
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.commit import build_markdown_commit
 from agent_harness.memory.v2.executor import MemoryJobExecutor, MemoryModelStage
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index
 from agent_harness.memory.v2.jobs import MemoryV2JobStore
 from agent_harness.memory.v2.markdown_store import MarkdownMemoryStore
 from agent_harness.memory.v2.roles import MemoryModelRoles
@@ -79,7 +78,7 @@ async def main() -> None:
     engine.load_from_disk()
     commit = build_markdown_commit(engine, root)
     store = SqliteMemoryV2Store(database)
-    service = MemoryV2Service(store, InMemoryMemoryV2Index(), commit=commit)
+    service = MemoryV2Service(store, commit=commit)
     blocked = BlockedWriteStore(service.state_root, service, commit, store)
     await blocked.initialize()
     service.attach_blocked(blocked)

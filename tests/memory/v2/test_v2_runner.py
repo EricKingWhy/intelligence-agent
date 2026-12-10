@@ -43,7 +43,6 @@ from agent_harness.memory.v2.executor import (
     MemoryModelCall,
     MemoryModelStage,
 )
-from agent_harness.memory.v2.index import InMemoryMemoryV2Index
 from agent_harness.memory.v2.jobs import (
     MemoryJobOutcome,
     MemoryJobStage,
@@ -96,7 +95,6 @@ class Env:
     path: object
     store: SqliteMemoryV2Store
     jobs: MemoryV2JobStore
-    index: InMemoryMemoryV2Index
     service: MemoryV2Service
     sessions: JsonlSessionStore
     #: `(session_id, run_id)` → 本轮起点（= runtime 的 `arms.memory_event_start`）。
@@ -112,10 +110,9 @@ async def env(tmp_path) -> Env:
     await store.initialize()
     jobs = MemoryV2JobStore(path)
     await jobs.initialize()
-    index = InMemoryMemoryV2Index()
     return Env(
-        path=path, store=store, jobs=jobs, index=index,
-        service=MemoryV2Service(store, index),
+        path=path, store=store, jobs=jobs,
+        service=MemoryV2Service(store),
         sessions=JsonlSessionStore(tmp_path / "sessions"),
     )
 
@@ -785,7 +782,7 @@ async def test_hard_kill_recovery_reuses_saved_candidates_without_duplicate_fact
             raise AssertionError(f"unexpected model stage: {call.stage.value}")
 
     invoker = RecoveryInvoker()
-    service = MemoryV2Service(records, InMemoryMemoryV2Index())
+    service = MemoryV2Service(records)
     executor = MemoryJobExecutor(
         jobs=restarted_jobs,
         writer=service,

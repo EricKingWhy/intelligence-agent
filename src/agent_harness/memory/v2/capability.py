@@ -26,7 +26,6 @@ import aiosqlite
 
 from agent_harness.memory.v2 import reprojection
 from agent_harness.memory.v2.commit import MemoryBatchRejected, MemoryCommit
-from agent_harness.memory.v2.index import MemoryV2IndexRelay, MemoryV2VectorIndex
 from agent_harness.memory.v2.markdown_store import (
     MarkdownMemoryStore,
     entry_digest,
@@ -96,24 +95,21 @@ class MemoryV2Capability(Protocol):
 
 
 class MemoryV2Service:
-    """SQLite 权威 + 派生索引 + 检索权威复核的组合实现。
+    """当前事实读面 + 内容权威写者的组合实现。
 
-    `search` 刻意**不**顺手 flush 索引：写路径与索引收敛是两件事，混在一起会让
-    "检索一次"变成"写一次数据库"（在并发下还会与 relay 抢锁）。索引由 relay 收敛，
-    调用方看到的是"当前已收敛的可见记忆"——这与 V1 的既有语义一致（PRD §7.2 第 3 条
-    要求复用既有 substrate 与其语义）。
+    #1496 第 7 步：进程内派生索引的装配已移除（`assembly` 不再构造 `InMemoryMemoryV2Index`
+    与 `MemoryV2IndexRelay`，本类也没有 `index`/`relay` 参数）。检索只走 SQLite FTS5
+    词法腿，命中随后回 `current_records()` 求交——两条路径都不经过任何进程内索引，
+    所以检索前不需要（也没有）索引收敛这一步。
     """
 
     def __init__(
-        self, store: SqliteMemoryV2Store, index: MemoryV2VectorIndex,
-        *, relay: MemoryV2IndexRelay | None = None,
-        commit: MemoryCommit | None = None,
+        self, store: SqliteMemoryV2Store,
+        *, commit: MemoryCommit | None = None,
         staged: StagedWriteStore | None = None,
         blocked: BlockedWriteStore | None = None,
     ) -> None:
         self._store = store
-        self._index = index
-        self._relay = relay
         #: #1494 / ADR-0058 D2：当前内容的**唯一**可变入口。为 `None` 时退化为纯 SQLite
         #: （既有测试与旧部署路径），装配层注入后 create/update/invalidate 先经 commit
         #: 落 markdown，再投影 SQLite。没有任何一条写路径能绕过它直接改文件。
@@ -682,14 +678,6 @@ class MemoryV2Service:
                 await self._mirror_deleted(
                     tuple(memory for memory in receipt.memories
                           if memory.memory_id not in mirrored))
-            if receipt.memories:
-                try:
-                    await self._delete_vectors(receipt.memories)
-                except Exception as error:
-                    raise MemoryIndexDeletePending(
-                        tuple(memory.memory_id for memory in receipt.memories),
-                        affected_count=1,
-                    ) from error
             return receipt
 
     async def bulk_delete(self, *, kind: MemoryKind | None) -> list[MemoryDeletionReceiptV2]:
@@ -706,22 +694,7 @@ class MemoryV2Service:
             extra = tuple(memory for memory in memories if memory.memory_id not in mirrored)
             if extra:
                 await self._mirror_deleted(extra)
-            if memories:
-                try:
-                    await self._delete_vectors(memories)
-                except Exception as error:
-                    raise MemoryIndexDeletePending(
-                        tuple(memory.memory_id for memory in memories),
-                        affected_count=sum(receipt.deleted for receipt in receipts),
-                    ) from error
             return receipts
-
-    async def _delete_vectors(self, memories) -> None:
-        if self._relay is not None:
-            await self._relay.delete_now(memories)
-            return
-        for memory in memories:
-            await self._index.delete(memory.memory_id)
 
     async def get_settings(self) -> MemorySettingsV2:
         return await self._store.get_settings()
@@ -814,8 +787,6 @@ class MemoryV2Service:
         """
         if not query.strip() or limit <= 0:
             return []
-        if self._relay is not None:
-            await self._relay.flush()
         terms = keyword_terms(query)
         current = await self.current_records()
         by_id = {record.id: record for record in current}
@@ -926,15 +897,6 @@ class MarkdownBudgetExhausted(MarkdownAuthorityError):
 
 class StaleMemoryVersion(ValueError):
     """The API edit was based on an older version than the active record."""
-
-
-class MemoryIndexDeletePending(RuntimeError):
-    """Tombstone committed but immediate derived-index deletion failed."""
-
-    def __init__(self, memory_ids: tuple[str, ...], *, affected_count: int) -> None:
-        self.memory_ids = memory_ids
-        self.affected_count = affected_count
-        super().__init__("memory index deletion pending")
 
 
 class InvalidMemoryPayload(ValueError):

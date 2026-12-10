@@ -12,10 +12,13 @@ V1 继续可运行。新表让两条路径各自完整，cutover（MEM-V2-7）�
 
 SQLite 只保留 records / outbox / FTS 这类**可重建派生态**；操作状态（settings /
 tombstone / staged / blocked / jobs / receipt）由 `memory-state/` 下的文件 owner 承载
-（#1494 / ADR-0056 §3 / ADR-0058），不从 SQLite 重建。派生索引（进程内）同样可重建。
-写入一律"记录行 + outbox 意图"同事务提交，索引由 relay 异步收敛
-（见 `memory/v2/index.py`）——所以 `create/update/invalidate` 返回**不代表**
-检索已更新。
+（#1494 / ADR-0056 §3 / ADR-0058），不从 SQLite 重建。records / outbox / FTS 三者都可从
+Markdown 重建（#1496 起进程内派生索引没有生产装配）。
+写入一律"记录行 + outbox 意图"同事务提交，FTS 行在**同一写事务内**维护
+（所以 `create/update/invalidate` 返回即代表词法检索已更新）。投影账本是半自动账本：
+#1496 删除了派生索引装配后，它由 `capability.reproject` / `reprojection.drain_pending`
+排空；**outbox 则没有任何生产排空入口**（`MemoryV2IndexRelay` 不再装配），其行只作为
+未收敛标记保留（ADR-0056 §3.8）。
 
 # 版本与 active 不变量（R3/R4）
 
@@ -347,7 +350,10 @@ async def _migrate_derived_schema(connection) -> None:
 
     迁移是**保内容不保路由**：版本链、状态、provenance 原样搬过去，旧三元键丢弃
     （它们只在只读映射档案里作为来源标签，见 #1493）。`rebuildable` 的代价是
-    outbox 可以整表重建（`enqueue_active_index_rebuild` 是它的正式入口），
+    outbox 与 projection_pending 都是可从 records 重建的账本实体；「哪些行进 outbox」
+    由写事务决定。排空入口按实体分开：projection_pending 由 `capability.reproject` /
+    `reprojection.drain_pending` 排空；outbox 在 #1496 删除派生索引装配后**无任何生产
+    排空入口**（其唯一读者 `MemoryV2IndexRelay._flush` 不再被装配），行只作未收敛标记留存。
     projection_pending 的未决行按内容保留，避免一次升级丢掉待收敛的账本。
 
     旧 `projection_pending` 的主键是 `(tenant, user, target, digest)`，新表是
@@ -1161,35 +1167,6 @@ class SqliteMemoryV2Store:
     # ----------------------------------------------------------------------------------
     # outbox（relay 专用，不暴露给模型/请求）
     # ----------------------------------------------------------------------------------
-
-    @retry_on_busy
-    async def enqueue_active_index_rebuild(self, *, page_size: int = 500) -> int:
-        """Requeue every authoritative active row for an operator-led index rebuild.
-
-        This is intentionally not part of the user-facing capability. It atomically records
-        the current desired state in the durable outbox. The caller must hold the workspace
-        instance lock while the derived index is rebuilt.
-        """
-        if page_size <= 0:
-            raise ValueError("page_size must be positive")
-        count = 0
-        after_id = ""
-        async with write_connection(self.database_path) as connection:
-            while True:
-                async with connection.execute(
-                    "SELECT memory_id FROM memory_v2_records "
-                    "WHERE status=? AND memory_id>? ORDER BY memory_id LIMIT ?",
-                    (MemoryStatus.ACTIVE.value, after_id, page_size),
-                ) as cursor:
-                    rows = await cursor.fetchall()
-                if not rows:
-                    break
-                for row in rows:
-                    await self._enqueue(
-                        connection, row["memory_id"], MemoryOperationV2.UPSERT)
-                count += len(rows)
-                after_id = rows[-1]["memory_id"]
-        return count
 
     async def pending(self, limit: int = 100, after_id: str = "") -> list[PendingMemoryChangeV2]:
         """relay 的读取入口：以 **outbox 为驱动表**（LEFT JOIN 记录行）。

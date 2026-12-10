@@ -181,7 +181,6 @@ async def test_memory_v2_real_langfuse_trace_omits_content(tmp_path):
     )
 
     from agent_harness.memory.v2.capability import MemoryV2Service
-    from agent_harness.memory.v2.index import InMemoryMemoryV2Index
     from agent_harness.memory.v2.jobs import MemoryV2JobStore
     from agent_harness.memory.v2.store import SqliteMemoryV2Store
     from tests.memory.v2.test_v2_executor import (
@@ -198,8 +197,7 @@ async def test_memory_v2_real_langfuse_trace_omits_content(tmp_path):
     await store.initialize()
     jobs = MemoryV2JobStore(tmp_path / "memory-v2.db")
     await jobs.initialize()
-    index = InMemoryMemoryV2Index()
-    env = Env(store=store, jobs=jobs, index=index, service=MemoryV2Service(store, index))
+    env = Env(store=store, jobs=jobs, service=MemoryV2Service(store))
 
     class _SyntheticMemoryFormation:
         async def notify_run_finished(self, **_kwargs):

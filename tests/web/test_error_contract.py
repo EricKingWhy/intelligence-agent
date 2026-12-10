@@ -247,7 +247,7 @@ def test_openapi_documents_503_on_newly_guaranteed_endpoints(
         ("/api/projects/{project_id}/sessions/{session_id}/order", "post"),
     }
     # #376-1：memory 族写端点。它们的 503 一律带码（重试耗尽的 storage_busy /
-    # 派生索引待删 / 装配降级），schema 是 ErrorCodeEnvelope。
+    # 装配降级），schema 是 ErrorCodeEnvelope。
     coded_envelope = {
         ("/api/memories/{memory_id}", "delete"),
         ("/api/memories/{memory_id}", "patch"),

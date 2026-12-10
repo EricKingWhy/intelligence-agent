@@ -17,7 +17,7 @@ import importlib
 
 import pytest
 
-# ── 已删（3 个 Python 符号）─────────────────────────────────────────────────
+# ── 已删（5 个 Python 符号）─────────────────────────────────────────────────
 
 
 def test_forwarding_facade_is_gone() -> None:
@@ -49,6 +49,19 @@ def test_store_utc_now_helper_is_gone() -> None:
     assert not hasattr(store, "_utc_now")
 
 
+def test_index_rebuild_entry_is_gone() -> None:
+    """#1496 第 7 步处置：零调用者、运维脚本已不存在。
+
+    `MemoryV2IndexRelay.rebuild_from_authority` 与它的唯一入口
+    `SqliteMemoryV2Store.enqueue_active_index_rebuild` 按 #1538 的 defer 理由移交本票；
+    `scripts/rebuild_memory_v2_index.py` 早已不在树上（ADR-0056 §3.8 登记过该缺口）。
+    """
+    index_module = importlib.import_module("agent_harness.memory.v2.index")
+    assert not hasattr(index_module.MemoryV2IndexRelay, "rebuild_from_authority")
+    store = importlib.import_module("agent_harness.memory.v2.store")
+    assert not hasattr(store.SqliteMemoryV2Store, "enqueue_active_index_rebuild")
+
+
 # ── 保留（有具体合同理由，不是漏删）─────────────────────────────────────────
 
 
@@ -72,12 +85,6 @@ def test_store_utc_now_helper_is_gone() -> None:
             "PendingApprovalQueue",
             "request_for",
             "intentional: 前端审批面板的查询面，票面明示刻意保留",
-        ),
-        (
-            "agent_harness.memory.v2.index",
-            "MemoryV2IndexRelay",
-            "rebuild_from_authority",
-            "defer: memory/index 候选按记忆步骤处置，本票不抢跑",
         ),
     ],
 )

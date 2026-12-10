@@ -160,7 +160,7 @@ async def test_create_retries_through_transient_lock(store: SqliteMemoryV2Store)
                 "delete",
                 "bulk_delete",
                 # #1494：settings / tombstones 已是文件 owner，不再有 SQLite 写事务。
-                "enqueue_active_index_rebuild",
+                # #1496：enqueue_active_index_rebuild（运维重建入口）已删。
                 "acknowledge",
             ),
         ),

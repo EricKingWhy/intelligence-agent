@@ -586,6 +586,9 @@ LangMem / 其他项目的代码，**该票**必须补 license notice——本 AD
 > **保留**：派生索引全损后可显式恢复、恢复只重放 `active` 记录、经 outbox 收敛而不直写 Milvus、
 > 栅栏与锁的运维纪律。**施工归属**：裁决 16 钉死与 C3 删除同批在记忆转向**第 7 步**；本票不
 > 重建该脚本、不删文件。**新结论指向**：ADR-0056 §3.8；施工落点 #1496。
+> **#1496 落定（2026-12-07）**：重建入口（`scripts/rebuild_memory_v2_index.py` /
+> `MemoryV2IndexRelay.rebuild_from_authority` / `SqliteMemoryV2Store.enqueue_active_index_rebuild`）
+> 已删除，不重建。正文（下方英文）为历史快照，当前无运维命令。
 
 
 SQLite remains the sole rebuild source. The operator command `scripts/rebuild_memory_v2_index.py`
