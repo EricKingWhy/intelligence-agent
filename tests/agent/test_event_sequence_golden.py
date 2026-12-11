@@ -73,10 +73,10 @@ local fuse（`#312` 起改走非终态 `run/paused`）/ 同错熔断硬触发（
 `model/completed`）——`tool_ok_with_ledger` 场景单独钉住这个差异。Ledger 必须先
 `await initialize()`（否则写 Ledger 失败、直接走异常臂），故它的 builder 是 async。
 
-**memory 提交也钉**：每个场景都接一个计数替身（`memory_writer=`），断言 `submit`
-的**次数**与**被提交的事件类型序列**。context 臂跳过记忆写入（`runtime.py:736-751`
-在 `_write_memories` 之前 return）是当前事实，不是巧合；只有把替身接上，"0 次"
-才是证据而不是没测。
+**memory 通知也钉**：每个场景都往 runtime 接一个 V2 formation 通知替身
+（`memory_formation=`，见 `runtime._notify_memory_formation`），断言 `notify_run_finished`
+的**次数**、**终态**与**被通知的事件类型序列**。V1 写回钩子已随 #1491 退役；现在唯一的
+记忆入口就是这条 V2 接缝。只有把替身接上，"0 次"才是证据而不是没测。
 
 AC 映射（票面 §二值 AC）：
 
@@ -85,7 +85,7 @@ AC 映射（票面 §二值 AC）：
 - AC2 取消臂丢弃语义显式 → `test_cancel_arm_discards_while_exception_arm_yields`。
 - AC3 tool pair + fallback + checkpoint + 终态顺序全覆盖 → 14 个场景表
   + `test_tool_calls_are_paired_by_id` + `test_terminal_is_unique_and_last`
-  + `test_memory_writeback_submits_the_declared_events`。
+  + `test_memory_formation_receives_the_declared_events`。
 - AC4 变异任一终结臂 → 对应基线变红：红证在 `.workbuddy`（不进仓库）。
 """
 
@@ -111,6 +111,7 @@ from agent_harness.agent.run_budget import (
     REASON_BUDGET_EXHAUSTED,
     TRIGGER_LOCAL_TURNS,
 )
+from agent_harness.agent.types import STATUS_COMPLETED
 from agent_harness.context.compactor import ContextWindowExceededError
 from agent_harness.model.fallback import TwoLevelFallbackPolicy
 from agent_harness.session import (
@@ -275,31 +276,34 @@ class _ExplodingCheckpointPolicy:
         raise OSError("checkpoint 存储不可写")
 
 
-class _CountingMemoryWriter:
-    """memory_writer 替身：只记"提交了几次、提交了哪些类型"，不做任何写入。
+class _MemoryFormationSpy:
+    """V2 记忆形成通知替身：只记"通知了几次、终态、事件类型序列"，不做任何写入。
 
-    `MemoryWriteback.submit` 是同步方法（`memory/writeback.py`），接线点
-    `runtime.py:1316-1326` 按 `self._memory_writer is not None` 判断是否提交——
-    所以替身接上之后的"0 次"才是证据（臂跳过了记忆写入），而不是"没测"。
+    接线点是 `runtime._notify_memory_formation` → `notify_run_finished`（`MemoryFormationNotifier`
+    Protocol）。`self._memory_formation is not None` 才通知——所以替身接上之后的"0 次"
+    才是证据（该臂不通知），而不是"没测"。
     """
 
     def __init__(self) -> None:
-        self.calls: list[tuple[str, ...]] = []
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
 
-    def submit(self, session: Session, events: list[Any]) -> None:
-        self.calls.append(tuple(e.type for e in events))
+    async def notify_run_finished(
+        self, *, session_id: str, run_id: str, terminal_status: str,
+        events: list[Any], protected_fact_token_budget: int | None = None,
+    ) -> None:
+        self.calls.append((terminal_status, tuple(e.type for e in events)))
 
 
 @dataclass
 class _Wiring:
     """场景构造所需的运行期资源（由用例创建，builder 只消费）。
 
-    `tmp_path` 给需要落盘资源的场景（Ledger 的 sqlite 文件）；`memory` 是记忆
-    提交计数替身，**每个场景都接**，这样"提交 0 次"也是被断言过的事实。
+    `tmp_path` 给需要落盘资源的场景（Ledger 的 sqlite 文件）；`memory` 是 V2 记忆
+    形成通知替身，**每个场景都接**，这样"通知 0 次"也是被断言过的事实。
     """
 
     tmp_path: Any
-    memory: _CountingMemoryWriter
+    memory: _MemoryFormationSpy
 
 
 def _registry(tool: Tool | None = None) -> ToolRegistry:
@@ -407,7 +411,7 @@ class Scenario:
     terminal_step_id   = 终态事件的信封 step_id（各臂形状不一致，见文件头）
     turn2              = 在"已跑完一轮"的 session 上再跑一次时，**第二轮新增段**的
                          `(type, step_id)` 全序列；None = 该臂不进信封用例（见下）
-    memory_submits     = memory_writer 收到的每次提交的**事件类型序列**（空 = 从未提交）
+    memory_submits     = 记忆形成通知的 `(terminal_status, 事件类型序列)`；空 = 从未通知
     """
 
     name: str
@@ -421,7 +425,7 @@ class Scenario:
     terminal_step_id: int | None = None
     turn2: tuple[tuple[str, int | None], ...] | None = None
     discarded: tuple[str, ...] = ()
-    memory_submits: tuple[tuple[str, ...], ...] = ()
+    memory_submits: tuple[tuple[str, tuple[str, ...]], ...] = ()
     run_twin: bool = True  # 该场景能否用 run()（ainvoke）跑出同一套 durable 事实
 
 
@@ -448,7 +452,7 @@ async def _ledger_runtime(wiring: _Wiring) -> AgentRuntime:
         model=_two_rounds_model(),
         registry=registry,
         executor=ToolExecutor(registry, operation_ledger=ledger),
-        memory_writer=wiring.memory,
+        memory_formation=wiring.memory,
     )
 
 
@@ -457,7 +461,7 @@ def _scenarios() -> tuple[Scenario, ...]:
         Scenario(
             name="success",
             note="无工具一轮到底",
-            build=lambda w: _runtime(_simple_model(), memory_writer=w.memory),
+            build=lambda w: _runtime(_simple_model(), memory_formation=w.memory),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, TEXT_DELTA,
                      MODEL_REQUEST,
@@ -471,14 +475,14 @@ def _scenarios() -> tuple[Scenario, ...]:
             turn2=((USER_MESSAGE, None), (RUN_STARTED, None),
                    (MODEL_REQUEST_STARTED, 2), (TEXT_DELTA, 2),
                    (MODEL_REQUEST, 2), (MODEL_COMPLETED, 2), (RUN_COMPLETED, None)),
-            memory_submits=((USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED,
-                             MODEL_REQUEST,
-                             MODEL_COMPLETED, RUN_COMPLETED),),
+            memory_submits=((STATUS_COMPLETED, (
+                USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, TEXT_DELTA,
+                MODEL_REQUEST, MODEL_COMPLETED, RUN_COMPLETED)),),
         ),
         Scenario(
             name="tool_ok",
             note="一轮工具（成功）后收尾；无 Ledger 接线 ⇒ model/completed 先于 tool/call",
-            build=lambda w: _runtime(_two_rounds_model(), memory_writer=w.memory),
+            build=lambda w: _runtime(_two_rounds_model(), memory_formation=w.memory),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
                      MODEL_COMPLETED, TOOL_CALL, TOOL_RESULT, MODEL_REQUEST_STARTED,
@@ -497,17 +501,17 @@ def _scenarios() -> tuple[Scenario, ...]:
                    (MODEL_REQUEST_STARTED, 3), (TEXT_DELTA, 3), (MODEL_REQUEST, 3),
                    (MODEL_COMPLETED, 3),
                    (RUN_COMPLETED, None)),
-            memory_submits=((USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED,
-                             MODEL_REQUEST, MODEL_COMPLETED, TOOL_CALL, TOOL_RESULT,
-                             MODEL_REQUEST_STARTED, MODEL_REQUEST, MODEL_COMPLETED,
-                             RUN_COMPLETED),),
+            memory_submits=((STATUS_COMPLETED, (
+                USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
+                MODEL_COMPLETED, TOOL_CALL, TOOL_RESULT, MODEL_REQUEST_STARTED,
+                TEXT_DELTA, MODEL_REQUEST, MODEL_COMPLETED, RUN_COMPLETED)),),
         ),
         Scenario(
             name="tool_error",
             note="一轮工具（ok=False）后收尾：失败只落在 tool/result 载荷里，不改序列",
             build=lambda w: _runtime(_two_rounds_model(),
                                      registry=_registry(_FailingEchoTool()),
-                                     memory_writer=w.memory),
+                                     memory_formation=w.memory),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
                      MODEL_COMPLETED, TOOL_CALL, TOOL_RESULT, MODEL_REQUEST_STARTED,
@@ -526,10 +530,10 @@ def _scenarios() -> tuple[Scenario, ...]:
                    (MODEL_REQUEST_STARTED, 3), (TEXT_DELTA, 3), (MODEL_REQUEST, 3),
                    (MODEL_COMPLETED, 3),
                    (RUN_COMPLETED, None)),
-            memory_submits=((USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED,
-                             MODEL_REQUEST, MODEL_COMPLETED, TOOL_CALL, TOOL_RESULT,
-                             MODEL_REQUEST_STARTED, MODEL_REQUEST, MODEL_COMPLETED,
-                             RUN_COMPLETED),),
+            memory_submits=((STATUS_COMPLETED, (
+                USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
+                MODEL_COMPLETED, TOOL_CALL, TOOL_RESULT, MODEL_REQUEST_STARTED,
+                TEXT_DELTA, MODEL_REQUEST, MODEL_COMPLETED, RUN_COMPLETED)),),
         ),
         Scenario(
             name="tool_ok_with_ledger",
@@ -553,10 +557,10 @@ def _scenarios() -> tuple[Scenario, ...]:
                    (MODEL_REQUEST_STARTED, 3), (TEXT_DELTA, 3), (MODEL_REQUEST, 3),
                    (MODEL_COMPLETED, 3),
                    (RUN_COMPLETED, None)),
-            memory_submits=((USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED,
-                             MODEL_REQUEST, TOOL_CALL, MODEL_COMPLETED, TOOL_RESULT,
-                             MODEL_REQUEST_STARTED, MODEL_REQUEST,
-                             MODEL_COMPLETED, RUN_COMPLETED),),
+            memory_submits=((STATUS_COMPLETED, (
+                USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
+                TOOL_CALL, MODEL_COMPLETED, TOOL_RESULT, MODEL_REQUEST_STARTED,
+                TEXT_DELTA, MODEL_REQUEST, MODEL_COMPLETED, RUN_COMPLETED)),),
         ),
         Scenario(
             name="fallback",
@@ -569,7 +573,7 @@ def _scenarios() -> tuple[Scenario, ...]:
                 fallback_policy=TwoLevelFallbackPolicy(),
                 primary_model_name="primary-model",
                 fallback_model_name="fallback-model",
-                memory_writer=w.memory,
+                memory_formation=w.memory,
             ),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
@@ -586,9 +590,10 @@ def _scenarios() -> tuple[Scenario, ...]:
                    (MODEL_REQUEST_STARTED, 2), (TEXT_DELTA, 2), (MODEL_REQUEST, 2),
                    (MODEL_FALLBACK, 2),
                    (MODEL_COMPLETED, 2), (RUN_COMPLETED, None)),
-            memory_submits=((USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED,
-                             MODEL_REQUEST, MODEL_REQUEST_STARTED, MODEL_REQUEST,
-                             MODEL_FALLBACK, MODEL_COMPLETED, RUN_COMPLETED),),
+            memory_submits=((STATUS_COMPLETED, (
+                USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
+                MODEL_REQUEST_STARTED, TEXT_DELTA, MODEL_REQUEST, MODEL_FALLBACK,
+                MODEL_COMPLETED, RUN_COMPLETED)),),
         ),
         Scenario(
             name="local_fuse_pause",
@@ -600,7 +605,7 @@ def _scenarios() -> tuple[Scenario, ...]:
                  "⇒ closeout_source=deterministic（有界模型调用失败不得反噬暂停）",
             build=lambda w: _runtime(
                 ScriptedModel([_tool_call(i) for i in range(6)]), max_agent_turns=2,
-                memory_writer=w.memory,
+                memory_formation=w.memory,
             ),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
@@ -620,8 +625,8 @@ def _scenarios() -> tuple[Scenario, ...]:
                    (MODEL_REQUEST_STARTED, 3), (MODEL_REQUEST, 3),
                    (MODEL_COMPLETED, 3), (TOOL_CALL, 3), (TOOL_RESULT, 3),
                    (MODEL_REQUEST_STARTED, 3), (MODEL_REQUEST, 3), (RUN_PAUSED, 3)),
-            # 暂停**不是**终态 ⇒ 不触发记忆形成（`memory/v2/eligibility.py` 的白名单里
-            # 没有 paused）；"0 次提交"是事实，不是没测。
+            # 暂停**不是**终态 ⇒ runtime 不调用形成接缝（`memory/v2/eligibility.py` 的
+            # 白名单里没有 paused）；"0 次通知"是事实，不是没测。
             memory_submits=(),
         ),
         Scenario(
@@ -632,7 +637,7 @@ def _scenarios() -> tuple[Scenario, ...]:
                  "不写记忆（paused 不在形成白名单）",
             build=lambda w: _runtime(_simple_model(),
                                      context_builder=_ExplodingContextBuilder(),
-                                     memory_writer=w.memory),
+                                     memory_formation=w.memory),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, RUN_PAUSED),
             emitted=(USER_MESSAGE, RUN_STARTED, RUN_PAUSED),
@@ -645,7 +650,7 @@ def _scenarios() -> tuple[Scenario, ...]:
             name="provider_error",
             note="模型调用抛错：异常臂**允许 yield**，终结帧会进流（与取消臂相反）；"
                  "异常臂也不写记忆",
-            build=lambda w: _runtime(_ExplodingModel(), memory_writer=w.memory),
+            build=lambda w: _runtime(_ExplodingModel(), memory_formation=w.memory),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
                      MODEL_FAILED, RUN_FAILED),
@@ -675,7 +680,7 @@ def _scenarios() -> tuple[Scenario, ...]:
                                AIMessage(content="done")]),
                 registry=_registry(_FailingEchoTool()),
                 failure_guard=RepeatedToolFailureGuard(soft_threshold=1, hard_threshold=1),
-                memory_writer=w.memory,
+                memory_formation=w.memory,
             ),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
@@ -700,8 +705,8 @@ def _scenarios() -> tuple[Scenario, ...]:
                    (MODEL_COMPLETED, 3), (TOOL_CALL, 3), (TOOL_RESULT, 3),
                    (GUARD_STUCK, 3), (MODEL_REQUEST_STARTED, 3),
                    (MODEL_REQUEST, 3), (RUN_PAUSED, 3)),
-            # 暂停**不是**终态 ⇒ 不触发记忆形成（`memory/v2/eligibility.py` 的白名单里
-            # 没有 paused）；"0 次提交"是事实，不是没测。
+            # 暂停**不是**终态 ⇒ runtime 不调用形成接缝（`memory/v2/eligibility.py` 的
+            # 白名单里没有 paused）；"0 次通知"是事实，不是没测。
             memory_submits=(),
         ),
         Scenario(
@@ -709,7 +714,7 @@ def _scenarios() -> tuple[Scenario, ...]:
             note="checkpoint 落盘失败不毒化：序列必须与 success 逐条相同",
             build=lambda w: _runtime(_simple_model(),
                                      checkpoint_policy=_ExplodingCheckpointPolicy(),
-                                     memory_writer=w.memory),
+                                     memory_formation=w.memory),
             drive=_drive_full,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, TEXT_DELTA,
                      MODEL_REQUEST,
@@ -723,14 +728,14 @@ def _scenarios() -> tuple[Scenario, ...]:
             turn2=((USER_MESSAGE, None), (RUN_STARTED, None),
                    (MODEL_REQUEST_STARTED, 2), (TEXT_DELTA, 2),
                    (MODEL_REQUEST, 2), (MODEL_COMPLETED, 2), (RUN_COMPLETED, None)),
-            memory_submits=((USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED,
-                             MODEL_REQUEST,
-                             MODEL_COMPLETED, RUN_COMPLETED),),
+            memory_submits=((STATUS_COMPLETED, (
+                USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, TEXT_DELTA,
+                MODEL_REQUEST, MODEL_COMPLETED, RUN_COMPLETED)),),
         ),
         Scenario(
             name="generator_exit_pre_run",
             note="run/started 之前就关闭：run 未开始 → 不补终结，历史保持原样",
-            build=lambda w: _runtime(_simple_model(), memory_writer=w.memory),
+            build=lambda w: _runtime(_simple_model(), memory_formation=w.memory),
             drive=_close_after(1),
             durable=(USER_MESSAGE,),
             emitted=(USER_MESSAGE,),
@@ -742,7 +747,7 @@ def _scenarios() -> tuple[Scenario, ...]:
         Scenario(
             name="generator_exit_post_run",
             note="run/started 之后关闭：取消臂补终结但**不 yield**（丢弃段 = 终态）",
-            build=lambda w: _runtime(_simple_model(), memory_writer=w.memory),
+            build=lambda w: _runtime(_simple_model(), memory_formation=w.memory),
             drive=_close_after(2),
             durable=(USER_MESSAGE, RUN_STARTED, RUN_FAILED),
             emitted=(USER_MESSAGE, RUN_STARTED),
@@ -756,7 +761,7 @@ def _scenarios() -> tuple[Scenario, ...]:
         Scenario(
             name="cancel_while_blocked",
             note="模型在途被取消：开始帧先出流，失败结算与终态不再 yield",
-            build=lambda w: _runtime(_BlockingModel(), memory_writer=w.memory),
+            build=lambda w: _runtime(_BlockingModel(), memory_formation=w.memory),
             drive=_cancel_while_blocked,
             durable=(USER_MESSAGE, RUN_STARTED, MODEL_REQUEST_STARTED, MODEL_REQUEST,
                      MODEL_FAILED, RUN_FAILED),
@@ -775,7 +780,7 @@ def _scenarios() -> tuple[Scenario, ...]:
             note="从未 __anext__ 就关闭：生成器体一次没跑，零事件。"
                  "**唯一不进信封用例的臂**（`turn2` 留空）：生成器体没跑就没有任何 "
                  "append ⇒ 第二轮的 `(type, step_id)` 段必然是空的，空集比空集零区分力",
-            build=lambda w: _runtime(_simple_model(), memory_writer=w.memory),
+            build=lambda w: _runtime(_simple_model(), memory_formation=w.memory),
             drive=_close_unstarted,
             durable=(),
             emitted=(),
@@ -845,15 +850,15 @@ def _persisted(session: Session) -> list[Any]:
 
 
 def _wiring(tmp_path: Any) -> _Wiring:
-    return _Wiring(tmp_path=tmp_path, memory=_CountingMemoryWriter())
+    return _Wiring(tmp_path=tmp_path, memory=_MemoryFormationSpy())
 
 
 async def _run(
-    name: str, tmp_path: Any, *, memory: _CountingMemoryWriter | None = None,
+    name: str, tmp_path: Any, *, memory: _MemoryFormationSpy | None = None,
 ) -> tuple[Scenario, list[AgentEvent], Session]:
     scenario = GOLDENS[name]
     session = make_session(tmp_path)
-    wiring = _Wiring(tmp_path=tmp_path, memory=memory or _CountingMemoryWriter())
+    wiring = _Wiring(tmp_path=tmp_path, memory=memory or _MemoryFormationSpy())
     emitted = await scenario.drive(await _build(scenario, wiring), session)
     return scenario, emitted, session
 
@@ -1317,21 +1322,26 @@ async def test_run_and_run_stream_agree_on_durable_facts(name: str, tmp_path: An
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", SCENARIO_IDS)
-async def test_memory_writeback_submits_the_declared_events(name: str, tmp_path: Any) -> None:
-    """memory_writer 收到的每次提交，其事件类型序列必须与基线相等。
+async def test_memory_formation_receives_the_declared_events(name: str, tmp_path: Any) -> None:
+    """V2 形成接缝收到的每次通知：终态 + 事件类型序列必须与基线相等。
 
-    每个场景都接了计数替身，所以"空元组"是"该臂跳过了记忆写入"的证据，而不是
-    "没测"。context 臂（在 `_write_memories` 之前 return）与取消/异常臂正是后者。
+    每个场景都接了通知替身，所以"空元组"是"该臂不通知记忆形成"的证据，而不是
+    "没测"。暂停 / 取消 / 异常臂正是后者（`_notify_memory_formation` 只在完成臂与
+    `_terminal_failed_run` 被调用）。
+
+    合帧族（`text/delta`）按 `_collapse` 口径比较：它的条数由合帧窗口决定，不是稳定事实。
+    **隐私过滤不在这一层**：V1 的排除清单已随 #1491 退役；V2 侧由
+    `memory/v2/projection.py` 的允许清单把关，判别力钉在
+    `tests/agent/test_reasoning_stream.py::TestMemoryFormationPrivacy`。
     """
     scenario = GOLDENS[name]
-    memory = _CountingMemoryWriter()
+    memory = _MemoryFormationSpy()
     await _run(name, tmp_path, memory=memory)
-    assert tuple(memory.calls) == scenario.memory_submits, \
-        f"{scenario.name}：记忆提交的次数/内容偏离基线（实际 {len(memory.calls)} 次）"
-    # 提交的事件里不得含增量与思考（ADR-0016 / 02 §15：CoT 与合帧增量不进记忆，
-    # 否则抽取器的 50 条窗口被重复内容挤占）
-    for call in memory.calls:
-        assert not [t for t in call if t in STREAM_FACT_TYPES]
+    actual = tuple(
+        (status, _collapse(list(types))) for status, types in memory.calls
+    )
+    assert actual == scenario.memory_submits, \
+        f"{scenario.name}：记忆形成通知的次数/终态/内容偏离基线（实际 {actual!r}）"
 
 
 # ---------------------------------------------------------------------------

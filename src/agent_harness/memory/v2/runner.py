@@ -41,8 +41,9 @@ ticket 同时要求两件看起来互相拉扯的事：
 
 # 投影是允许清单，所以这里**不再抄一份排除清单**
 
-`agent/runtime.py` 的 V1 路径用一份 `_MEMORY_EXCLUDED_EVENT_TYPES`（reasoning/*、流式
-delta）过滤事件。V2 侧不需要第二份：`projection` 只读四类事件
+`agent/runtime.py` 的 V1 路径曾用一份事件类型排除清单（reasoning/*、流式
+delta）过滤事件；V1 写回钩子已随 #1491 退役，那份清单随之消失。V2 侧本来就不需要
+第二份排除清单：`projection` 只读四类事件
 （`user/message` / `model/completed` / `tool/call` / `tool/result`），是一张**允许清单**。
 允许清单比拒绝清单严——新增长出的事件类型默认进不了投影。再抄一份拒绝清单只会多一处
 需要跟着事件词表更新的地方，而漏更新的那一次是静默的。
@@ -304,8 +305,8 @@ def run_slice_bounds(
 
     以本 run **首个**带 `run_id` 的事件为锚，向前吞掉**紧邻的那一条** `user/message`
     （那一轮的用户输入就在 `begin_run` 之前一行），向后取本 run 的**最后一个**事件。
-    得到的区间与 V1 的 `_write_memories(session, arms.memory_event_start)` 语义对齐——
-    那边的起点正是 `session.mark()`，即那条 user 消息**之前**。
+    得到的区间与已退役的 V1 写回语义对齐：那边的起点是 `session.mark()`，即那条
+    user 消息**之前**。
 
     刻意取**连续区间**而不是"筛出所有带该 run_id 的事件"：会话逐轮串行，所以区间内的事件
     按定义都属于这一轮；而过滤器会把这一轮里其它 `run_id` 为 `None` 的事件重新丢掉——
@@ -467,7 +468,7 @@ class MemoryJobRunner:
         调用方**不该**据此推断"记忆已形成"——形成在后台，与本函数返回无关（AC10）。
 
         身份在这里取（不是在后台任务里）：`asyncio.create_task` 快照的是**此刻**的上下文，
-        而请求中间件会在 run 收尾后重置它。V1 的 `MemoryWriteback.submit` 踩过同一条。
+        而请求中间件会在 run 收尾后重置它（已退役的 V1 写回也踩过同一条）。
         """
         if self._closed:
             logger.warning("Memory V2 runner is closed; dropping run %s", run_id)

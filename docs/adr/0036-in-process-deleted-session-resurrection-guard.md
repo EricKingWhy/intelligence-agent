@@ -18,7 +18,7 @@ ADR-0026（记忆硬删 + outbox）、ADR-0004（不做自动清理）
 
 ### 2. 根因：旁路写者在 ADR-0029 五道守卫的视野之外
 
-`MemoryWriteback` 是 run 收尾后 **fire-and-forget** 的写者（`memory/writeback.py`）。
+`MemoryWriteback` 曾是 run 收尾后 **fire-and-forget** 的写者（`memory/writeback.py`，已随 #1491 退役删除）。
 它完成时调 `session.append(...)`；若抽取超时，降级路径会写一条 `memory/degraded`。
 它持有自己的 `Session` 对象，**与 ADR-0029 D4 的五道守卫无关**——守卫
 「在途 run」读的是 `RunManager.is_busy()`，而写回任务不是 run。
@@ -43,7 +43,7 @@ ADR-0026（记忆硬删 + outbox）、ADR-0004（不做自动清理）
 `append_event` 在临界区内先查它。
 
 抛异常而不是静默丢：**拒写是事实**，写者本就带着自己的降级兜底
-（`MemoryWriteback` 的 `try/except` 会把 `SessionNotFound` 记成一次降级），
+（当时的 `MemoryWriteback` 的 `try/except` 会把 `SessionNotFound` 记成一次降级），
 静默丢反而让写者以为事实已落盘。
 
 ### D2：删除与追加**共用一把会话写锁**
@@ -91,7 +91,7 @@ ADR-0029 D1 逐字写着「没有回收站、没有 undo、**没有 tombstone**�
 - **持久化墓碑 / 回收站 / undo / 恢复入口**（ADR-0029 D1 明确反对的东西；本 ADR 不引入）。
 - 跨进程护栏（需文件锁，另开票，且要与 seq 单调性的跨进程问题一起解决）。
 - 级联删除 Memory / Artifact（ADR-0029 D6 的既有非目标）。
-- 在 `MemoryWriteback` 里单独加过滤：其它旁路写者也要各自加一遍，而
+- 在 `MemoryWriteback`（已退役）里单独加过滤：其它旁路写者也要各自加一遍，而
   `append_event` 是**唯一的日志落笔点**，护栏放这里天然收口。
 
 ## Alternatives considered
@@ -99,7 +99,7 @@ ADR-0029 D1 逐字写着「没有回收站、没有 undo、**没有 tombstone**�
 | 方案 | 为什么没选 |
 | --- | --- |
 | **持久墓碑行** | 正是 ADR-0029 D1 否决的"已删但还在"半状态；审计需求已由 `session_delete` 结构化日志满足（ADR-0029 D7）。 |
-| **只在 `MemoryWriteback` 里过滤** | 治标：任何未来的旁路写者都要重新踩一次；`append_event` 是唯一落笔点，护栏放那里才收口。 |
+| **只在 `MemoryWriteback`（已退役）里过滤** | 治标：任何未来的旁路写者都要重新踩一次；`append_event` 是唯一落笔点，护栏放那里才收口。 |
 | **在 service 层给五道守卫加一条** | 守卫读 `RunManager` 状态，与 fire-and-forget 写回任务无关；扩守卫要重新定义"在途"，范围更大。 |
 | **把 `mkdir` 留在 `append_event` 锁外** | 迟到写者能在 `rmtree` 与登记之间重建目录（Context §3）。 |
 | **登记后即清除集合** | 那就等于没有护栏：迟到写者随后一次 `append_event` 就把会话写回来。 |

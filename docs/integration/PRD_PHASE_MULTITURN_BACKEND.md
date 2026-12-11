@@ -210,8 +210,8 @@
 
 **要做什么：**
 1. 验证 session 绑定 MemoryNamespace（已有 `ca6fe88` commit）在多轮续聊后 namespace 内有足够内容
-2. 验证 MemoryWriteback 从 outbox 异步提取记忆条目
-3. 验证后续 session 中 MemoryContextProvider 召回注入（或 graceful degrade 验证）
+2. 验证 MemoryWriteback（V1，已随 #1491 退役；现行实现为 V2 formation）从 outbox 异步提取记忆条目
+3. 验证后续 session 中 MemoryContextProvider（V1，亦已退役；现行实现为 `memory/v2/recall.py`）召回注入（或 graceful degrade 验证）
 4. 验证 Milvus/embedding 不可用时 runtime 不崩（#21）
 
 ### 5.3 C. DoD 全量回归（PRD §10 十一条）
@@ -233,7 +233,7 @@
 - [ ] Langfuse 多轮 trace 按 session_id 串联可见 + turn_index
 - [ ] 压缩子 span `compaction` 可见
 - [ ] LangMem 异步提取在多轮对话后产生记忆条目
-- [ ] MemoryContextProvider 召回注入（或 graceful degrade 验证通过）
+- [ ] MemoryContextProvider 召回注入（或 graceful degrade 验证通过；V1 已随 #1491 退役，现行 V2）
 - [ ] Milvus 不可用时 runtime 不崩
 - [ ] PRD §10 全部 11 条 DoD 验证通过
 - [ ] 全量 regression green

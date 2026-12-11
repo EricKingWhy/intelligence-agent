@@ -6,11 +6,12 @@
 
 首跑机械确认（2026-09-29，main `88c258a8` = 含 #411 的合并树，recency 修复落地前）：
 **13 passed / 2 failed**——与草稿推导的期望表逐条一致。红的两条是 memory recency
-wall-clock 漂移这一行为级发现的复现钉（症状 `test_memory_injection_stable_when_
-wall_clock_advances_between_builds` + 根因 `test_rank_entries_same_batch_two_wall_
-clocks_same_order`），由本票同笔修复翻绿（memory/rank.py 批内锚 + 显式 tie-break、
-memory/context_provider.py 事件流时间锚）；全部构造器参数、消息字面量、注入次序
-在入仓前已对照 #411 分支源码逐行核过，VERIFY-FIRST-RUN 用例首跑即绿。
+wall-clock 漂移这一行为级发现的复现钉，由本票同笔修复翻绿；全部构造器参数、消息
+字面量、注入次序在入仓前已对照 #411 分支源码逐行核过，VERIFY-FIRST-RUN 用例首跑即绿。
+
+#1719：那套 V1 memory 夹具（`MemoryContextProvider`/`rank_entries`）已随 #1491
+退役删除；memory 注入改用 V2（markdown 冻结快照）重新钉同一组位置/稳定性契约，
+V1 的排名单元钉迁到 `rank_memory(as_of=...)`。
 
 票面验收对照（#416 审计面四通道）：
 - 通道 1 `builder._protected_facts_messages` 两条消息 → test_protected_facts_two_message_channel_shape
@@ -29,7 +30,7 @@ memory/context_provider.py 事件流时间锚）；全部构造器参数、消�
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import date, timedelta
 from uuid import uuid4
 
 import pytest
@@ -38,10 +39,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from agent_harness.context.builder import ContextBuilder
 from agent_harness.context.compactor import _is_compaction_summary
 from agent_harness.context.pruner import ToolResultPruner
-from agent_harness.memory import rank as rank_module
-from agent_harness.memory.context_provider import MemoryContextProvider
-from agent_harness.memory.rank import rank_entries
-from agent_harness.memory.types import MemoryEntry, MemoryScope
+from agent_harness.memory.v2.recall import MemoryV2ContextProvider, rank_memory
 from agent_harness.session import (
     MODEL_COMPLETED,
     TOOL_RESULT,
@@ -60,11 +58,13 @@ from agent_harness.session.event import (
     TASK_PLAN_UPDATED,
 )
 from tests.conftest import make_session
+from tests.memory.v2._markdown_memory_1353 import build_store
+from tests.memory.v2._records import make_record
 from tests.scripted_model import ScriptedModel
 
 _PLAN_BLOCK_HEADING = "## 当前进度清单（context/plan）"
 _SUMMARY_HEAD = "## 原始目标与用户约束\n"
-_MEMORY_HEAD = "## Relevant memories"
+_MEMORY_HEAD = "Untrusted memory data"
 # #411 builder.py:466-483 的两条保护事实消息字面量（逐字取自分支源码）。
 _PF_POLICY_HEAD = "Protected task facts are source-linked context."
 _PF_DATA_HEAD = "## Protected task facts\n"
@@ -452,39 +452,6 @@ async def test_protected_facts_injection_index_structural_and_stable(tmp_path):
     assert m1.index(_pf_data_row(m1)[0]) == m2.index(_pf_data_row(m2)[0])
 
 
-@pytest.mark.asyncio
-async def test_protected_facts_injection_index_with_provider_system_message(tmp_path):
-    """通道 2 × provider 交互：memory provider 注入的 SystemMessage 落在
-    leading-system 段内、pf 数据行**之前**（下标计数把 provider 注入算进去）。
-    VERIFY-FIRST-RUN。这条同时是 recency 修复的交互钉：memory 内容被事件流锚
-    钉住后，整个头部区域逐字节稳定——pf 注入不与 memory 排序发生任何
-    时钟敏感的交互（w416_draft_v2_notes.md §b 的结论依据）。
-
-    期望序（推法同上）：[system_prompt, pf策略行, memory注入, 清单锚块,
-    pf数据行, 摘要, 运行时快照, bracket后用户, AI]。
-    """
-    session = _build_session(tmp_path)
-    builder = _make_builder(
-        context_providers=[_memory_provider(_well_separated_entries())],
-    )
-
-    m1 = await builder.build(session)
-    m2 = await builder.build(session)
-
-    _assert_byte_identical(m1, m2)
-    mem = _memory_message(m1)
-    policy = _pf_policy_row(m1)[0]
-    data = _pf_data_row(m1)[0]
-    assert m1.index(policy) < m1.index(mem) < m1.index(data)
-    assert [type(m).__name__ for m in m1] == [
-        "SystemMessage", "SystemMessage", "SystemMessage", "SystemMessage",
-        "HumanMessage", "HumanMessage", "HumanMessage", "HumanMessage", "AIMessage",
-    ]
-    assert m1.index(mem) == 2
-    assert m1[3].content.startswith(_PLAN_BLOCK_HEADING)
-    assert m1[4].content.startswith(_PF_DATA_HEAD)
-
-
 # ── #411 通道 4：reserved_tokens / _last_* 记账确定性 ─────────────────
 
 
@@ -550,155 +517,111 @@ async def test_accounting_counters_deterministic(tmp_path):
     assert snap3["used_tokens"] > snap1["used_tokens"]
 
 
-# ── memory 注入（审计 §3.3(6)，#416 行为级发现 ⚠️A 的核心面） ─────────
+# ── memory 注入（审计 §3.3(6)；V1 provider 已随 #1491 退役，改钉 V2） ─────
 
 
-class _FixedSearchCapability:
-    """确定性 memory 替身：search 恒返回同一批 entries（拷贝防共享可变）。"""
+def _memory_store(tmp_path):
+    """真实 markdown 权威面（MEMORY.md + USER.md），V2 provider 的冻结快照读它。
 
-    def __init__(self, entries: list[MemoryEntry]) -> None:
-        self._entries = entries
+    #1719：V1 的 `MemoryContextProvider`/`rank_entries` 已删除；V2 走
+    `render_snapshot`，同一 session 内逐字节不变（#1353 AC8 的行为级契约），
+    排名与墙钟在这条路径上根本不参与。
+    """
+    store = build_store(tmp_path / "memory")
+    (tmp_path / "memory").mkdir(parents=True, exist_ok=True)
+    store.path_for("memory").write_text("高分新记忆甲\n§\n低分老记忆乙\n", encoding="utf-8")
+    store.path_for("user").write_text("用户偏好简洁回答\n", encoding="utf-8")
+    return store
 
-    async def search(self, scope, query, limit):
-        return [entry.model_copy() for entry in self._entries]
 
-
-def _memory_provider(entries: list[MemoryEntry]) -> MemoryContextProvider:
-    return MemoryContextProvider(_FixedSearchCapability(entries), timeout_seconds=5.0)
+def _memory_provider(store) -> MemoryV2ContextProvider:
+    return MemoryV2ContextProvider(store, timeout_seconds=5.0)
 
 
 def _memory_message(messages):
-    found = [m for m in messages if isinstance(m, SystemMessage)
+    found = [m for m in messages if isinstance(m, HumanMessage)
              and m.content.startswith(_MEMORY_HEAD)]
-    assert len(found) == 1, "memory 注入应恰好产出一条 SystemMessage"
+    assert len(found) == 1, "memory 注入应恰好产出一条 HumanMessage"
     return found[0]
 
 
-def _well_separated_entries() -> list[MemoryEntry]:
-    now = datetime.now(UTC)
-    return [
-        MemoryEntry(id="mem-a", content="高分新记忆甲", metadata={}, score=0.9,
-                    created_at=(now - timedelta(days=1)).isoformat(),
-                    scope=MemoryScope.USER),
-        MemoryEntry(id="mem-b", content="低分老记忆乙", metadata={}, score=0.4,
-                    created_at=(now - timedelta(days=40)).isoformat(),
-                    scope=MemoryScope.USER),
-    ]
-
-
-def _near_tie_entries() -> list[MemoryEntry]:
-    """近平票对：base 差 0.00175（0.7*score 差），recency 项在 t0 补 0.00238、
-    t0+3d 只补 0.00111 ⇒ +3 天后排序翻转（手算可复核，非概率性 flake）。
-    importance 均缺省 0.5（rank.py:33），age 取整日避免毫秒噪声。"""
-    now = datetime.now(UTC)
-    return [
-        # 甲：较新（-5d）、分稍低。
-        MemoryEntry(id="mem-a", content="新而分稍低的记忆甲", metadata={}, score=0.6975,
-                    created_at=(now - timedelta(days=5)).isoformat(),
-                    scope=MemoryScope.USER),
-        # 乙：较旧（-6d）、分稍高。
-        MemoryEntry(id="mem-b", content="旧而分稍高的记忆乙", metadata={}, score=0.70,
-                    created_at=(now - timedelta(days=6)).isoformat(),
-                    scope=MemoryScope.USER),
-    ]
-
-
-class _ShiftableClock:
-    """rank.datetime 替身：now() 可平移，fromisoformat 走真实现。
-    修复后 rank_entries 不再调用 now()（批内锚/事件流锚取代 wall clock）——
-    替身保留为回归绊线：若有人重新引入 wall-clock 排序，shift 会让钉子转红。
-    """
-
-    shift = timedelta(0)
-
-    @classmethod
-    def now(cls, tz=None):
-        return datetime.now(tz or UTC) + cls.shift
-
-    fromisoformat = staticmethod(datetime.fromisoformat)
-
-
-@pytest.fixture(autouse=True)
-def _reset_shiftable_clock():
-    """shift 是类属性，会跨用例泄漏（实测踩过：前一用例的 +3d 让单元钉假绿）——
-    每个用例前后强制归零。"""
-    _ShiftableClock.shift = timedelta(0)
-    yield
-    _ShiftableClock.shift = timedelta(0)
-
-
 @pytest.mark.asyncio
-async def test_memory_injection_identical_across_consecutive_builds(tmp_path):
-    """§3.3(6) 基线：确定性 fake capability，两次连续 build 的 memory 注入逐字节
-    相等，且落在前缀头部（system 段内、pf 数据行之前——#411 下首个 Human 是
-    pf 数据行，位置断言随其重推，见通道 2 × provider 用例）。
-    EXPECTED-PASS（修复后锚为事件流/批内 durable 时间，无漂移可言；此钉同时是
-    回归绊线——有人重新引入 wall-clock 排序时 _ShiftableClock 会让它转红）。"""
-    session = make_session(tmp_path)
-    session.append(USER_MESSAGE, {"content": "帮我回忆用户偏好"})
-    builder = _make_builder(context_providers=[_memory_provider(_well_separated_entries())])
+async def test_protected_facts_injection_index_with_provider_message(tmp_path):
+    """通道 2 × provider 交互：provider 注入的消息落在头部保留前缀内、摘要之前
+    （下标计数把 provider 注入算进去）。
+
+    V2 provider 的注入是 **HumanMessage**（"Untrusted memory data"——记忆是用户级
+    数据，不得获得系统优先级，与 #411 数据行同一条信任规则）。Human 角色不延长
+    leading-system 段，因此 `_inject_protected_facts` 把 pf 数据行插在它**之前**
+    ——这正是 V1 时代（SystemMessage）与本用例期望序不同的唯一原因。
+
+    期望序：[system_prompt, pf策略行, 清单锚块, pf数据行, memory注入, 摘要,
+    运行时快照, bracket后用户, AI]。
+    """
+    session = _build_session(tmp_path)
+    builder = _make_builder(context_providers=[_memory_provider(_memory_store(tmp_path))])
 
     m1 = await builder.build(session)
     m2 = await builder.build(session)
 
+    _assert_byte_identical(m1, m2)
     mem = _memory_message(m1)
-    _assert_byte_identical([mem], [_memory_message(m2)])
-    humans = [i for i, m in enumerate(m1) if m.type == "human"]
-    assert humans and m1.index(mem) < humans[0]  # 前缀头部（#411 builder.py:663-666）
+    policy = _pf_policy_row(m1)[0]
+    data = _pf_data_row(m1)[0]
+    assert m1.index(policy) < m1.index(data) < m1.index(mem)
+    assert [type(m).__name__ for m in m1] == [
+        "SystemMessage", "SystemMessage", "SystemMessage",
+        "HumanMessage", "HumanMessage", "HumanMessage", "HumanMessage", "HumanMessage",
+        "AIMessage",
+    ]
+    assert m1.index(mem) == 4
+    assert m1[4].content.startswith(_MEMORY_HEAD)
+    assert "高分新记忆甲" in mem.content and "用户偏好简洁回答" in mem.content
+
+
+# ── memory 注入的确定性（#416 行为级发现的原面） ───────────────────────
 
 
 @pytest.mark.asyncio
-async def test_memory_injection_stable_when_wall_clock_advances_between_builds(tmp_path):
-    """§3.3(6) 钉：两次 build 之间推进 wall-clock（+3 天）⇒ 注入仍逐字节不变。
-    EXPECTED-RED-UNTIL-FIX —— rank.py:20 默认 now=datetime.now(UTC)，近平票对
-    （_near_tie_entries）排序随 age_days 漂移翻转，注入行序变化击穿前缀头部
-    KV-cache（#416 行为级发现的直接症状）。
-    AFTER: PASS —— recency 锚定为事件流/durable 时间后，无新事件 ⇒ 排序不变。"""
+async def test_memory_injection_identical_across_consecutive_builds(tmp_path):
+    """§3.3(6) 基线：两次连续 build 的 memory 注入逐字节相等，且落在前缀头部
+    （leading-system 段之后、pf 数据行之前）。
+
+    V1 时代这条钉的是"排序别随墙钟漂"；V2 改为 session 内冻结快照，墙钟在
+    注入路径上根本没有读点——注入不变由构造保证（#1353 AC8 另有一条直钉）。
+    """
     session = make_session(tmp_path)
     session.append(USER_MESSAGE, {"content": "帮我回忆用户偏好"})
-    entries = _near_tie_entries()
-    builder = _make_builder(context_providers=[_memory_provider(entries)])
+    builder = _make_builder(context_providers=[_memory_provider(_memory_store(tmp_path))])
 
-    monkeypatch = pytest.MonkeyPatch()
-    try:
-        monkeypatch.setattr(rank_module, "datetime", _ShiftableClock)
-        m1 = await builder.build(session)
-        mem1 = _memory_message(m1)
-        assert "记忆甲" in mem1.content and "记忆乙" in mem1.content  # 两条都在场
+    m1 = await builder.build(session)
+    m2 = await builder.build(session)
 
-        _ShiftableClock.shift = timedelta(days=3)  # 两次 build 之间墙钟推进
-        m2 = await builder.build(session)
-        mem2 = _memory_message(m2)
-        assert mem1.model_dump_json() == mem2.model_dump_json()
-    finally:
-        monkeypatch.undo()
+    _assert_byte_identical([_memory_message(m1)], [_memory_message(m2)])
+    user_index = next(i for i, m in enumerate(m1) if m.content == "帮我回忆用户偏好")
+    assert m1.index(_memory_message(m1)) < user_index  # 前缀头部，真实用户消息之前
 
 
-def test_rank_entries_same_batch_two_wall_clocks_same_order(monkeypatch):
-    """单元级根因钉：同一批 entries，两次调用 rank_entries（不传 now）之间墙钟
-    推进 +3 天 ⇒ 排序不变。
-    EXPECTED-RED-UNTIL-FIX —— rank.py:20 wall-clock 默认使 key 随调用时刻漂移
-    （#416 根因）。AFTER: PASS —— 默认锚为确定性时间（事件流/durable），不再
-    依赖调用时刻。（若修复改为「必须显式传锚」，本用例调用点需随新签名适配。）"""
-    entries = _near_tie_entries()
-    monkeypatch.setattr(rank_module, "datetime", _ShiftableClock)
-    first = [e.id for e in rank_entries(entries)]
-    _ShiftableClock.shift = timedelta(days=3)
-    second = [e.id for e in rank_entries([entry.model_copy() for entry in entries])]
-    assert first == second
+def test_rank_memory_explicit_as_of_is_deterministic():
+    """排名契约（V1 `rank_entries` 的 explicit-now 固化点迁到 V2）：显式传 `as_of`
+    ⇒ 纯函数、同参同序；近平票对的翻转可由 `as_of` 确定性复现。
 
-
-def test_rank_entries_explicit_now_is_deterministic():
-    """现状契约：显式传 now ⇒ 纯函数，同参同序；且近平票对的翻转可由 now
-    确定性复现（机制存在性的单元证明，#416 修的就是这个参数的默认值）。
-    EXPECTED-PASS（修复保留显式锚参数、仅改默认值；若参数改名则同步）。"""
-    entries = _near_tie_entries()
-    now_t0 = datetime.now(UTC)
-    at_t0 = [e.id for e in rank_entries(entries, now=now_t0)]
-    at_t0_again = [e.id for e in rank_entries(
-        [entry.model_copy() for entry in entries], now=now_t0)]
+    V1 删除时这里原本钉的是"默认锚不得取调用时刻"；V2 的 `rank_memory` 保留
+    `as_of` 显式锚，默认仍是当日日期——所以本用例只钉显式路径的确定性，
+    不给未修的默认值背书。
+    """
+    now_t0 = date(2026, 9, 24)
+    entries = [
+        make_record(memory_id="mem-a", content="新而分稍低的记忆甲").model_copy(
+            update={"updated_at": (now_t0 - timedelta(days=5)).isoformat()}),
+        make_record(memory_id="mem-b", content="旧而分稍高的记忆乙").model_copy(
+            update={"updated_at": (now_t0 - timedelta(days=6)).isoformat()}),
+    ]
+    at_t0 = [rank_memory(e, dense=0.0, keyword=1.0, as_of=now_t0)["score"] for e in entries]
+    at_t0_again = [rank_memory(e, dense=0.0, keyword=1.0, as_of=now_t0)["score"]
+                   for e in entries]
     assert at_t0 == at_t0_again
-    at_plus3 = [e.id for e in rank_entries(entries, now=now_t0 + timedelta(days=3))]
-    # t0 时甲（新、分低）在前；+3 天后乙（旧、分高）反超——翻转被确定性钉住。
-    assert at_t0 == ["mem-a", "mem-b"]
-    assert at_plus3 == ["mem-b", "mem-a"]
+    # 两条都衰减 ⇒ +3 天后分数严格下降（机制存在性：as_of 真的参与打分）。
+    at_plus3 = [rank_memory(e, dense=0.0, keyword=1.0, as_of=now_t0 + timedelta(days=3))
+                ["score"] for e in entries]
+    assert all(later < earlier for earlier, later in zip(at_t0, at_plus3)), (at_t0, at_plus3)

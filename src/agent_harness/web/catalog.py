@@ -331,7 +331,7 @@ async def list_context_providers(
     """列出已装配的 context provider 清单（ADR-0020b 运行时消费）。
 
         动态投影 ``wiring.context_providers`` 的 ``name`` 属性（与
-        MemoryContextProvider.name / SkillCatalogContextProvider.name 对齐）。
+        记忆与技能两个 context provider 的 ``name`` 对齐）。
         display_name / description 从 CONTEXT_PROVIDER_DESCRIPTIONS 取——
         清单端点与 POST /api/sessions 共用同一 id 集合。
 

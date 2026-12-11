@@ -4,7 +4,7 @@
 - **Date**: 2026-09-26
 - **Deciders**: 用户（批准 Memory V2 独占运行时与限定范围的 clean-slate reset）+ 本 Agent（机制设计）
 - **Related**: Issue #303 / MEM-V2-7；ADR-0024、ADR-0031、ADR-0042；`docs/tickets/mem-v2-7-clean-slate-cutover.md`
-- **Supersedes**: ADR-0042 D10 的 V1/V2 共存状态、D11 中“不 cutover / 不启用 V2 formation”的非目标，以及 D12 中“cutover 归 #303”的待办状态；ADR-0031 #300 addendum 中“V1 store/fallback 尚未退役”的状态；ADR-0024 对生产应用仍装配 V1 `MemoryComponents` 的假设。V1 provider 类型与独立库 API 保留为未接线的兼容代码。
+- **Supersedes**: ADR-0042 D10 的 V1/V2 共存状态、D11 中“不 cutover / 不启用 V2 formation”的非目标，以及 D12 中“cutover 归 #303”的待办状态；ADR-0031 #300 addendum 中“V1 store/fallback 尚未退役”的状态；ADR-0024 对生产应用仍装配 V1 `MemoryComponents` 的假设。V1 provider 类型与独立库 API 已随 #1491 退役（源码删除，不再可达）。
 
 **当前适用关系（2026-10-22，Issue #1490 / ADR-0056）**：
 
@@ -38,7 +38,7 @@ MEM-V2-1 到 MEM-V2-6 已交付 V2 生命周期、持久化、形成、召回与
 
 - Runtime assembly 不再注入 V1 `memory_writer`；生产 capability wiring 不装配 V1 `MemoryComponents`、V1 recall context、V1 memory tools 或 V1 API fallback。
 - 自动形成、recall/context、显式工具与治理 API 使用同一个 V2 service；SQLite 是唯一记录权威，Milvus 是 V2 派生索引。
-- V1 存储、provider factory 和类型仍可被独立兼容代码导入，但应用 assembly 不再能到达它们。V2 故障按 optional capability 的既有降级语义处理，不回退到 V1。
+- V1 存储、provider factory 和类型已随 #1491 退役（源码删除，不再可达）。V2 故障按 optional capability 的既有降级语义处理，不回退到 V1。
 
 ### D2 — 删除 allowlist 固定为 Memory 专属对象
 

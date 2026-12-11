@@ -23,7 +23,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agent_harness.identity import IdentityContext
-from agent_harness.memory.fake_record_store import FakeMemoryRecordStore
 from agent_harness.memory.types import MemoryEntry, MemoryScope
 from agent_harness.session.context import current_session_var, run_context_var
 from agent_harness.session.event import SKILL_REGISTERED, SKILL_REMOVED, SKILL_UPDATED
@@ -70,6 +69,27 @@ def _success_events() -> list:
         }),
         SessionEvent(seq=4, type=RUN_COMPLETED, session_id="s", data={}),
     ]
+
+
+class _MemoryOutput:
+    """最小记忆产出替身（#1719：V1 `FakeMemoryRecordStore` 已退役）。
+
+    本用例只关心"skill 写失败后，先行落盘的 memory 产出还在"——需要的就是
+    initialize/store/get 三个动作，没必要把已删除的 store 契约再抄一份。
+    """
+
+    def __init__(self) -> None:
+        self._rows: dict[str, MemoryEntry] = {}
+
+    async def initialize(self) -> None:
+        return None
+
+    async def store(self, entry: MemoryEntry, identity) -> str:
+        self._rows[entry.id] = entry
+        return entry.id
+
+    async def get(self, memory_id: str, identity) -> MemoryEntry:
+        return self._rows[memory_id]
 
 
 def _runtime(tmp_path: Path, *, approval_callback=None) -> tuple[
@@ -215,7 +235,7 @@ class TestEndToEnd:
             current_session_var.reset(token)
         # memory consolidation 产出先行落库（§7：memory 先行）——用真实记录
         # 存储替身落盘一条 consolidation 产出，失败后从持久层读回验证"保留"。
-        memory_store = FakeMemoryRecordStore()
+        memory_store = _MemoryOutput()
         await memory_store.initialize()
         identity = IdentityContext("acme", "alice", ["user"])
         await memory_store.store(

@@ -117,7 +117,6 @@ from agent_harness.context.compactor import (
 )
 from agent_harness.context.provider import ContextProvider
 from agent_harness.logging import log_event, new_span_id
-from agent_harness.memory.writeback import MemoryWriteback
 from agent_harness.model.accounting import (
     PROVIDER_ROLE_CLOSEOUT,
     PROVIDER_ROLE_PRIMARY,
@@ -211,14 +210,6 @@ if TYPE_CHECKING:
     from agent_harness.memory.v2.runner import MemoryFormationNotifier
 
 logger = logging.getLogger("agent_harness.agent")
-
-#: 记忆抽取排除的事件类型（ADR-0016 review 修复）：流式增量事实不进
-#: MemoryWriteback——reasoning 是 provider 私有思考（隐私边界），text/tool
-#: 增量与各自的终态事件（model/completed / tool/result）内容重复。
-_MEMORY_EXCLUDED_EVENT_TYPES = frozenset({
-    "reasoning/started", "reasoning/delta", "reasoning/completed",
-    "reasoning/interrupted", "text/delta", "tool/output_delta",
-})
 
 
 def _valid_count(value: Any) -> int | None:
@@ -530,7 +521,7 @@ class _RunFinalizer:
         """模型在途失败/取消 → model/failed，把故障归因到具体一步。
 
         异常消息可能含 Provider 回显的敏感文本——事件只带类型名（与
-        memory/writeback 的脱敏不变量一致），完整消息**与调用栈**只进结构化日志
+        `memory/v2/executor.py` 的脱敏不变量一致），完整消息**与调用栈**只进结构化日志
         （OBS-008：`_log(..., exc_info=True)` 落 `stack_trace(调用栈)`；此前只记类型名，
         排障无从下手）。
         ``readable_message`` 是**已分类故障**的固定可读文案（如内容审查拒绝）——
@@ -1278,7 +1269,6 @@ class AgentRuntime:
         context_builder: ContextBuilder | None = None,
         context_providers: list[ContextProvider] | None = None,
         system_prompt: str | None = None,
-        memory_writer: MemoryWriteback | None = None,
         memory_formation: MemoryFormationNotifier | None = None,
         failure_guard: RepeatedToolFailureGuard | None = None,
         fallback_model: Any | None = None,
@@ -1421,11 +1411,8 @@ class AgentRuntime:
             self._context_builder.context_providers.extend(
                 p for p in context_providers if id(p) not in existing_ids
             )
-        self._memory_writer = memory_writer
-        # V2 记忆形成的宿主（#298 T7b）：None = 未装配（V1 路径与绝大多数单测的
-        # 形状），两个终态臂因此零改动。与 `memory_writer` 并列而不是取代它——
-        # V1 的退出是 #303（clean-slate cutover，破坏性改动）的事，本票只把 V2
-        # 这条链接上。
+        # V2 记忆形成的宿主（#298 T7b）：None = 未装配（绝大多数单测的形状），
+        # 两个终态臂因此零改动。V1 的写回钩子已随 #1491 退役。
         self._memory_formation = memory_formation
 
         # 把 Registry 的工具定义绑定到模型——模型才会知道有哪些工具可选、
@@ -1847,7 +1834,7 @@ class AgentRuntime:
             # 设点与收尾和 run_context_var 完全同构。
             session_token = current_session_var.set(session)
             # 本 run 的记忆注入注册表（#202 / ADR-0031 D4）：设空集合，由
-            # MemoryContextProvider.select() 在注入时写入；run 收尾 reset。
+            # `memory/v2/recall.py` 的 context provider 在注入时写入；run 收尾 reset。
             memory_injected_token = memory_injected_ids_var.set(frozenset())
             if not resuming:
                 # 按类型选取本 run 的 run/started——不假设 begin_run 恰好只追加一条事件。
@@ -3845,13 +3832,13 @@ class AgentRuntime:
     async def _terminal_completed(
         self, arms: _TerminalArms, *, steps: int, final: str,
     ) -> AsyncIterator[AgentEvent]:
-        """正常完成臂：终态事件 → 记忆抽取（V1 提交 / V2 入队）→ 镜像 → FINAL_COMPLETED
+        """正常完成臂：终态事件 → 记忆形成入队 → 镜像 → FINAL_COMPLETED
         边界 → 结果。
 
-        镜像（yield）**夹在记忆工作与 checkpoint 之间**：先后顺序是基线冻结的事实
-        （checkpoint 失败被 _save_checkpoint 吞掉，但记忆抽取失败会走异常臂）。
+        镜像（yield）**夹在记忆形成入队与 checkpoint 之间**：先后顺序是基线冻结的事实
+        （checkpoint 失败被 _save_checkpoint 吞掉，但记忆侧故障会走异常臂）。
 
-        `_notify_memory_formation` 与 `_write_memories` 同在镜像**之前**（#298 T7b）：
+        `_notify_memory_formation` 在镜像**之前**（#298 T7b）：
         它是"作业在运行时交出这一轮之前落盘"那一条 Must Do 的落点，本身只多一次
         INSERT——"可见答复不等形成跑完"由形成被丢进后台任务来兑现。
         """
@@ -3868,7 +3855,6 @@ class AgentRuntime:
             trace_url=arms.telemetry.trace_url,
         )
         arms.terminal.mark_terminal_written()
-        self._write_memories(arms.session, arms.memory_event_start)
         await self._notify_memory_formation(arms, terminal_status=STATUS_COMPLETED)
         yield to_agent_event(end_event)
         # FINAL_COMPLETED 稳定边界：Run 正常结束事件已持久化。
@@ -3958,7 +3944,6 @@ class AgentRuntime:
             trace_id=arms.telemetry.trace_id,
             trace_url=arms.telemetry.trace_url,
         )
-        self._write_memories(arms.session, arms.memory_event_start)
         await self._notify_memory_formation(arms, terminal_status=reason)
         if end_event is not None:
             yield to_agent_event(end_event)
@@ -4238,18 +4223,6 @@ class AgentRuntime:
             metadata_only=self._memory_formation is not None,
         ))
 
-    def _write_memories(self, session: Session, start: int) -> None:
-        if self._memory_writer is not None:
-            # 排除流式增量事实（ADR-0016 review 修复）：reasoning/* 是 provider
-            # 思考（02 §15 / PRD §18 隐私硬边界——CoT 不得进记忆存储再回灌
-            # 上下文）；text/delta 与 tool/output_delta 与 model/completed、
-            # tool/result 内容重复，只会挤占抽取器的 50 条事件窗口。
-            self._memory_writer.submit(
-                session,
-                [e for e in session.since(start)
-                 if e.type not in _MEMORY_EXCLUDED_EVENT_TYPES],
-            )
-
     def _notify_memory_run_started(self) -> None:
         """新 run 开始边界把记忆侧的 per-turn 状态归零（#1439 F-03）。
 
@@ -4289,8 +4262,8 @@ class AgentRuntime:
         **为什么这里不筛事件类型**：本调用传的是**资格判定的输入**，不是执行输入——
         执行时的事件切片由宿主按 `(session_id, run_id)` 从会话日志重建（新鲜路径与
         恢复路径共用同一段代码，见 `memory.v2.runner` 的模块 docstring）。所以这里
-        不抄 `_write_memories` 那份 V1 排除清单：V2 侧由 `projection` 的**允许清单**
-        把关，抄第二份只会多一处要跟着事件词表更新的地方，而漏更新的那一次是静默的。
+        不筛：V2 侧由 `projection` 的**允许清单**
+        把关，抄一份排除清单只会多一处要跟着事件词表更新的地方，而漏更新的那一次是静默的。
 
         **失败隔离**：`run/completed` 此刻已经落盘，这里抛异常会被顶层异常臂接住并
         补一条 `run/failed`——一个 run 出现双终态，历史不可对账（`_save_checkpoint`

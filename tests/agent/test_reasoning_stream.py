@@ -7,12 +7,14 @@ S18/S19（历史恢复 + 禁逐 token 落盘）。
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 
 from agent_harness.agent import AgentRuntime
+from agent_harness.memory.v2.projection import build_formation_input
 from agent_harness.session import (
     MODEL_COMPLETED,
     REASONING_COMPLETED,
@@ -290,35 +292,58 @@ class TestCoalescingWindowRegression:
             monkeypatch_window.undo()
 
 
-class TestMemoryWritebackPrivacy:
+class TestMemoryFormationPrivacy:
     @pytest.mark.asyncio
-    async def test_writeback_excludes_streaming_facts(self, tmp_path, monkeypatch):
-        """review 发现：reasoning/*（provider 思考）与 delta 事件不得进记忆抽取
-        （02 §15 隐私硬边界 + 50 条窗口不被 chunk 挤占）。"""
-        submitted: list = []
+    async def test_formation_projection_excludes_reasoning_and_deltas(
+        self, tmp_path, monkeypatch,
+    ):
+        """隐私硬边界（02 §15）：provider 思考（reasoning/*）与流式增量不得进记忆模型输入。
 
-        class FakeWriter:
-            def submit(self, session, events):
-                submitted.append(events)
+        V1 写回钩子已随 #1491 退役，这条断言**没有**随之消失，而是钉到 V2 的实际提交面：
+
+        ① runtime 把本轮交给形成接缝（`_notify_memory_formation`）时，事件里**确实**
+           带着 `reasoning/*` 与 `text/delta`（否则下面的"缺席"就是空真）；
+        ② 这些事件送进 `build_formation_input`（V2 投影的唯一入口）后，**载荷里**
+           不得出现推理正文——V2 由 `projection.py` 的**重建式允许清单**把关
+           （只读 user/message、model/completed、tool/call、tool/result）。
+        """
+        notified: list = []
+
+        class _FormationSpy:
+            async def notify_run_finished(
+                self, *, session_id, run_id, terminal_status, events, **_kwargs,
+            ):
+                notified.append((terminal_status, list(events)))
 
         model = ReasoningStreamModel([
             _reasoning("私密思考内容"),
             AIMessageChunk(content="回答"),
         ])
         monkeypatch.setattr("agent_harness.agent.streaming.FLUSH_WINDOW_SECONDS", 0)
-        runtime = _build_runtime(model, tmp_path)
-        runtime._memory_writer = FakeWriter()
+        runtime = AgentRuntime(
+            model=model,
+            registry=ToolRegistry(),
+            executor=ToolExecutor(ToolRegistry()),
+            max_agent_turns=5,
+            memory_formation=_FormationSpy(),
+        )
         session = _make_session(tmp_path)
 
         async for _ in runtime.run_stream(session, "hi"):
             pass
 
-        assert submitted, "writeback 应被调用"
-        types = [e.type for e in submitted[0]]
-        assert not any(t.startswith("reasoning/") for t in types), (
-            "reasoning 事件（provider 思考）不得进记忆抽取"
+        assert notified, "形成接缝应被调用"
+        assert notified[-1][0] == "completed"
+        events = notified[-1][1]
+        types = [e.type for e in events]
+        # 反空真：被通知的那一批事件里**有**推理事件与增量帧，隐私断言才不是没测。
+        assert any(t.startswith("reasoning/") for t in types), "通知里应含 reasoning 事件"
+        assert TEXT_DELTA in types, "通知里应含流式增量"
+
+        payload = build_formation_input(run_events=events).to_prompt_payload()
+        serialized = json.dumps(payload, ensure_ascii=False)
+        assert "私密思考内容" not in serialized, (
+            "reasoning 正文（provider 思考）不得进记忆模型的输入"
         )
-        assert "text/delta" not in types and "tool/output_delta" not in types, (
-            "流式增量与 model/completed、tool/result 重复，不得进抽取窗口"
-        )
-        assert "user/message" in types and "model/completed" in types
+        assert "回答" in serialized, "模型终答必须进投影（否则上面的缺席是空真）"
+        assert all(item["role"] in ("user", "assistant") for item in payload["current_run"])
