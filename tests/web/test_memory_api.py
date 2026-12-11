@@ -59,18 +59,14 @@ _NO_USER_SCOPE = IdentityContext("acme", "carol", ["session"])
 _SESSION_ALICE = IdentityContext("acme", "alice", ["user", "session"])
 
 
-class _LegacyMemoryStore:
-    """最小 V1 风格存储替身：只为证明 HTTP 端点**根本不看**这类旧存储。
+class _LegacyCapability:
+    """V1 风格 capability 的最小替身（#1719：`FakeMemoryCapability` 已退役删除）。
 
-    #1719：真正的 `FakeMemoryCapability` 已随 #1491 退役删除；这里只实现本用例
-    需要的 store/list_entries 两个动作，不是把已删除的契约抄回来。
+    只实现本用例要用的两个动作——不是把已删除的契约抄回来。
     """
 
     def __init__(self) -> None:
         self._rows: list[tuple[MemoryScope, str]] = []
-
-    async def initialize(self) -> None:
-        return None
 
     async def store(self, scope: MemoryScope, content: str, metadata: dict) -> str:
         self._rows.append((scope, content))
@@ -79,6 +75,22 @@ class _LegacyMemoryStore:
     async def list_entries(self, scope: MemoryScope, limit: int):
         return [SimpleNamespace(content=content)
                 for row_scope, content in self._rows if row_scope is scope][:limit]
+
+
+class _FakeMemoryComponents:
+    """Only used to seed a legacy V1 record for the no-fallback regression test."""
+
+    def __init__(self) -> None:
+        self.capability = _LegacyCapability()
+        self.writeback = object()
+        self.initialized = False
+        self.closed = False
+
+    async def initialize(self) -> None:
+        self.initialized = True
+
+    async def close(self) -> None:
+        self.closed = True
 
 
 def _token(identity: IdentityContext) -> str:
@@ -168,7 +180,7 @@ async def test_v2_governance_api_works_without_session_store_and_closes_in_its_l
     assert start_loops == close_loops == [owner_loop]
 
 
-async def _seed(components: _LegacyMemoryStore, identity: IdentityContext,
+async def _seed(components: _FakeMemoryComponents, identity: IdentityContext,
                 content: str, metadata: dict | None = None, *,
                 scope: MemoryScope = MemoryScope.USER, session_id: str | None = None) -> str:
     """在指定身份下直接经能力写一条记忆（等价于后台抽取写进来的那条）。
@@ -178,7 +190,7 @@ async def _seed(components: _LegacyMemoryStore, identity: IdentityContext,
     token = set_identity_context(identity)
     binding = memory_session_var.set(session_id) if session_id is not None else None
     try:
-        return await components.store(scope, content, metadata or {})
+        return await components.capability.store(scope, content, metadata or {})
     finally:
         if binding is not None:
             memory_session_var.reset(binding)
@@ -332,7 +344,7 @@ async def test_list_without_user_scope_is_403_not_500(memory_app):
 async def test_legacy_v1_session_memory_is_not_exposed_or_deletable(memory_app):
     """A V1 SESSION row cannot reappear through list/delete fallback after cutover."""
     client, _vectors = memory_app
-    legacy = _LegacyMemoryStore()
+    legacy = _FakeMemoryComponents()
     memory_id = await _seed(
         legacy, _SESSION_ALICE, "会话内的旧版记忆",
         scope=MemoryScope.SESSION, session_id="sess-1",
@@ -346,7 +358,7 @@ async def test_legacy_v1_session_memory_is_not_exposed_or_deletable(memory_app):
     token = set_identity_context(_SESSION_ALICE)
     binding = memory_session_var.set("sess-1")
     try:
-        remaining = await legacy.list_entries(MemoryScope.SESSION, 10)
+        remaining = await legacy.capability.list_entries(MemoryScope.SESSION, 10)
     finally:
         memory_session_var.reset(binding)
         identity_context_var.reset(token)
