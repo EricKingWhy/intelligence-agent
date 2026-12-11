@@ -67,8 +67,9 @@ async def test_memory_recall_failure_degrades_without_leaking_or_failing_run(tmp
     """V2 provider 在 run 内失败：run 照常完成，降级事件脱敏（不回显异常消息）。
 
     这条是 **runtime 级接线钉**：经 `AgentRuntime.run` 走一遍，证明 provider 失败
-    被 runtime 吞掉、降级事件落进真实 session；原因码与脱敏细节的 v2 单元断言
-    在 `tests/memory/v2/test_v2_recall.py`，不在此重复。
+    被 runtime 吞掉、降级事件落进真实 session。此处按 runtime 级重复钉同一组事实
+    （单元级已在 `tests/memory/v2/test_v2_recall.py`），因为本用例证明的是经
+    `AgentRuntime.run` 的接线不会丢掉降级/脱敏。
     """
     session = make_session(tmp_path)
     registry = ToolRegistry()

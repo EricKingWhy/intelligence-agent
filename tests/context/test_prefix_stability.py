@@ -604,10 +604,11 @@ async def test_memory_injection_identical_across_consecutive_builds(tmp_path, mo
     V1 时代这条钉的是"排序别随墙钟漂"；V2 改为 session 内冻结快照，墙钟在
     注入路径上根本没有读点——注入不变由构造保证（#1353 AC8 另有一条直钉）。
 
-    判别力：把 `recall` 模块的 `datetime` 换成推进 +3 天的时钟后再 build 一次，
-    注入仍须逐字节相同。若将来 `_select_markdown` / `render_snapshot` 引入读墙钟
-    并把日期写进内容，这一段会红。`markdown_store` 不 import datetime（无读点），
-    无需 patch。
+    判别力范围：patch 只替换 `agent_harness.memory.v2.recall.datetime` 这一个模块级
+    读点。把 `recall` 的 `datetime` 换成推进 +3 天的时钟后再 build 一次，注入仍须
+    逐字节相同；若 `recall` 的注入路径将来经这个读点读墙钟并把日期写进内容，这一段
+    会红。`markdown_store` 不 import datetime，所以那里新增的 `date.today()` /
+    `time.time()` **不在**本条覆盖内。
     """
     session = make_session(tmp_path)
     session.append(USER_MESSAGE, {"content": "帮我回忆用户偏好"})
@@ -623,7 +624,8 @@ async def test_memory_injection_identical_across_consecutive_builds(tmp_path, mo
     monkeypatch.setattr(memory_recall, "datetime", _ShiftableClock)
     monkeypatch.setattr(_ShiftableClock, "shift", timedelta(days=3))
     # 先证明 patch 真的打进模块（否则下面的"相同"只是没生效的空断言）。
-    assert memory_recall.datetime.now(UTC).date() == datetime.now(UTC).date() + timedelta(days=3)
+    today = datetime.now(UTC).date()
+    assert memory_recall.datetime.now(UTC).date() == today + timedelta(days=3)
     m3 = await builder.build(session)
     _assert_byte_identical([_memory_message(m2)], [_memory_message(m3)])
 
@@ -632,7 +634,8 @@ async def test_memory_injection_identical_across_consecutive_builds(tmp_path, mo
 async def test_memory_first_render_ignores_wall_clock(tmp_path, monkeypatch):
     """上面的用例走的是已缓存快照（同一 session 二次 build）；这条补首渲染面：
     全新 provider/store 在墙钟推进 +3 天后**首次** render_snapshot，注入仍与未推进
-    时逐字节相同。日期一旦被写进 markdown 注入，两条都会红。
+    时逐字节相同。判别范围同样只是 `recall` 模块级 `datetime` 这一个读点（首渲染
+    路径若经它读时钟则会红）；`markdown_store` 里的时钟读点不在覆盖内。
     """
     session = make_session(tmp_path)
     session.append(USER_MESSAGE, {"content": "帮我回忆用户偏好"})
@@ -641,7 +644,8 @@ async def test_memory_first_render_ignores_wall_clock(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_ShiftableClock, "shift", timedelta(days=3))
     monkeypatch.setattr(memory_recall, "datetime", _ShiftableClock)
-    assert memory_recall.datetime.now(UTC).date() == datetime.now(UTC).date() + timedelta(days=3)
+    today = datetime.now(UTC).date()
+    assert memory_recall.datetime.now(UTC).date() == today + timedelta(days=3)
 
     shifted_session = make_session(tmp_path / "shifted")
     shifted_session.append(USER_MESSAGE, {"content": "帮我回忆用户偏好"})
@@ -662,6 +666,10 @@ def test_rank_memory_explicit_as_of_is_deterministic():
     翻转构造（与 V1 `_near_tie_entries` 同量级）：甲 updated_at 早 1 天、importance
     高 0.003（权重 0.08 ⇒ 基础分高 0.00024）；`as_of` 推到乙到期后，乙 age 仍 0 而甲
     age=1 ⇒ 甲只损失 decay（0.42124 → 0.420441），乙不衰减（0.421）反超。
+
+    保留的性质是**翻转可由显式 `as_of` 确定性复现**：同一组 entries 只换 `as_of`
+    就稳定地把次序从甲乙翻成乙甲。曾经还有一条 `scored(t0) == scored(t0)`，连续两次
+    同参调用只能抓进程内非确定性，已删；下面两条 `order` 断言只钉这一组映射。
     """
     t0 = date(2026, 9, 24)
     later = date(2026, 9, 26)
@@ -681,6 +689,5 @@ def test_rank_memory_explicit_as_of_is_deterministic():
         return [memory_id for memory_id, _ in
                 sorted(scored(as_of), key=lambda pair: -pair[1])]
 
-    assert scored(t0) == scored(t0)  # 纯函数：同参同分
     assert order(t0) == ["mem-a", "mem-b"]
     assert order(later) == ["mem-b", "mem-a"]
