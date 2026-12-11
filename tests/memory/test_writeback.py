@@ -40,5 +40,7 @@ def test_append_after_delete_is_refused_and_creates_nothing(tmp_path):
 
     assert not (tmp_path / session_id).exists()  # 连空目录都没有
     assert store.list_session_ids() == []
+    # 读回同样不复活：本实现返回空列表（不是抛 SessionNotFound），一并钉住。
+    assert store.read_events(session_id) == []
     # 幂等仍成立：再删一次是 False（目录本就不在），不是异常
     assert store.delete_session(session_id) is False

@@ -30,7 +30,7 @@ V1 的排名单元钉迁到 `rank_memory(as_of=...)`。
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -39,6 +39,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from agent_harness.context.builder import ContextBuilder
 from agent_harness.context.compactor import _is_compaction_summary
 from agent_harness.context.pruner import ToolResultPruner
+from agent_harness.memory.v2 import recall as memory_recall
 from agent_harness.memory.v2.recall import MemoryV2ContextProvider, rank_memory
 from agent_harness.session import (
     MODEL_COMPLETED,
@@ -538,6 +539,19 @@ def _memory_provider(store) -> MemoryV2ContextProvider:
     return MemoryV2ContextProvider(store, timeout_seconds=5.0)
 
 
+class _ShiftableClock(datetime):
+    """真实 datetime 的子类，只改写 `now()`；`fromisoformat` 等语义原样继承。
+
+    用来把模块内的"当前时刻"推进固定天数，证明某条路径**是否**读墙钟。
+    """
+
+    shift = timedelta(0)
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.now(tz) + cls.shift
+
+
 def _memory_message(messages):
     found = [m for m in messages if isinstance(m, HumanMessage)
              and m.content.startswith(_MEMORY_HEAD)]
@@ -583,12 +597,17 @@ async def test_protected_facts_injection_index_with_provider_message(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_memory_injection_identical_across_consecutive_builds(tmp_path):
+async def test_memory_injection_identical_across_consecutive_builds(tmp_path, monkeypatch):
     """§3.3(6) 基线：两次连续 build 的 memory 注入逐字节相等，且落在前缀头部
     （leading-system 段之后、pf 数据行之前）。
 
     V1 时代这条钉的是"排序别随墙钟漂"；V2 改为 session 内冻结快照，墙钟在
     注入路径上根本没有读点——注入不变由构造保证（#1353 AC8 另有一条直钉）。
+
+    判别力：把 `recall` 模块的 `datetime` 换成推进 +3 天的时钟后再 build 一次，
+    注入仍须逐字节相同。若将来 `_select_markdown` / `render_snapshot` 引入读墙钟
+    并把日期写进内容，这一段会红。`markdown_store` 不 import datetime（无读点），
+    无需 patch。
     """
     session = make_session(tmp_path)
     session.append(USER_MESSAGE, {"content": "帮我回忆用户偏好"})
@@ -600,6 +619,36 @@ async def test_memory_injection_identical_across_consecutive_builds(tmp_path):
     _assert_byte_identical([_memory_message(m1)], [_memory_message(m2)])
     user_index = next(i for i, m in enumerate(m1) if m.content == "帮我回忆用户偏好")
     assert m1.index(_memory_message(m1)) < user_index  # 前缀头部，真实用户消息之前
+
+    monkeypatch.setattr(memory_recall, "datetime", _ShiftableClock)
+    monkeypatch.setattr(_ShiftableClock, "shift", timedelta(days=3))
+    # 先证明 patch 真的打进模块（否则下面的"相同"只是没生效的空断言）。
+    assert memory_recall.datetime.now(UTC).date() == datetime.now(UTC).date() + timedelta(days=3)
+    m3 = await builder.build(session)
+    _assert_byte_identical([_memory_message(m2)], [_memory_message(m3)])
+
+
+@pytest.mark.asyncio
+async def test_memory_first_render_ignores_wall_clock(tmp_path, monkeypatch):
+    """上面的用例走的是已缓存快照（同一 session 二次 build）；这条补首渲染面：
+    全新 provider/store 在墙钟推进 +3 天后**首次** render_snapshot，注入仍与未推进
+    时逐字节相同。日期一旦被写进 markdown 注入，两条都会红。
+    """
+    session = make_session(tmp_path)
+    session.append(USER_MESSAGE, {"content": "帮我回忆用户偏好"})
+    baseline = await _make_builder(
+        context_providers=[_memory_provider(_memory_store(tmp_path))]).build(session)
+
+    monkeypatch.setattr(_ShiftableClock, "shift", timedelta(days=3))
+    monkeypatch.setattr(memory_recall, "datetime", _ShiftableClock)
+    assert memory_recall.datetime.now(UTC).date() == datetime.now(UTC).date() + timedelta(days=3)
+
+    shifted_session = make_session(tmp_path / "shifted")
+    shifted_session.append(USER_MESSAGE, {"content": "帮我回忆用户偏好"})
+    shifted = await _make_builder(
+        context_providers=[_memory_provider(_memory_store(tmp_path / "shifted"))]
+    ).build(shifted_session)
+    _assert_byte_identical([_memory_message(baseline)], [_memory_message(shifted)])
 
 
 def test_rank_memory_explicit_as_of_is_deterministic():
