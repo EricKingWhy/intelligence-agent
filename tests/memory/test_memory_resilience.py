@@ -6,8 +6,11 @@
 - 4xx 语义（认证/参数错）→ **不重试**直接降级。
 
 #1719：V1 整合器（`memory/consolidation.py`）与其写回预算随 #1491 退役；
-本文件只留**仍在生产路径上**的抽取器（`skills/promote.py` 复用其裁剪与重试）
-与检索超时配置（`capability/wiring.py` 仍读它构造 V2 provider）。
+本文件覆盖的抽取器模块**仍被生产复用**——`_is_runtime_injected` 由
+`memory/v2/eligibility.py`、`projection.py`、`policy.py` 调用，`_clip_events`
+由 `skills/promote.py` 调用；而 `MemoryExtractor.extract` 的抽取重试路径
+目前**仅由本文件的测试钉住**，无生产调用方。检索超时配置仍由
+`capability/wiring.py` 读取以构造 V2 provider。
 """
 
 from __future__ import annotations

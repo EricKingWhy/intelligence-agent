@@ -26,14 +26,14 @@
 
 # 为什么 relay 是一个新类而不是复用 V1 的 `OutboxRelay`
 
-V1 的 relay 绑定 V1 的 `PendingMemory`（携带 `MemoryEntry`）与 V1 的 `VectorIndexStore`。
-#297 的 Must Not Do 要求 V1 路径继续可运行，所以 V1 的类不动；V2 有自己的
-`PendingMemoryChangeV2` 与 V2 索引端口。两边共有的策略是「失败保留意图、连续失败后死信、
+V1 的 relay 曾绑定 V1 的 `PendingMemory`（携带 `MemoryEntry`）与 V1 的 `VectorIndexStore`；
+V1 的实现已随 #1491 退役删除。V2 有自己的 `PendingMemoryChangeV2` 与 V2 索引端口。
+两边共有的策略是「失败保留意图、连续失败后死信、
 ack 按 revision 匹配」；它们服务两套不同的记录契约，合并任何一侧都会让另一侧的冻结契约
 被改写。
 
-**一处刻意不跟 V1 的地方**：`ack` 失败是否消耗重试预算。V1 把 ack 失败也计入同一个连续失败
-计数（`memory/outbox_relay.py` 的 `flush`，那里的注释写明理由是"ack 持续失败的条目必须死信，
+**一处刻意不跟 V1 的地方**：`ack` 失败是否消耗重试预算。V1 的 relay `flush` 把 ack 失败也计入
+同一个连续失败计数（V1，已随 #1491 退役删除；那里的注释写明理由是"ack 持续失败的条目必须死信，
 不能靠每轮重复 upsert 空转"）。V2 不这么做——V2 的 outbox 行本身就是"未收敛"标记，
 索引已经写成功之后再进死信只会让一个健康的 key 永久失去重试，而重试 ack 是幂等的、不会空转
 （每轮只多一次 SQLite 写）。取而代之的是**独立**的 ack 计数器，只用于把持续账本故障升级到
@@ -209,7 +209,7 @@ class MemoryV2IndexRelay:
     def _count_ack_failure(self, change: PendingMemoryChangeV2, error: Exception) -> None:
         """账本（ack）失败的**独立**计数：只驱动告警升级，**不**参与死信预算。
 
-        与 V1 `memory/outbox_relay.py` 的取舍相反（那里 ack 失败也计入同一预算）——
+        与 V1 relay 的取舍相反（V1，已随 #1491 退役删除；那里 ack 失败也计入同一预算）——
         理由见模块 docstring 与 ADR-0042 §D7：V2 的 outbox 行就是"未收敛"标记，
         索引已成功后再死信等于让健康的 key 永久停摆，而重试 ack 幂等、不会空转。
         """

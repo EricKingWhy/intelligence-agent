@@ -221,7 +221,7 @@ class _MemorySpy:
 
     async def notify_run_finished(
         self, *, session_id: str, run_id: str, terminal_status: str,
-        events: list[Any], protected_fact_token_budget: int | None = None,
+        events: list[Any], **_kwargs: Any,
     ) -> None:
         self.statuses.append(terminal_status)
         self.submits.append((

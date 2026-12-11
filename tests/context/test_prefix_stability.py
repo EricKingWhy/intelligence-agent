@@ -658,19 +658,29 @@ def test_rank_memory_explicit_as_of_is_deterministic():
     V1 删除时这里原本钉的是"默认锚不得取调用时刻"；V2 的 `rank_memory` 保留
     `as_of` 显式锚，默认仍是当日日期——所以本用例只钉显式路径的确定性，
     不给未修的默认值背书。
+
+    翻转构造（与 V1 `_near_tie_entries` 同量级）：甲 updated_at 早 1 天、importance
+    高 0.003（权重 0.08 ⇒ 基础分高 0.00024）；`as_of` 推到乙到期后，乙 age 仍 0 而甲
+    age=1 ⇒ 甲只损失 decay（0.42124 → 0.420441），乙不衰减（0.421）反超。
     """
-    now_t0 = date(2026, 9, 24)
+    t0 = date(2026, 9, 24)
+    later = date(2026, 9, 26)
     entries = [
         make_record(memory_id="mem-a", content="新而分稍低的记忆甲").model_copy(
-            update={"updated_at": (now_t0 - timedelta(days=5)).isoformat()}),
+            update={"importance": 0.803,
+                    "updated_at": datetime(2026, 9, 25, tzinfo=UTC).isoformat()}),
         make_record(memory_id="mem-b", content="旧而分稍高的记忆乙").model_copy(
-            update={"updated_at": (now_t0 - timedelta(days=6)).isoformat()}),
+            update={"updated_at": datetime(2026, 9, 26, tzinfo=UTC).isoformat()}),
     ]
-    at_t0 = [rank_memory(e, dense=0.0, keyword=1.0, as_of=now_t0)["score"] for e in entries]
-    at_t0_again = [rank_memory(e, dense=0.0, keyword=1.0, as_of=now_t0)["score"]
-                   for e in entries]
-    assert at_t0 == at_t0_again
-    # 两条都衰减 ⇒ +3 天后分数严格下降（机制存在性：as_of 真的参与打分）。
-    at_plus3 = [rank_memory(e, dense=0.0, keyword=1.0, as_of=now_t0 + timedelta(days=3))
-                ["score"] for e in entries]
-    assert all(later < earlier for earlier, later in zip(at_t0, at_plus3)), (at_t0, at_plus3)
+
+    def scored(as_of: date) -> list[tuple[str, float]]:
+        return [(e.id, rank_memory(e, dense=0.0, keyword=1.0, as_of=as_of)["score"])
+                for e in entries]
+
+    def order(as_of: date) -> list[str]:
+        return [memory_id for memory_id, _ in
+                sorted(scored(as_of), key=lambda pair: -pair[1])]
+
+    assert scored(t0) == scored(t0)  # 纯函数：同参同分
+    assert order(t0) == ["mem-a", "mem-b"]
+    assert order(later) == ["mem-b", "mem-a"]

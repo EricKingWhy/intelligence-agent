@@ -13,7 +13,7 @@ per-session 文件锁（``instance_lock.session_append_lock``）串行，见 ``_
 的边界说明。
 
 另有一条护栏（ADR-0036）：本进程硬删过的会话 id 不再接受追加——``delete_session``
-与 ``append_event`` 共用一把会话写锁，迟到的旁路写者（run 收尾后的记忆写回任务）
+与 ``append_event`` 共用一把会话写锁，迟到的旁路写者（如记忆形成的事件出口）
 无法把已删会话的日志重建出来。
 """
 

@@ -64,7 +64,12 @@ async def test_replacement_context_provider_cannot_fail_runtime(tmp_path):
 
 @pytest.mark.asyncio
 async def test_memory_recall_failure_degrades_without_leaking_or_failing_run(tmp_path):
-    """V2 provider 在 run 内失败：run 照常完成，降级事件脱敏（不回显异常消息）。"""
+    """V2 provider 在 run 内失败：run 照常完成，降级事件脱敏（不回显异常消息）。
+
+    这条是 **runtime 级接线钉**：经 `AgentRuntime.run` 走一遍，证明 provider 失败
+    被 runtime 吞掉、降级事件落进真实 session；原因码与脱敏细节的 v2 单元断言
+    在 `tests/memory/v2/test_v2_recall.py`，不在此重复。
+    """
     session = make_session(tmp_path)
     registry = ToolRegistry()
     runtime = AgentRuntime(

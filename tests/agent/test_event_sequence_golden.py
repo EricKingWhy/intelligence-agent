@@ -289,7 +289,7 @@ class _MemoryFormationSpy:
 
     async def notify_run_finished(
         self, *, session_id: str, run_id: str, terminal_status: str,
-        events: list[Any], protected_fact_token_budget: int | None = None,
+        events: list[Any], **_kwargs: Any,
     ) -> None:
         self.calls.append((terminal_status, tuple(e.type for e in events)))
 

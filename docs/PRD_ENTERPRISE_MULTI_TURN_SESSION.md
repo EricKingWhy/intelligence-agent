@@ -247,7 +247,7 @@
 
 ## 8. 长期记忆（已实现，本期验证）
 
-LangMem 已完整实现（`src/agent_harness/memory/`，68 测试通过）。**#1719 追记**：下文第 2、3 条的
+LangMem 已完整实现（`src/agent_harness/memory/`，68 测试通过（V1 时期读数，对应测试已随 #1491 退役））。**#1719 追记**：下文第 2、3 条的
 V1 `MemoryWriteback` / `MemoryContextProvider` 已随 #1491 退役删除，现由 V2 形成（`MemoryV2Service`）与
 V2 recall context provider 承担同一职责。本期工作：
 
@@ -338,6 +338,6 @@ V2 recall context provider 承担同一职责。本期工作：
 - oh-my-pi CLI：`C:\Users\王浩宇\AppData\Local\Temp\oh-my-pi`（详见 `docs/RESEARCH_OHMY_PI_DSH_COMPACTION.md`）
 - dsh clone：`C:\Users\王浩宇\AppData\Local\Temp\deepseek-harness`
 - 当前仓库根因：`demo/live_agent.py` / `src/agent_harness/web/app.py` / `web/src/hooks/useSession.ts`
-- 已实现长期记忆：`src/agent_harness/memory/`（68 测试通过）
+- 已实现长期记忆：`src/agent_harness/memory/`（68 测试通过 — V1 时期读数，对应测试已随 #1491 退役）
 - 工程规格：`goal/Lightweight_Observable_Agent_Harness_Spec/docs/spec/`
 - 架构不变量：`AGENTS.md` §7
