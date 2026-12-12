@@ -35,7 +35,7 @@ Phase 6 已有一条竖切 Capability seam（`MemoryCapability` Protocol → `La
 **理由**：08 §9 验收 1 需要 memory 走 Registry 证明"换 Provider 不改 Core"；Gate"新增 demo capability 不改 Agent Loop"需要 demo 实证。
 
 ### Q6：Capability 如何贡献 Tool / ContextProvider？
-**决策**：不定义强制基类。贡献走**装配侧约定**：`wire_capabilities` 内置对已知 capability 的接线（memory → MemoryContextProvider + memory_writer；demo → 其 tools）。Capability 包提供 `ContributesTools` / `ContributesContextProviders` 两个可选 Protocol，实现了的 provider 由装配函数统一收集，工具一律进 ToolRegistry（统一 Executor 路径，08 §9 验收 6）。
+**决策**：不定义强制基类。贡献走**装配侧约定**：`wire_capabilities` 内置对已知 capability 的接线（memory → MemoryContextProvider + memory_writer（V1 接点已随 #1491 退役）；demo → 其 tools）。Capability 包提供 `ContributesTools` / `ContributesContextProviders` 两个可选 Protocol，实现了的 provider 由装配函数统一收集，工具一律进 ToolRegistry（统一 Executor 路径，08 §9 验收 6）。
 **理由**：08 §4 列了五种 Consumer，强制单一贡献接口会造出"万能 Provider"假抽象；V1 只有 2-3 个接线点，显式装配比反射式发现更可读（08 §6：不要一开始实现复杂机制）。
 **后果**：新增 capability 的成本 = 写 factory + 在 wire_capabilities 加一段显式接线（改的是装配层，不是 Agent Loop——满足 Gate 1 的字面与精神）。
 

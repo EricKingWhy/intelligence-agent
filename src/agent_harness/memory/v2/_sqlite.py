@@ -6,8 +6,9 @@
 
 # 为什么每操作新连接 + busy_timeout
 
-与 V1（`memory/sqlite_record_store.py`）同款：写路径用 `BEGIN IMMEDIATE`，而
-writeback、索引 relay、formation job 会并发写同一个库；没有 busy_timeout 时
+与 V1 的 SQLite 记录存储（`memory/sqlite_record_store.py`，V1，已随 #1491 退役删除）同款：
+写路径用 `BEGIN IMMEDIATE`，而本地记录写入与 formation job 会并发写同一个库
+（V1 的 writeback / 索引 relay 已退役或未装配）；没有 busy_timeout 时
 第二次写会立刻抛 "database is locked" 而不是排队。
 
 # 为什么时间戳必须归一到 UTC

@@ -13,6 +13,29 @@
 
 ---
 
+## [2.0.0] — 2026-12-11
+
+### 破坏性变更（Breaking）
+
+- **#1719 — V1 Memory 栈退役（源码删除，非仅取消接线）**：`agent_harness.memory` 下 14 个 V1 模块
+  （`capability`、`writeback`、`context_provider`、`consolidation`、`outbox_relay`、`record_store`、
+  `sqlite_record_store`、`vector_store`、`base_store_adapter`、`fake_*`、`langmem_capability`、`rank`）
+  整体删除。以下公开面不再存在、import 会直接失败：
+  - `MemoryCapability` / `MemoryWriteback` / `MemoryContextProvider` 及其 fake 实现；
+  - `SqliteMemoryRecordStore`、`MemoryOperation`、`PendingMemory`、向量库与 outbox 写回链路；
+  - `MemoryV2Service` 之外的记忆检索实现与 `rank_entries`。
+  运行时不再有 `memory_writer` 钩子：`AgentRuntime(memory_writer=...)` 构造参数已删除；V1 的
+  `MemoryComponents` provider seam 概念一并退场（`capability/factories.py` 只剩 provider 名校验
+  白名单）。记忆形成只走 V2（`MemoryFormationNotifier`），记忆注入只走 `memory/v2/recall.py`
+  的 context provider（名称仍为 `memory`）。
+
+  **迁移**：改 `provider` 配置无需动作（`langmem` 仍是 `builtin` 的别名）；若有代码直接 import 上述
+  V1 符号，请迁移到 V2 的公开面（`memory.v2.capability.MemoryV2Service`、`memory.v2.recall`、
+  `memory.v2.markdown_store.MarkdownMemoryStore`）。用户数据、CLI `memory` 子命令、Web memory
+  端点、Milvus/embedding 配置键与 `memory/v2/**` 均不变。
+
+---
+
 ## [1.0.0] — 2026-09-07
 
 **首个正式版本——冻结 Roadmap 全部交付。**

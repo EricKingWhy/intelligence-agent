@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from agent_harness.capability.wiring import CapabilityWiring
 from agent_harness.config import Settings
-from agent_harness.memory.context_provider import MemoryContextProvider
+from agent_harness.memory.v2.recall import MemoryV2ContextProvider
 from agent_harness.skills.context_provider import SkillCatalogContextProvider
 from agent_harness.web.app import CONTEXT_PROVIDER_DESCRIPTIONS, create_app
 
@@ -49,7 +49,7 @@ def wired_client(tmp_path):
     class _Sentinel:
         """provider 构造所需的最小 capability stand-in（endpoint 不调 select）。"""
     wiring = CapabilityWiring(context_providers=[
-        MemoryContextProvider(_Sentinel()),  # type: ignore[arg-type]
+        MemoryV2ContextProvider(_Sentinel()),  # type: ignore[arg-type]
         SkillCatalogContextProvider(_Sentinel()),  # type: ignore[arg-type]
     ])
     fake_registry = CapabilityRegistry()
@@ -101,7 +101,7 @@ class TestProviderNameAttributes:
     """provider 类的 name 属性是筛选契约的稳定锚点——改了会破坏请求兼容。"""
 
     def test_memory_provider_name(self):
-        assert MemoryContextProvider.name == "memory"
+        assert MemoryV2ContextProvider.name == "memory"
 
     def test_skills_provider_name(self):
         assert SkillCatalogContextProvider.name == "skills"

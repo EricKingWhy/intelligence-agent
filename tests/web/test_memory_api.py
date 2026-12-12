@@ -11,6 +11,7 @@ import hashlib
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import jwt
 import pytest
@@ -26,7 +27,6 @@ from agent_harness.identity import (
     identity_context_var,
     set_identity_context,
 )
-from agent_harness.memory.fake_capability import FakeMemoryCapability
 from agent_harness.memory.types import MemoryScope, memory_session_var
 from agent_harness.memory.v2.capability import MemoryV2Service
 from agent_harness.memory.v2.file_state import read_json, write_json
@@ -59,11 +59,29 @@ _NO_USER_SCOPE = IdentityContext("acme", "carol", ["session"])
 _SESSION_ALICE = IdentityContext("acme", "alice", ["user", "session"])
 
 
+class _LegacyCapability:
+    """V1 风格 capability 的最小替身（#1719：`FakeMemoryCapability` 已退役删除）。
+
+    只实现本用例要用的两个动作——不是把已删除的契约抄回来。
+    """
+
+    def __init__(self) -> None:
+        self._rows: list[tuple[MemoryScope, str]] = []
+
+    async def store(self, scope: MemoryScope, content: str, metadata: dict) -> str:
+        self._rows.append((scope, content))
+        return f"legacy-{len(self._rows)}"
+
+    async def list_entries(self, scope: MemoryScope, limit: int):
+        return [SimpleNamespace(content=content)
+                for row_scope, content in self._rows if row_scope is scope][:limit]
+
+
 class _FakeMemoryComponents:
     """Only used to seed a legacy V1 record for the no-fallback regression test."""
 
     def __init__(self) -> None:
-        self.capability = FakeMemoryCapability()
+        self.capability = _LegacyCapability()
         self.writeback = object()
         self.initialized = False
         self.closed = False

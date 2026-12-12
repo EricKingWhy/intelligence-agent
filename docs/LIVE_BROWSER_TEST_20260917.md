@@ -793,11 +793,12 @@ dev `:5174` + Playwright 真点击），另加一条**探针专用隔离**：后
 危害两层：① 用户删掉的会话自己回来（不可逆操作被静默撤销）；② 复活时日志被重建，
 **用户历史事实性丢失**（`DELETE` 回执里的 `events:N` 已经承诺删掉了 N 条）。
 
-**根因（已定位并修复，#232）**：`MemoryWriteback` 是 run 收尾后 fire-and-forget 的
+**根因（已定位并修复，#232）**：`MemoryWriteback`（已随 #1491 退役删除；护栏在 store 层，
+见 ADR-0036）曾是 run 收尾后 fire-and-forget 的
 **旁路写者**，它持有的 `Session` 不在 `delete_session` 那五道守卫的视野内——守卫 ③ 读的是
 `RunManager.is_busy()`，与写回任务无关；于是它在删除之后 `append_event`，把日志凭空重建。
 **修法与覆盖边界单点见 ADR-0036**（进程内已删 id 护栏 + 删除/追加共用会话写锁）；
-kill test 在 `tests/memory/test_writeback.py`。
+kill test 在 `tests/memory/test_writeback.py`（V1 写回用例已退役，store 层拒写用例保留）。
 
 #### F14 —「取消排队消息」：服务端取消了，界面上那条**一直不消失**（**P1；前端**；**已修**）
 

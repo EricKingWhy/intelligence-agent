@@ -7,7 +7,8 @@
 - `workspace_changes`  **待定变更标记**（意图日志）
 - `workspace_meta`     键值（bootstrap 完成标记等）
 
-连接纪律照 `knowledge/registry.py` / `memory/sqlite_record_store.py`：每操作新连接 +
+连接纪律照 `knowledge/registry.py` / `memory/sqlite_record_store.py`（后者为 V1，
+已随 #1491 退役删除）：每操作新连接 +
 `journal_mode=WAL`（initialize 一次）+ `busy_timeout`（并发写等锁）+ 写走
 `BEGIN IMMEDIATE`。
 

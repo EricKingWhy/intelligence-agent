@@ -132,7 +132,7 @@ class _Kit:
 def _kit(
     seeded: _Seeded, *, notifier: Any = None, run_id: str | None = RUN_ID,
 ) -> _Kit:
-    """只提供 `_write_memories` / `_notify_memory_formation` / `_save_checkpoint` 三个钩子。
+    """只提供记忆形成接缝（`_notify_memory_formation`）与 `_save_checkpoint` 两个钩子。
 
     `model=object()`：终结臂在 loop 之外，模型调用早已结束或失败。
     """

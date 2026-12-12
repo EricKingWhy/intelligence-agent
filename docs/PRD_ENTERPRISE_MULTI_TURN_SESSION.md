@@ -247,11 +247,13 @@
 
 ## 8. 长期记忆（已实现，本期验证）
 
-LangMem 已完整实现（`src/agent_harness/memory/`，68 测试通过）。本期工作：
+LangMem 已完整实现（`src/agent_harness/memory/`，68 测试通过（V1 时期读数，对应测试已随 #1491 退役））。**#1719 追记**：下文第 2、3 条的
+V1 `MemoryWriteback` / `MemoryContextProvider` 已随 #1491 退役删除，现由 V2 形成（`MemoryV2Service`）与
+V2 recall context provider 承担同一职责。本期工作：
 
 1. **验证 session 绑定**：每个 session 绑定一个 `MemoryNamespace`（已有 `ca6fe88` commit），多轮续聊后 namespace 内有足够内容。
-2. **验证异步提取**：`MemoryWriteback` 从 outbox 异步提取记忆条目（已有实现），多轮对话后验证提取质量。
-3. **验证召回注入**：后续 session 中 `MemoryContextProvider` 按 LangMem 内置的语义检索召回 top-k，注入上下文。
+2. **验证异步提取**：`MemoryWriteback`（V1，已随 #1491 退役；现行实现见 V2 formation）从 outbox 异步提取记忆条目，多轮对话后验证提取质量。
+3. **验证召回注入**：后续 session 中 `MemoryContextProvider`（V1，亦已退役；现行实现为 `memory/v2/recall.py` 的 provider）召回注入上下文。
 4. **验证 graceful degrade**：Milvus/embedding 不可用时 runtime 不崩（#21）。
 5. **不重写、不换 provider**。Mem0 仍是未来可选项（#17）。
 
@@ -271,7 +273,7 @@ LangMem 已完整实现（`src/agent_harness/memory/`，68 测试通过）。本
 | #13 Operation Ledger 必须 reconcile | 崩溃后强制跑 Ledger reconcile |
 | #14 UNKNOWN 高风险 Tool 不盲重跑 | reconcile 后 UNKNOWN 工具标记需人工确认 |
 | #15 大 Artifact 只给模型 summary+ref | 工具结果 >2k token 外置 MinIO，session 里留摘要+引用 |
-| #16 Memory = Capability + ContextProvider | LangMem 走 MemoryCapability + MemoryContextProvider，不进 Session |
+| #16 Memory = Capability + ContextProvider | LangMem 走 MemoryCapability + MemoryContextProvider，不进 Session（V1 实现已随 #1491 退役，形状不变） |
 | #21 Optional Capability 故障不拖垮 Core | LangMem/Milvus 不可用时 graceful degrade |
 | #22 Web UI 不维护第二套 Session 真相 | 所有真相来自 append-only JSONL + SessionService |
 
@@ -288,7 +290,7 @@ LangMem 已完整实现（`src/agent_harness/memory/`，68 测试通过）。本
 7. **模型切换**：同一 session 中途换模型，`MODEL_CHANGED` 写入、下一轮用新模型、上下文不丢。
 8. **fork**：从历史点 fork 出新 session，新 session 独立、原 session 不受影响。
 9. **Langfuse 多轮 trace**：连续 3 轮对话在 Langfuse 上按 session_id 串联可见，每轮独立 root span + turn_index。
-10. **长期记忆生效**：多轮对话后 LangMem 异步提取记忆、后续新 session 中通过 MemoryContextProvider 召回注入（或 graceful degrade 验证）。
+10. **长期记忆生效**：多轮对话后 LangMem 异步提取记忆、后续新 session 中通过 MemoryContextProvider 召回注入（或 graceful degrade 验证；V1 provider 已随 #1491 退役，现行由 V2 承担）。
 11. **单实例性能**：热会话（LRU 命中）续聊 P95 < 200ms（不含模型调用）。
 
 ---
@@ -336,6 +338,6 @@ LangMem 已完整实现（`src/agent_harness/memory/`，68 测试通过）。本
 - oh-my-pi CLI：`C:\Users\王浩宇\AppData\Local\Temp\oh-my-pi`（详见 `docs/RESEARCH_OHMY_PI_DSH_COMPACTION.md`）
 - dsh clone：`C:\Users\王浩宇\AppData\Local\Temp\deepseek-harness`
 - 当前仓库根因：`demo/live_agent.py` / `src/agent_harness/web/app.py` / `web/src/hooks/useSession.ts`
-- 已实现长期记忆：`src/agent_harness/memory/`（68 测试通过）
+- 已实现长期记忆：`src/agent_harness/memory/`（68 测试通过 — V1 时期读数，对应测试已随 #1491 退役）
 - 工程规格：`goal/Lightweight_Observable_Agent_Harness_Spec/docs/spec/`
 - 架构不变量：`AGENTS.md` §7

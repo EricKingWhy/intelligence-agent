@@ -193,8 +193,8 @@ class _CheckpointSpy:
     """记录边界 + **保存那一刻**最后一条已持久化事件（顺序证据）。
 
     `order` 是与 `_MemorySpy` **共享**的同一根时间线：两个替身各写各的 list 时，
-    "记的都是当时最后一条事件类型"会恒等（`_write_memories` 不落事件），
-    于是两条断言都锁不住彼此的先后（实测：把记忆抽取挪到 checkpoint 之后，
+    "记的都是当时最后一条事件类型"会恒等（记忆形成通知不落事件），
+    于是两条断言都锁不住彼此的先后（实测：把记忆通知挪到 checkpoint 之后，
     各写各的版本全绿）。共享一根线才能钉住"终态 → 记忆 → checkpoint"这个三元序。
     """
 
@@ -209,18 +209,25 @@ class _CheckpointSpy:
 
 
 class _MemorySpy:
-    """`memory_writer` 替身：只记"提交了几次、提交了哪些类型"（不落任何存储）。
+    """V2 记忆形成通知替身：只记"通知了几次、带上了哪些事件类型、通知那一刻最后一条事件"。
 
     顺序证据同 `_CheckpointSpy`：往共享时间线里追加 `memory`。
     """
 
     def __init__(self, order: list[str] | None = None) -> None:
         self.submits: list[tuple[tuple[str, ...], str | None]] = []
+        self.statuses: list[str] = []
         self.order = order if order is not None else []
 
-    def submit(self, session: Session, events: list[Any]) -> None:
-        last = session.events[-1].type if session.events else None
-        self.submits.append((tuple(e.type for e in events), last))
+    async def notify_run_finished(
+        self, *, session_id: str, run_id: str, terminal_status: str,
+        events: list[Any], **_kwargs: Any,
+    ) -> None:
+        self.statuses.append(terminal_status)
+        self.submits.append((
+            tuple(e.type for e in events),
+            events[-1].type if events else None,
+        ))
         self.order.append("memory")
 
 
@@ -237,16 +244,16 @@ def session(tmp_path: Any) -> Session:
 
 
 def _runtime(
-    *, memory_writer: Any = None, checkpoint_policy: Any = None,
+    *, memory_formation: Any = None, checkpoint_policy: Any = None,
 ) -> AgentRuntime:
-    """只用来提供 `_write_memories` / `_save_checkpoint` 两个钩子。
+    """只用来提供记忆形成接缝 / `_save_checkpoint` 两个钩子。
 
     `model=object()`：终结臂不碰模型（臂在 loop 之外，模型调用早已结束/失败）。
     """
     registry = ToolRegistry()
     return AgentRuntime(
         model=object(), registry=registry, executor=ToolExecutor(registry),
-        memory_writer=memory_writer, checkpoint_policy=checkpoint_policy,
+        memory_formation=memory_formation, checkpoint_policy=checkpoint_policy,
     )
 
 
@@ -298,11 +305,11 @@ class _ArmsKit:
 
 
 def _kit(
-    session: Session, *, memory_writer: Any = None, checkpoint_policy: Any = None,
+    session: Session, *, memory_formation: Any = None, checkpoint_policy: Any = None,
     **kw: Any,
 ) -> _ArmsKit:
     return _ArmsKit(
-        _runtime(memory_writer=memory_writer, checkpoint_policy=checkpoint_policy),
+        _runtime(memory_formation=memory_formation, checkpoint_policy=checkpoint_policy),
         session, **kw,
     )
 
@@ -547,16 +554,16 @@ def test_cancel_reason_defaults_to_cancelled_and_asks_the_supplier(session: Sess
 async def test_completed_arm_order_terminal_then_memory_then_checkpoint(
     session: Session,
 ) -> None:
-    """终态 → 记忆抽取 → 镜像 → FINAL_COMPLETED 边界 → 结果。
+    """终态 → 记忆形成通知 → 镜像 → FINAL_COMPLETED 边界 → 结果。
 
-    三元序用**共享时间线**钉死：两个替身各写各的 list 时，"提交/保存那一刻的最后一条
-    事件"恒为 `run/completed`（`_write_memories` 不落事件）⇒ 断言看不出记忆与 checkpoint
-    谁先谁后（实测：把记忆抽取挪到 checkpoint 之后仍全绿）。共享一根 `order` 才有区分力。
+    三元序用**共享时间线**钉死：两个替身各写各的 list 时，"通知/保存那一刻的最后一条
+    事件"恒为 `run/completed`（记忆形成通知不落事件）⇒ 断言看不出记忆与 checkpoint
+    谁先谁后（实测：把记忆通知挪到 checkpoint 之后仍全绿）。共享一根 `order` 才有区分力。
     """
     order: list[str] = []
     memory = _MemorySpy(order)
     checkpoints = _CheckpointSpy(order)
-    kit = _kit(session, memory_writer=memory, checkpoint_policy=checkpoints)
+    kit = _kit(session, memory_formation=memory, checkpoint_policy=checkpoints)
     kit.usage_total["total_tokens"] = 42
     mark = len(session.events)
 
@@ -570,14 +577,14 @@ async def test_completed_arm_order_terminal_then_memory_then_checkpoint(
     assert terminal.data["final_text"] == "最终回答"
     assert terminal.data["usage_total"] == {"total_tokens": 42}
     assert terminal.run_id == RUN_ID, "终态事件必须挂在本次 run 上（run_id 无第二来源）"
-    # 记忆抽取：提交一次，且提交那一刻终态已落盘
+    # 记忆形成：通知一次，终态是 `completed`，且通知带上的事件里终态已落盘
     assert len(memory.submits) == 1
     submitted_types, last_at_submit = memory.submits[0]
     assert RUN_COMPLETED in submitted_types
     assert last_at_submit == RUN_COMPLETED
     # checkpoint：FINAL_COMPLETED，且保存时终态已落盘
     assert checkpoints.saves == [("FINAL_COMPLETED", RUN_COMPLETED)]
-    # 三元序：记忆抽取在 checkpoint 之前（抖动这一序必须让本行变红）
+    # 三元序：记忆形成通知在 checkpoint 之前（抖动这一序必须让本行变红）
     assert order == ["memory", "checkpoint:FINAL_COMPLETED"]
     # 结果：run() 的返回值载体（status 用状态常量，不是自由文本）
     assert len(kit.result_holder) == 1
@@ -600,7 +607,7 @@ async def test_failed_run_arm_writes_reason_and_stops_at_one_terminal(
 ) -> None:
     """`reason` 同时喂 tracer / run/failed / AgentRunResult.status，且只终结一次。"""
     memory = _MemorySpy()
-    kit = _kit(session, memory_writer=memory)
+    kit = _kit(session, memory_formation=memory)
     mark = len(session.events)
 
     emitted = await _drain(
@@ -619,7 +626,8 @@ async def test_failed_run_arm_writes_reason_and_stops_at_one_terminal(
     assert kit.tracer.calls == [
         ("run_failed", {"reason": STATUS_IDENTICAL_TOOL_FAILURE_LOOP}),
     ]
-    assert memory.submits[0][1] == RUN_FAILED, "记忆抽取要在终态落盘之后"
+    assert memory.statuses == [STATUS_IDENTICAL_TOOL_FAILURE_LOOP]
+    assert memory.submits[0][1] == RUN_FAILED, "记忆形成要在终态落盘之后"
 
     # 单终态不变量：再调一次不得补第二条终结（双终结 = 历史不可对账）
     before = len(session.events)
@@ -655,7 +663,7 @@ async def test_pause_arm_is_nonterminal_and_closes_the_execution(
 
     model = _FailingCloseoutModel()
     memory = _MemorySpy()
-    kit = _kit(session, memory_writer=memory)
+    kit = _kit(session, memory_formation=memory)
     kit.runtime._raw_model = model
     mark = len(session.events)
     launch = LaunchRunBudget(consumed=BudgetConsumed(agent_turns=2))
@@ -683,7 +691,7 @@ async def test_pause_arm_is_nonterminal_and_closes_the_execution(
     assert kit.result_holder[0].status == STATUS_PAUSED
     # 暂停不产生终态归因：run 尚未终结，tracer 的终态调用留给真正的终态
     assert kit.tracer.calls == []
-    # 记忆形成只认终态（白名单无 paused）：暂停一次提交都不该有
+    # 记忆形成只认终态（白名单无 paused）：暂停一次通知都不该有
     assert memory.submits == []
 
     # 收口已落盘 ⇒ 后续失败臂不得再补终态（单终态不变量的执行层落点）
@@ -720,8 +728,8 @@ def _context_pause_launch() -> LaunchRunBudget:
 
 
 @pytest.mark.asyncio
-async def test_context_exceeded_arm_skips_memory_writeback(session: Session) -> None:
-    """模型从未被调用 ⇒ 没有可抽取的对话内容，跳过 writeback（0 次是证据）。
+async def test_context_exceeded_arm_skips_memory_formation(session: Session) -> None:
+    """模型从未被调用 ⇒ 没有可抽取的对话内容，跳过记忆形成通知（0 次是证据）。
 
     #348 起：收口是**非终态** `run/paused`（reason 经 `reason_for_dimension` 自动
     = budget_exhausted，trigger_dimension = max_context_tokens）。`#567` 裁决 B：
@@ -730,7 +738,7 @@ async def test_context_exceeded_arm_skips_memory_writeback(session: Session) -> 
     收口就是一条干净的 `run/paused`，零请求零消耗。
     """
     memory = _MemorySpy()
-    kit = _kit(session, memory_writer=memory)
+    kit = _kit(session, memory_formation=memory)
 
     emitted = await _drain(
         kit.runtime._terminal_context_exceeded(
