@@ -289,25 +289,72 @@ class _ReplayCohort:
 #: 这是**进程级永久表**（不淘汰）：生产按设置 root 唯一，条目数 = 1；只有
 #: 测试 / 多实例会积累，规模可控，不为此引入淘汰（独立审查 A-6/B-12）。
 _STORES: dict[str, BoardProjectionStore] = {}
+#: 已封闸的 store 根（``str(Path(root).resolve())``）。**按根、单向**：封闸之后该根
+#: 之下**任何**实例（含尚未创建的那个）都不再写 sidecar。只封"已存在的实例"不够：
+#: 写者由 ``Session`` 的 executor 线程 fire-and-forget 派发，store 实例是在写者真正
+#: 开始执行时才惰性创建的（``get_board_projection_store``），于是"已派发、未开始"的
+#: 写者在按实例快照时既不在 ``_STORES`` 也不在在途计数里（#1713 审查 S-1）。
+_SEALED_ROOTS: set[str] = set()
 _STORES_LOCK = threading.Lock()
 
+#: 封闸等待在途写落定的默认上限（秒）。
+#:
+#: 依据：一次 sidecar 写 = 一次 ``mkstemp`` + 一次小 JSON 落盘 + 一次 ``fsync``，
+#: 实测 ms 级；``Session`` 派发用的是默认 executor，线程数 ``min(32, cpu+4)``，
+#: 排队上界与并发度同阶。5s 留了约三个数量级余量，同时远小于 runner 的单次尝试
+#: 上限 900s（``runner.ATTEMPT_TIMEOUT``），不会把一次失败尝试拖成第二个超时面。
+#: 超时**不改变**任何判定语义：调用方仍按自己的判据（例如目录是否真被删掉）定论。
+SIDECAR_DRAIN_TIMEOUT = 5.0
 
-def drain_board_projection_writes(root: Path | str, timeout: float = 5.0) -> bool:
-    """封闸并等 ``root`` 之下的看板 sidecar 写者落定（#1713）。
 
-    ``live_gate`` 的一次性工作区在删目录前调用：写者是 ``Session`` 的 executor
-    线程（fire-and-forget），删除方不持有它。单例表按 ``Path.resolve()`` 分片，
-    没有"按键前缀查"的公开面，故这里按**根包含关系**筛（``is_relative_to``）——
-    工作区自己建的 store 根一定在它下面，不误封同进程的其它会话根。
-    ``timeout`` 用尽返回 False，调用方的删除核实照旧判 FAIL（判据不变）。
-    """
-    target = Path(root).resolve()
+def _root_is_under(key: str, root_key: str) -> bool:
+    """``key`` 是 ``root_key`` 自身或其后代（两者都已是 resolved 字符串，无 syscall）。"""
+    return key == root_key or key.startswith(root_key + os.sep)
+
+
+def _sealed_locked(root_key: str) -> bool:
+    """``root_key`` 是否已被封闸（**调用方必须已持有** ``_STORES_LOCK``）。"""
+    return any(_root_is_under(root_key, sealed) for sealed in _SEALED_ROOTS)
+
+
+def _root_sealed(root_key: str) -> bool:
     with _STORES_LOCK:
+        return _sealed_locked(root_key)
+
+
+def seal_board_projection_writes(
+    root: Path | str, timeout: float = SIDECAR_DRAIN_TIMEOUT,
+) -> bool:
+    """封闸 ``root`` 之下的看板 sidecar 写、并等在途写落定；返回是否排空。
+
+    契约（通用语义，不绑定任何调用方）：
+
+    * **按根**：封闸后 ``root`` 之下所有 ``BoardProjectionStore`` 实例——包括在封闸
+      之后才被惰性创建的——都不再写 sidecar（``_begin_sidecar_write`` 直接放弃）。
+    * **单向、永久**：没有解封面。**硬约束**：``root`` 必须是一次性、调用后即将删除
+      的目录。对长期复用的 root 调用会让它永久失去 sidecar 缓存（投影本身仍正确：
+      sidecar 只是缓存，下一次 ``get()`` 从事件流重放自愈，但会静默退化）。
+    * **不吞在途**：已登记在途的写会被等到落定；``timeout`` 内没等到就返回
+      ``False``。返回值只表示"是否排空"，不改变调用方的判定语义。**超时臂的残余
+      窗口**：封闸之后新写者一律被拒，但已登记在途的那一个若在调用方核实目录
+      （如 ``not root.exists()``）**之后**才完成，理论上可留下"记录已删、实际残留"。
+      本模块不替调用方兜底这一点——它只能在"核实与删除"之间靠排空把窗口收窄到
+      ``timeout`` 之外；残留的最后判据仍是调用方的目录核实。
+    * **每个命中实例都会被封**（列表推导而非 ``all()`` 的短路聚合——封闸有副作用，
+      一个实例超时不能让其余实例漏封）。
+
+    ``live_gate`` 的一次性工作区在删目录前调用它（``workspace.teardown``）；其它
+    一次性目录的销毁方也可用同一契约。
+    """
+    target = str(Path(root).resolve())
+    with _STORES_LOCK:
+        _SEALED_ROOTS.add(target)
         stores = [
-            store for store in _STORES.values()
-            if Path(store._root).resolve().is_relative_to(target)
+            instance for key, instance in _STORES.items()
+            if _root_is_under(key, target)
         ]
-    return all(store.drain(timeout=timeout) for store in stores)
+    results = [instance.drain(timeout=timeout) for instance in stores]
+    return all(results)
 
 
 def get_board_projection_store(store: JsonlSessionStore) -> BoardProjectionStore:
@@ -320,7 +367,9 @@ def get_board_projection_store(store: JsonlSessionStore) -> BoardProjectionStore
     with _STORES_LOCK:
         instance = _STORES.get(key)
         if instance is None:
-            instance = BoardProjectionStore(store)
+            instance = BoardProjectionStore(
+                store, root_key=key, sealed=_sealed_locked(key),
+            )
             _STORES[key] = instance
         return instance
 
@@ -350,9 +399,26 @@ class BoardProjectionStore:
     一次，其余共享同一结果。
     """
 
-    def __init__(self, store: JsonlSessionStore) -> None:
+    def __init__(
+        self,
+        store: JsonlSessionStore,
+        *,
+        root_key: str | None = None,
+        sealed: bool | None = None,
+    ) -> None:
         self._store = store
         self._root = store._root
+        #: `str(Path(store._root).resolve())` —— 进程级单例的键。测试可直接构造实例，
+        #: 那时自己算一次（生产路径由 `get_board_projection_store` 在持有注册表锁时
+        #: 传入，避免构造期再取一次那把非可重入的锁）。
+        self._root_key = root_key or str(Path(store._root).resolve())
+        #: 构造那一刻本根是否已封闸（`seal_board_projection_writes`）。**决定一次**：
+        #: 封闸发生在构造之后时，`seal_board_projection_writes` 的快照一定已经包含本
+        #: 实例并会 `drain` 它——两条路都在 `_STORES_LOCK` 下分出先后，所以热路径
+        #: （每次 sidecar 写）不需要再查进程级表。
+        self._sidecar_closed = (
+            _root_sealed(self._root_key) if sealed is None else sealed
+        )
         # session_id -> (projection, events 文件戳)。戳用于识别「另一个写者
         # 追加过」——内存命中也不能越过外部追加。
         self._cache: dict[str, tuple[BoardProjection, tuple[int, int]]] = {}
@@ -369,7 +435,6 @@ class BoardProjectionStore:
         # 判 FAIL（CI 上 4/11 的现场连 sidecar 报错都没有）。
         self._sidecar_cond = threading.Condition(self._state_lock)
         self._sidecar_inflight = 0
-        self._sidecar_closed = False
 
     # ── 缓存 / 锁的分片 ─────────────────────────────────────────────────
 
@@ -855,7 +920,16 @@ class BoardProjectionStore:
             self._end_sidecar_write()
 
     def _begin_sidecar_write(self) -> bool:
-        """登记一次在途写；已封闸（``drain`` 已开始）则拒绝新写。
+        """登记一次在途写；本实例已封闸则拒绝新写。
+
+        封闸状态来自两处，构造时合成一个布尔（``_sidecar_closed``），热路径因此
+        只有一次本地判读：
+
+        * 构造时按**本根**是否已封闸决定一次（见 ``__init__`` 与 ``_sealed_locked``）
+          ——写者可能在本实例**创建之前**就派发了（store 是 executor 线程上惰性创建
+          的），按实例快照封闸抓不到它（#1713 审查 S-1）；
+        * 构造之后才发生的封闸走另一条路：``seal_board_projection_writes`` 在同一把
+          注册表锁下快照实例并 ``drain``，两条路必有一条命中。
 
         闸取 ``_state_lock``，而调用方此时已持 store 的会话锁（``_persist`` 只在
         ``_view_matches_disk`` 的临界区内被调用）——顺序是 store 锁 → ``_state_lock``，
@@ -872,14 +946,18 @@ class BoardProjectionStore:
             self._sidecar_inflight -= 1
             self._sidecar_cond.notify_all()
 
-    def drain(self, timeout: float = 5.0) -> bool:
-        """封闸并等在途 sidecar 写落定；返回是否在 ``timeout`` 内排空。
+    def drain(self, timeout: float = SIDECAR_DRAIN_TIMEOUT) -> bool:
+        """封闸本实例并等在途 sidecar 写落定；返回是否在 ``timeout`` 内排空。
 
-        一次性工作区销毁前调用（``live_gate.workspace`` 的 ``teardown``，见
-        ``drain_board_projection_writes``）。封闸是**单向**的：排空后本实例不再写
-        sidecar——那正是删除方的意图（目录即将不存在；sidecar 只是缓存，下一次
-        ``get()`` 从事件流重放自愈）。不封闸的话，排队中的 executor 写者会在
-        ``rmtree``/``rmdir`` 之后把 ``board_state.json`` 重建进已删目录（#1713）。
+        单个实例的封闸能力；**按根**的完整封闸（含尚未创建的实例）用模块级
+        ``seal_board_projection_writes``。封闸是**单向、永久**的：排空后本实例不再写
+        sidecar——删除方即将销毁目录，sidecar 只是缓存，下一次 ``get()`` 从事件流
+        重放自愈。不封闸的话，排队中的 executor 写者会在 ``rmtree``/``rmdir`` 之后把
+        ``board_state.json`` 重建进已删目录（#1713）。
+
+        **前置条件**：封闸对象的根必须是"调用后即将删除"的一次性目录（见
+        ``seal_board_projection_writes`` 的硬约束）。超时返回 ``False`` 只表示没排空，
+        不改变调用方的判定语义。
         """
         with self._sidecar_cond:
             self._sidecar_closed = True
