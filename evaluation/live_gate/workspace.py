@@ -29,6 +29,7 @@ from pathlib import Path
 
 from agent_harness.sandbox.base import Sandbox
 from agent_harness.sandbox.local import LocalSubprocessSandbox
+from agent_harness.session.board_projection import drain_board_projection_writes
 from evaluation.live_gate.schema import SandboxRecord
 
 #: 本票的证据只用生产默认后端（`local`）。Docker 后端**另有**覆盖（见 scope.does_not_cover）：
@@ -110,6 +111,15 @@ class DisposableWorkspace:
         """
         steps = ["sandbox.delete"]
         raised = ""
+        # teardown 前先在途的看板 sidecar 写落定（#1713）：它们是 executor 线程上的
+        # fire-and-forget 写者，`sandbox.delete()` / `_force_remove()` 都管不到它们；
+        # 不排空就会在删除之后把 `board_state.json` 重建进已删目录 ⇒ 本轮
+        # `deleted=False` ⇒ 取证卫生 FAIL（CI 上 4/11 的现场连 sidecar 报错都没有：
+        # 放行后 `is_dir()` 重判直接返回）。排空超时**不改判据**：下面照旧核实目录。
+        if not drain_board_projection_writes(self.root):
+            # 只记**异常**那一支：正常路径的步骤串保持既有形状（消费方已按它断言），
+            # 而排空发生在 `sandbox.delete` 之前，故标记拼在队首，不伪装成后置步骤。
+            steps.insert(0, "sidecar-drain(timeout)")
         try:
             self.sandbox.delete()
         except Exception as error:  # noqa: BLE001 - 删除失败不是异常面，是**要记录的事实**

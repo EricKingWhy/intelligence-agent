@@ -292,6 +292,24 @@ _STORES: dict[str, BoardProjectionStore] = {}
 _STORES_LOCK = threading.Lock()
 
 
+def drain_board_projection_writes(root: Path | str, timeout: float = 5.0) -> bool:
+    """封闸并等 ``root`` 之下的看板 sidecar 写者落定（#1713）。
+
+    ``live_gate`` 的一次性工作区在删目录前调用：写者是 ``Session`` 的 executor
+    线程（fire-and-forget），删除方不持有它。单例表按 ``Path.resolve()`` 分片，
+    没有"按键前缀查"的公开面，故这里按**根包含关系**筛（``is_relative_to``）——
+    工作区自己建的 store 根一定在它下面，不误封同进程的其它会话根。
+    ``timeout`` 用尽返回 False，调用方的删除核实照旧判 FAIL（判据不变）。
+    """
+    target = Path(root).resolve()
+    with _STORES_LOCK:
+        stores = [
+            store for store in _STORES.values()
+            if Path(store._root).resolve().is_relative_to(target)
+        ]
+    return all(store.drain(timeout=timeout) for store in stores)
+
+
 def get_board_projection_store(store: JsonlSessionStore) -> BoardProjectionStore:
     """按 ``store._root`` 取进程级单例（``Session.__init__`` 不新增参数）。
 
@@ -345,6 +363,13 @@ class BoardProjectionStore:
         # #1305：投影更新后的脏通知（板级 WS 推送的触发源）。只在触发集命中时
         # 调用；无监听器时零开销（空元组遍历）。
         self._dirty_listeners: list[Callable[[], None]] = []
+        # #1713：sidecar 写者的在途计数 + 封闸。一次性工作区（live_gate）在
+        # teardown 删目录前调 ``drain`` 等这些写者落定，否则它们在 rmdir 之后把
+        # ``board_state.json`` 重建进已删目录 ⇒ ``root.exists()`` 为真 ⇒ 取证卫生
+        # 判 FAIL（CI 上 4/11 的现场连 sidecar 报错都没有）。
+        self._sidecar_cond = threading.Condition(self._state_lock)
+        self._sidecar_inflight = 0
+        self._sidecar_closed = False
 
     # ── 缓存 / 锁的分片 ─────────────────────────────────────────────────
 
@@ -796,30 +821,68 @@ class BoardProjectionStore:
         ``events.jsonl``），本轮不做清理。
         """
         path = self._store.board_state_path(session_id)
-        if not path.parent.is_dir():
+        if not self._begin_sidecar_write():
             return
-        payload = {
-            "product_state": projection.product_state,
-            "product_state_changed_at": projection.product_state_changed_at,
-            "attention_kind": projection.attention_kind,
-            "attention_summary": projection.attention_summary,
-            "last_user_message": projection.last_user_message,
-            "last_agent_message": projection.last_agent_message,
-            "projection_seq": projection.projection_seq,
-            "events_size": stamp[0],
-            "events_mtime_ns": stamp[1],
-        }
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=path.name + ".", suffix=".tmp", dir=path.parent
-        )
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(payload, fh, ensure_ascii=False, sort_keys=True, indent=2)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, path)
-        except BaseException:
-            with suppress(OSError):
-                os.unlink(tmp_name)
-            raise
+            if not path.parent.is_dir():
+                return
+            payload = {
+                "product_state": projection.product_state,
+                "product_state_changed_at": projection.product_state_changed_at,
+                "attention_kind": projection.attention_kind,
+                "attention_summary": projection.attention_summary,
+                "last_user_message": projection.last_user_message,
+                "last_agent_message": projection.last_agent_message,
+                "projection_seq": projection.projection_seq,
+                "events_size": stamp[0],
+                "events_mtime_ns": stamp[1],
+            }
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=path.name + ".", suffix=".tmp", dir=path.parent
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(payload, fh, ensure_ascii=False, sort_keys=True, indent=2)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, path)
+            except BaseException:
+                with suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+        finally:
+            self._end_sidecar_write()
+
+    def _begin_sidecar_write(self) -> bool:
+        """登记一次在途写；已封闸（``drain`` 已开始）则拒绝新写。
+
+        闸取 ``_state_lock``，而调用方此时已持 store 的会话锁（``_persist`` 只在
+        ``_view_matches_disk`` 的临界区内被调用）——顺序是 store 锁 → ``_state_lock``，
+        与 ``_lock_for`` 等其它路径同向（没有任何路径持 ``_state_lock`` 再去取 store 锁）。
+        """
+        with self._sidecar_cond:
+            if self._sidecar_closed:
+                return False
+            self._sidecar_inflight += 1
+            return True
+
+    def _end_sidecar_write(self) -> None:
+        with self._sidecar_cond:
+            self._sidecar_inflight -= 1
+            self._sidecar_cond.notify_all()
+
+    def drain(self, timeout: float = 5.0) -> bool:
+        """封闸并等在途 sidecar 写落定；返回是否在 ``timeout`` 内排空。
+
+        一次性工作区销毁前调用（``live_gate.workspace`` 的 ``teardown``，见
+        ``drain_board_projection_writes``）。封闸是**单向**的：排空后本实例不再写
+        sidecar——那正是删除方的意图（目录即将不存在；sidecar 只是缓存，下一次
+        ``get()`` 从事件流重放自愈）。不封闸的话，排队中的 executor 写者会在
+        ``rmtree``/``rmdir`` 之后把 ``board_state.json`` 重建进已删目录（#1713）。
+        """
+        with self._sidecar_cond:
+            self._sidecar_closed = True
+            return self._sidecar_cond.wait_for(
+                lambda: self._sidecar_inflight == 0, timeout=timeout,
+            )
