@@ -318,8 +318,23 @@ def _sealed_locked(root_key: str) -> bool:
 
 
 def _root_sealed(root_key: str) -> bool:
-    with _STORES_LOCK:
+    """读进程级封闸表（未持锁入口）；在持锁上下文里调用会**报错**而不是永久死锁。
+
+    ``_STORES_LOCK`` 是非可重入的 ``threading.Lock``；``BoardProjectionStore``
+    允许测试传 ``sealed=None`` 时自查本表（#1713 N-3）。若那一刻恰好已持有同一把
+    锁，朴素 ``with`` 会让**所有**看板写路径共用的注册表锁永久挂死。带时限的
+    ``acquire`` 把这种"自己等自己"变成可在栈上看见的 RuntimeError；正常跨线程
+    争用只会短暂等待，行为不变。
+    """
+    if not _STORES_LOCK.acquire(timeout=0.1):
+        raise RuntimeError(
+            "_STORES_LOCK 不可重入：持锁时不要构造 sealed=None 的 "
+            "BoardProjectionStore（显式传 sealed，或先出锁）"
+        )
+    try:
         return _sealed_locked(root_key)
+    finally:
+        _STORES_LOCK.release()
 
 
 def seal_board_projection_writes(
@@ -429,10 +444,11 @@ class BoardProjectionStore:
         # #1305：投影更新后的脏通知（板级 WS 推送的触发源）。只在触发集命中时
         # 调用；无监听器时零开销（空元组遍历）。
         self._dirty_listeners: list[Callable[[], None]] = []
-        # #1713：sidecar 写者的在途计数 + 封闸。一次性工作区（live_gate）在
-        # teardown 删目录前调 ``drain`` 等这些写者落定，否则它们在 rmdir 之后把
-        # ``board_state.json`` 重建进已删目录 ⇒ ``root.exists()`` 为真 ⇒ 取证卫生
-        # 判 FAIL（CI 上 4/11 的现场连 sidecar 报错都没有）。
+        # #1713：sidecar 写者的在途计数 + 封闸。销毁一次性根的一方在删目录前调
+        # 模块级 ``seal_board_projection_writes``（按根封闸 + 逐个 ``drain`` 等在途
+        # 写落定；``live_gate.workspace.teardown`` 是当前调用方），否则写者会在
+        # rmdir 之后把 ``board_state.json`` 重建进已删目录 ⇒ ``root.exists()`` 为真
+        # ⇒ 取证卫生判 FAIL（CI 上 4/11 的现场连 sidecar 报错都没有）。
         self._sidecar_cond = threading.Condition(self._state_lock)
         self._sidecar_inflight = 0
 

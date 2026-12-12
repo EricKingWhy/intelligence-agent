@@ -16,6 +16,7 @@ from typing import Self
 import pytest
 
 from agent_harness.sandbox.local import LocalSubprocessSandbox
+from agent_harness.session import session as session_mod
 from evaluation.live_gate import repo
 from evaluation.live_gate.workspace import (
     SUPPORTED_BACKENDS,
@@ -120,8 +121,10 @@ class _HeldSidecarWrite:
 
     `park` 决定停在哪：
     - `"mkstemp"`：`is_dir()` 已通过、`mkstemp` 之前 —— CI 上重建进已删目录的窗口；
-    - `"before-store"`：写者线程已开始、**store 尚未创建**之前 —— `drain` 按实例
-      快照看不到它的派发窗口（审查 S-1）。
+    - `"before-store"`：写者线程已开始、`get_board_projection_store` **尚未调用**
+      之前（停 `Session._update_board_projection` 入口）—— 这就是 S-1 的"已派发、
+      store 未建"窗口。⚠ 停这里必须**不**预先构造 store（否则停的不是这个窗口，
+      见 #1713 复审 N-1）。
 
     放行点是**两个 rendezvous 之一**：`drain` 进入等待前，或会话目录的 `rmdir`
     被调用时（先到先放行）。后者会**等写者真的落盘**再放行 `rmdir`，于是"没有排空"
@@ -142,12 +145,15 @@ class _HeldSidecarWrite:
         self.entered = threading.Event()
         self.released = threading.Event()
         self.writer_finished = threading.Event()
+        #: `_end_sidecar_write` 入口即置位 ⇒ "写者已落定"与 `drain` 谓词同刻。
+        self.write_released = threading.Event()
         self.released_by = ""
         self._session_dir: str | None = None
         original_mkstemp = bp.tempfile.mkstemp
         original_drain = bp.BoardProjectionStore.drain
-        original_update = bp.BoardProjectionStore.update_from_events
         original_write_sidecar = bp.BoardProjectionStore._write_sidecar
+        original_end_sidecar = bp.BoardProjectionStore._end_sidecar_write
+        original_update_projection = session_mod.Session._update_board_projection
         original_rmdir = os.rmdir
 
         def observed_write_sidecar(store_self, *args, **kwargs):
@@ -157,19 +163,30 @@ class _HeldSidecarWrite:
                 if self.armed:
                     self.writer_finished.set()
 
+        def observed_end_sidecar(store_self, *args, **kwargs):
+            # 置位**先于**原始的 `_end_sidecar_write`：`drain` 的谓词
+            # `_sidecar_inflight == 0` 只可能在原始 `_end` 之后成立，于是
+            # `write_released.is_set()` ⇒ 该谓词已满足，观测与谓词严格同刻
+            # （#1713 复审 N-2：置位晚于 `_end` 会有假红窗口）。
+            if self.armed:
+                self.write_released.set()
+            return original_end_sidecar(store_self, *args, **kwargs)
+
+        def held_update_projection(session_self, event, events):
+            # 停在 `_update_board_projection` 入口 ⇒ 此时 `get_board_projection_store`
+            # 还没被调用，store **确实尚未创建**（#1713 复审 N-1）。
+            if self.armed and self.park == "before-store":
+                self.entered.set()
+                if not self.released.wait(timeout=10):
+                    raise TimeoutError("test never released the sidecar writer")
+            return original_update_projection(session_self, event, events)
+
         def held_mkstemp(*args, **kwargs):
             if self.armed:
                 self.entered.set()
                 if not self.released.wait(timeout=10):
                     raise TimeoutError("test never released the sidecar writer")
             return original_mkstemp(*args, **kwargs)
-
-        def held_update(store_self, *args, **kwargs):
-            if self.armed and self.park == "before-store":
-                self.entered.set()
-                if not self.released.wait(timeout=10):
-                    raise TimeoutError("test never released the sidecar writer")
-            return original_update(store_self, *args, **kwargs)
 
         def observing_drain(store_self, timeout: float = 5.0):
             self._release("drain")
@@ -183,9 +200,14 @@ class _HeldSidecarWrite:
             return original_rmdir(path, *args, **kwargs)
 
         monkeypatch.setattr(bp.tempfile, "mkstemp", held_mkstemp)
-        monkeypatch.setattr(bp.BoardProjectionStore, "update_from_events", held_update)
         monkeypatch.setattr(
             bp.BoardProjectionStore, "_write_sidecar", observed_write_sidecar,
+        )
+        monkeypatch.setattr(
+            bp.BoardProjectionStore, "_end_sidecar_write", observed_end_sidecar,
+        )
+        monkeypatch.setattr(
+            session_mod.Session, "_update_board_projection", held_update_projection,
         )
         monkeypatch.setattr(bp.BoardProjectionStore, "drain", observing_drain)
         monkeypatch.setattr(os, "rmdir", observing_rmdir)
@@ -206,12 +228,18 @@ class _HeldSidecarWrite:
         self.released.set()
 
 
+def _jsonl_store(workspace):
+    """本工作区 root 的 JSONL store；**不**预先创建看板投影实例（#1713 复审 N-1）。"""
+    from agent_harness.session import JsonlSessionStore
+
+    return JsonlSessionStore(root=workspace.root / "sessions")
+
+
 def _store_for(workspace) -> tuple[object, object]:
     """本工作区 root 对应的 store 与看板投影实例（**只**这一对，不碰全局表其余条目）。"""
-    from agent_harness.session import JsonlSessionStore
     from agent_harness.session.board_projection import get_board_projection_store
 
-    store = JsonlSessionStore(root=workspace.root / "sessions")
+    store = _jsonl_store(workspace)
     return store, get_board_projection_store(store)
 
 
@@ -249,7 +277,9 @@ def test_teardown_waits_for_inflight_board_sidecar_write(
         original_delete = workspace.sandbox.delete
 
         def observing_delete() -> None:
-            writer_settled_at_delete.append(held.writer_finished.is_set())
+            # `write_released` 在 `_end_sidecar_write` 入口置位，与 `drain` 的谓词
+            # `_sidecar_inflight == 0` 严格同刻（#1713 复审 N-2）。
+            writer_settled_at_delete.append(held.write_released.is_set())
             return original_delete()
 
         monkeypatch.setattr(workspace.sandbox, "delete", observing_delete)
@@ -269,17 +299,27 @@ def test_teardown_covers_a_writer_dispatched_before_its_store_existed(
 ) -> None:
     """#1713 审查 S-1：store 在 executor 线程上**惰性创建**，按实例快照的排空抓不到它。
 
-    `Session.start` 在运行中的 loop 内 ⇒ 看板写经 `run_in_executor` 派发；写者线程
-    停在 **store 创建之前**。释放点是 `_force_remove` 取完会话目录列表之后（此时
-    `board_state.json` 不在列表里）——写者在那一刻落盘就会把目录重建回来。
-    修复前：`deleted=False` + 残留（票面同族）；修复后：按根封闸，写者被拒，目录干净。
+    本用例**不预先构造**看板投影实例（#1713 复审 N-1）：`Session.start` 在运行中的
+    loop 内 ⇒ 看板写经 `run_in_executor` 派发；写者线程停在
+    `Session._update_board_projection` **入口**，即在 `get_board_projection_store`
+    之前 —— 此刻进程级表里本根确实没有实例（用例内直接断言）。
+    释放点是 `_force_remove` 取完会话目录列表之后（此时 `board_state.json` 不在
+    列表里）——写者在那一刻创建 store 并落盘就会把目录重建回来。
+    修复前（按实例快照）：`deleted=False` + 残留（票面同族）；修复后：按根封闸，
+    写者出生即封、拒绝落盘，目录干净。
+
+    鉴别力：变异 **M0**（= 上一版实现：按实例快照 + 等待，无按根表、构造期不继承）
+    与 **M5**（只去掉构造期继承）、**M3**（等待但不封闸）下本用例都红在
+    `deleted=False` + `sessions/s/board_state.json` 残留（票面同族签名）；修复树绿。
     """
     from agent_harness.session import Session
+    from agent_harness.session import board_projection as bp
 
     workspace = create_workspace()
     held = _HeldSidecarWrite(monkeypatch, park="before-store")
     original_walk = os.walk
     released = threading.Event()
+    store_key = str((workspace.root / "sessions").resolve())
 
     def releasing_walk(top, *args, **kwargs):
         for root, dirs, files in original_walk(top, *args, **kwargs):
@@ -301,16 +341,18 @@ def test_teardown_covers_a_writer_dispatched_before_its_store_existed(
 
     async def start_and_teardown():
         held.armed = True
-        Session.start(
-            _store_for(workspace)[0], session_id="s", cwd=workspace.root / "workspace",
-        )
         held.watch("s", workspace)
+        Session.start(
+            _jsonl_store(workspace), session_id="s", cwd=workspace.root / "workspace",
+        )
         assert await asyncio.to_thread(held.entered.wait, 10), (
-            "写者必须已停在 store 创建之前"
+            "写者必须已停在 `_update_board_projection` 入口（store 尚未创建）"
+        )
+        assert bp._STORES.get(store_key) is None, (
+            "本根此刻不得已有看板投影实例——否则停的不是 S-1 的惰性创建窗口"
         )
         return workspace.teardown()
 
-    # `prev` 记录删除前后 root 的状态，便于在失败信息里看到残留
     with held:
         record = asyncio.run(start_and_teardown())
 
