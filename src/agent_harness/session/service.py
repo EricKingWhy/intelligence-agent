@@ -1366,7 +1366,8 @@ def _artifact_event_tool_call_ids(events: list[SessionEvent]) -> dict[str, str]:
     归属的权威事实在事件（GLOSSARY ``artifact/created``：业务事实，replay/fork 都需要）；
     同 ref 多条 creation 事件时取**最后一条非空**值（内容寻址同 id 重建会产生新的
     creation 事件）。空 ``None`` / ``""``（如 ``multiagent`` 写入的 ``tool_call_id=""``）
-    视同该事件无归属记录，留给调用方回落对象元数据。
+    视同该事件无归属记录，留给调用方回落对象元数据；非 ``str`` 值（如 ``123``）同样
+    视同无归属（判空依赖 ``isinstance(tcid, str)``）。
 
     与 :func:`_artifact_creation_seqs` 同源（同一事件集、同一过滤与 ``artifact_id``
     取值）：两条投影的扫描骨架刻意各写一份，但**口径必须一起改**——新增 creation

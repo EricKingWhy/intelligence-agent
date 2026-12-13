@@ -1173,6 +1173,8 @@ async def test_cleanup_conflict_event_wins(
     [
         (["tc-old", ""], "tc-old"),  # 先非空后空 → 保留早的非空
         (["", "tc-new"], "tc-new"),  # 先空后非空 → 取新的非空
+        # 两条都非空 → 取最后一条（区分「最后非空」与「第一非空」）
+        (["tc-old", "tc-new"], "tc-new"),
     ],
 )
 async def test_multiple_creation_events_tie_break_keeps_last_non_empty(
