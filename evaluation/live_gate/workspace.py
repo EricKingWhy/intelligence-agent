@@ -29,6 +29,7 @@ from pathlib import Path
 
 from agent_harness.sandbox.base import Sandbox
 from agent_harness.sandbox.local import LocalSubprocessSandbox
+from agent_harness.session.board_projection import seal_board_projection_writes
 from evaluation.live_gate.schema import SandboxRecord
 
 #: 本票的证据只用生产默认后端（`local`）。Docker 后端**另有**覆盖（见 scope.does_not_cover）：
@@ -110,6 +111,15 @@ class DisposableWorkspace:
         """
         steps = ["sandbox.delete"]
         raised = ""
+        # 删目录前先封闸并等在看板 sidecar 写者落定（#1713）。它们是 executor 线程上
+        # 的 fire-and-forget 写者，`sandbox.delete()` / `_force_remove()` 都管不到；
+        # 不排空就会在删除之后把 `board_state.json` 重建进已删目录 ⇒ `deleted=False`
+        # ⇒ 取证卫生 FAIL（CI 上 4/11 的现场连 sidecar 报错都没有：放行后 `is_dir()`
+        # 重判直接返回）。封闸按**根**生效，覆盖"已派发、store 尚未创建"的写者。
+        # 步骤串如实记真走过的步骤（`record.teardown` 的自述契约）：封闸总是真的执行了，
+        # 它发生在 `sandbox.delete` 之前，故拼在队首；超时另加后缀**但不改判据**。
+        sealed = seal_board_projection_writes(self.root)
+        steps.insert(0, "sidecar-seal" if sealed else "sidecar-seal(timeout)")
         try:
             self.sandbox.delete()
         except Exception as error:  # noqa: BLE001 - 删除失败不是异常面，是**要记录的事实**
