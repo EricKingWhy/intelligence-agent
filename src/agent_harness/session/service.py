@@ -1360,6 +1360,26 @@ def _artifact_refs_in_event(event: SessionEvent) -> list[tuple[str, str]]:
     return []
 
 
+def _artifact_event_tool_call_ids(events: list[SessionEvent]) -> dict[str, str]:
+    """ref → creation 事件里的 ``tool_call_id``（#1722；只收非空字符串）。
+
+    归属的权威事实在事件（GLOSSARY ``artifact/created``：业务事实，replay/fork 都需要）；
+    同 ref 多条 creation 事件时取**最后一条非空**值（内容寻址同 id 重建会产生新的
+    creation 事件）。空 ``None`` / ``""``（如 ``multiagent`` 写入的 ``tool_call_id=""``）
+    视同该事件无归属记录，留给调用方回落对象元数据。
+    """
+    result: dict[str, str] = {}
+    for event in events:
+        if event.type not in (ARTIFACT_CREATED, ARTIFACT_EXTERNALIZED):
+            continue
+        data = event.data if isinstance(event.data, dict) else {}
+        ref = data.get("artifact_id")
+        tcid = data.get("tool_call_id")
+        if isinstance(ref, str) and ref and isinstance(tcid, str) and tcid:
+            result[ref] = tcid
+    return result
+
+
 def _artifact_creation_seqs(events: list[SessionEvent]) -> dict[str, int]:
     """ref → 该 ref **最后一次** ARTIFACT_CREATED/ARTIFACT_EXTERNALIZED 的 seq。
 
@@ -5500,7 +5520,8 @@ class SessionService:
         每条引用按语义打 reason（#368 独立审查 P0-1）——**只有活引用阻断删除**：
 
         - ``birth_certificate``：artifact 自身的 creation 事件、以及产生它的那条
-          tool/result（``tool_call_id`` 与 artifact 元数据一致）——"出生证明"，
+          tool/result（``tool_call_id`` 与归属一致：#1722 起读 creation 事件，
+          事件缺失/为空才回落对象元数据）——"出生证明"，
           不阻断（只剩出生证明的 artifact 正是本票要清的对象）；
         - ``referenced``：其他引用该 artifact 的 tool/result——活引用，阻断；#1041
           起 `context/compaction_failed.artifact_ref`（摘要失败保存的 raw 恢复快照，
@@ -5535,7 +5556,7 @@ class SessionService:
             for ref, _tag in _artifact_refs_in_event(event)
         }
         birth_tool_call_ids = await self._artifact_birth_tool_call_ids(
-            session_id, tool_result_refs
+            session_id, tool_result_refs, events
         )
         fresh_evidence_ids = await self._fresh_evidence_ids(session_id, events)
 
@@ -5587,15 +5608,31 @@ class SessionService:
         return result
 
     async def _artifact_birth_tool_call_ids(
+        self, session_id: str, refs: set[str], events: list[SessionEvent]
+    ) -> dict[str, str | None]:
+        """ref → 出生证明 ``tool_call_id``（#1722 事件优先、元数据兜底）。
+
+        归属的权威事实在 ``artifact/created`` / ``artifact/externalized`` 事件
+        （GLOSSARY；``session/progress.py`` 同源投影）。事件里该 ref 的 ``tool_call_id``
+        为非空字符串时以其为准；事件缺失或字段为空（``None`` / ``""`` / 缺键）→
+        回落 ``store.load()`` 的对象元数据（Local 旁挂、S3 持久化；MinIO 恒 None）。
+        两来源都无值 → None，调用方据此 fail-closed 判活引用（宁可误拦不可误删）。
+        """
+        event_tcids = _artifact_event_tool_call_ids(events)
+        missing = {ref for ref in refs if ref not in event_tcids}
+        meta_tcids = (
+            await self._artifact_meta_tool_call_ids(session_id, missing)
+            if missing
+            else {}
+        )
+        return {
+            ref: event_tcids.get(ref) or meta_tcids.get(ref) for ref in refs
+        }
+
+    async def _artifact_meta_tool_call_ids(
         self, session_id: str, refs: set[str]
     ) -> dict[str, str | None]:
-        """ref → artifact 元数据的 ``tool_call_id``（出生证明判据）。
-
-        只有 LocalArtifactStore 的旁挂元数据存了 ``source_tool`` / ``tool_call_id``
-        （``storage/artifact.py`` 的 ``Artifact``；S3/MinIO 的 load 如实返回 None）。
-        读不到 / 元数据缺 ``tool_call_id`` → None，调用方据此 fail-closed 判活引用
-        （宁可误拦不可误删）。
-        """
+        """ref → 对象元数据的 ``tool_call_id``（归属兜底来源；读不到 → None）。"""
         store = self._artifact_store_for(session_id)
         result: dict[str, str | None] = {}
         for ref in refs:
@@ -5650,6 +5687,7 @@ class SessionService:
             else {}
         )
         creation_seqs = _artifact_creation_seqs(events)
+        event_tool_call_ids = _artifact_event_tool_call_ids(events)
         fresh: set[str] = set()
         for records in state.by_criterion.values():
             for record in records:
@@ -5664,6 +5702,7 @@ class SessionService:
                             session_id,
                             cleaned=cleaned,
                             creation_seqs=creation_seqs,
+                            event_tool_call_ids=event_tool_call_ids,
                         )
                     )
                 freshness = evaluate_evidence_freshness(
@@ -6864,6 +6903,7 @@ class SessionService:
             else {}
         )
         creation_seqs = _artifact_creation_seqs(events)
+        event_tool_call_ids = _artifact_event_tool_call_ids(events)
         by_criterion: dict[str, list[dict]] = {}
         for criterion_id, records in state.by_criterion.items():
             items = []
@@ -6879,6 +6919,7 @@ class SessionService:
                             session_id,
                             cleaned=cleaned,
                             creation_seqs=creation_seqs,
+                            event_tool_call_ids=event_tool_call_ids,
                         )
                     )
                 freshness = evaluate_evidence_freshness(
@@ -6955,14 +6996,16 @@ class SessionService:
         *,
         cleaned: dict[str, int] | None = None,
         creation_seqs: dict[str, int] | None = None,
+        event_tool_call_ids: dict[str, str] | None = None,
     ) -> tuple[bool, bool | None, bool]:
         """证据 artifact 的可读回 + 归属校验 + "原件已清理"标记（#368 W-24）。
 
         - 可读回：``store.load`` 成功（content-hash 自证在实现里；
           KeyError/OSError → 不可读）。
-        - 归属：证据带 ``tool_call_id`` 时，必须与 artifact 旁挂元数据的
-          ``tool_call_id`` 一致；元数据缺失 → 无法确认（None，fail-closed）；
-          证据无 ``tool_call_id`` → 跳过该维度。
+        - 归属（#1722 事件优先、元数据兜底）：事件里该 ref 的 ``tool_call_id``
+          为非空字符串时以其为准；事件缺失/字段为空 → 回落 ``artifact.tool_call_id``
+          的对象元数据；两来源都无值 → 无法确认（None，fail-closed）；证据无
+          ``tool_call_id`` → 跳过该维度。
         - cleaned（第三元组项）：``store.load`` 抛 ``KeyError``（不存在）且该 ref 在
           本会话 cleaned 记录里、**且清理之后没有再重建过同 id 原件**（该 ref 的
           最后一次 creation 事件 seq ≤ 清理代际）⇒ 原件是被**显式清理**的，而非
@@ -6972,9 +7015,9 @@ class SessionService:
         - ``session_id``：**请求会话** id（#368 P3-2）。兜底读 cleaned 时用它，
           不再依赖 ``record.task_session_id``——两者语义不必一致（记录里的
           task_session_id 是证据写入时的声明，未必等于本次投影的会话）。
-        - ``cleaned`` / ``creation_seqs``：调用方已预取（事件循环外一次读完，免得每条
-          记录各读一次文件/扫一遍事件）；不传则 cleaned 自读、creation 视作无
-          （兼容旧调用）。
+        - ``cleaned`` / ``creation_seqs`` / ``event_tool_call_ids``：调用方已预取
+          （事件循环外一次读完，免得每条记录各读一次文件/扫一遍事件）；不传则
+          cleaned 自读、creation 视作无、creation 事件现场现扫（兼容旧调用）。
         """
         if store is None:
             return False, None, False
@@ -6996,10 +7039,15 @@ class SessionService:
             return False, None, False
         if not record.tool_call_id:
             return True, True, False
-        meta_tcid = artifact.tool_call_id
-        if not meta_tcid:
+        if event_tool_call_ids is None:
+            events = await anyio.to_thread.run_sync(
+                self._store.read_events, session_id
+            )
+            event_tool_call_ids = _artifact_event_tool_call_ids(events)
+        tcid = event_tool_call_ids.get(record.artifact_ref) or artifact.tool_call_id
+        if not tcid:
             return True, None, False
-        return True, meta_tcid == record.tool_call_id, False
+        return True, tcid == record.tool_call_id, False
 
     async def fork(
         self, *, session_id: str, from_seq: int, with_tail_summary: bool = False,
