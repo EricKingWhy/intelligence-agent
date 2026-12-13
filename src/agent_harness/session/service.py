@@ -1367,6 +1367,10 @@ def _artifact_event_tool_call_ids(events: list[SessionEvent]) -> dict[str, str]:
     同 ref 多条 creation 事件时取**最后一条非空**值（内容寻址同 id 重建会产生新的
     creation 事件）。空 ``None`` / ``""``（如 ``multiagent`` 写入的 ``tool_call_id=""``）
     视同该事件无归属记录，留给调用方回落对象元数据。
+
+    与 :func:`_artifact_creation_seqs` 同源（同一事件集、同一过滤与 ``artifact_id``
+    取值）：两条投影的扫描骨架刻意各写一份，但**口径必须一起改**——新增 creation
+    事件类型、字段改名或 ref 校验规则变化时，两处同步修订，勿只改其一。
     """
     result: dict[str, str] = {}
     for event in events:
@@ -5625,9 +5629,7 @@ class SessionService:
             if missing
             else {}
         )
-        return {
-            ref: event_tcids.get(ref) or meta_tcids.get(ref) for ref in refs
-        }
+        return {ref: event_tcids.get(ref) or meta_tcids.get(ref) for ref in refs}
 
     async def _artifact_meta_tool_call_ids(
         self, session_id: str, refs: set[str]
@@ -7040,9 +7042,7 @@ class SessionService:
         if not record.tool_call_id:
             return True, True, False
         if event_tool_call_ids is None:
-            events = await anyio.to_thread.run_sync(
-                self._store.read_events, session_id
-            )
+            events = await anyio.to_thread.run_sync(self._store.read_events, session_id)
             event_tool_call_ids = _artifact_event_tool_call_ids(events)
         tcid = event_tool_call_ids.get(record.artifact_ref) or artifact.tool_call_id
         if not tcid:
