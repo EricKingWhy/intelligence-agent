@@ -27,8 +27,8 @@
 #        `.oxlintrc.json` / `web/src/**/__fixtures__/` 等）只记 warning、跑常驻 14、退出 0。
 #      - 文档与许可证类文本（`*.md` / `*.txt` / `LICENSE` / `NOTICE*`）**不算产品面**：它们没有
 #        「对应 spec」可写，算进去只会造成**无解红**（复审第 2 轮 P3-1）。
-#      实测覆盖面（`git ls-files web/`，498 个跟踪文件）：**102 个**有映射行、**243 个**落到
-#      warning 面、**153 个**是未映射产品面（`web/src/**` 的 76 `.ts` + 73 `.tsx` + 4 `.css`）⇒
+#      实测覆盖面（`git ls-files web/`，499 个跟踪文件）：**105 个**有映射行、**243 个**落到
+#      warning 面、**151 个**是未映射产品面（`web/src/**` 的 76 `.ts` + 71 `.tsx` + 4 `.css`）⇒
 #      改未映射组件的 PR 仍会红（可见、不挡合并），补一行 surface 即消红；改 vitest 用例 /
 #      前端文档 / 静态资源不会红。
 #   3. **没在本表里的 spec 一律不进 PR 车道**。当前被排除的清单（每类一句话 + 前置条件）：
@@ -38,14 +38,15 @@
 #         预查引用的夜间旧数为 482s）⇒ 代价过高，刻意留夜间全量，需要时单列一批。
 #      c. `t-a11y-1372.spec.ts`：漂移 3 支之一（#1476 之后 **+16 行**），**未在当前字节上重核**
 #         定性 ⇒ 前提 = 重核后补 surface。
-#      d. **9 支已定性但无逐文件 surface**：`kanban-subagents`、`h-density`、`narrow-rail-drawer`、
+#      d. **8 支已定性但无逐文件 surface**：`kanban-subagents`、`h-density`、`narrow-rail-drawer`、
 #         `pause-panels`、`session-row-layout`、`p-earlier-window`、`r-project-groups`、
-#         `v-dir-browser`、`z-artifact-content`。前提 = 逐支从定性表核出「哪些源文件影响它」，
+#         `v-dir-browser`。前提 = 逐支从定性表核出「哪些源文件影响它」，
 #         写不出可核 surface 就不进（写宽会让扩围退化成全量，写窄会静默漏测）。
 #      （算式：逐支有定性记录的共 **16 支** = #1476 的 7 + #1458 的 3 + #1457 的 1 + #1465 的 1
-#       + #1625 的 4；减去进表的 5 支 = 剩余 **11 支** = 两支另议（b `t-contrast` / c `t-a11y-1372`）
-#       + 9 支待核 surface（d）—— 见 pilot §7 的后续项。原第 e 项 `s-memories.spec.ts` 已在 #1706
-#       修好命令面板层级并通过复跑，**已进表**，故不再单列。）
+#       + #1625 的 4；减去进表的 6 支 = 剩余 **10 支** = 两支另议（b `t-contrast` / c `t-a11y-1372`）
+#       + 8 支待核 surface（d）—— 见 pilot §7 的后续项。原第 e 项 `s-memories.spec.ts` 已在 #1706
+#       修好命令面板层级并通过复跑，**已进表**；`z-artifact-content` 经 #1723 核出逐文件 surface
+#       （内容查看器 `ArtifactViewer.tsx`），**已进表**，故两项均不再单列。）
 surface	specs	why	triage_ref	baseline_ref
 ALWAYS	task-review.spec.ts|u-project-task.spec.ts|control-row.spec.ts|context-usage.spec.ts|y-inspector-peek.spec.ts|w-session-delete.spec.ts|e-reconnect.spec.ts|d-recover.spec.ts|stream-fallback.spec.ts|n-approval-card.spec.ts|composer-stream-actions.spec.ts|queue-flush.spec.ts|multiturn-queue.spec.ts|keep-text-on-reject.spec.ts	常驻集（#1338 起的 PR 冒烟 14 支，本票不改内容、不改触发条件）	#1338	树 a5250089f（tree 5c8ca801）：14 支合计 **218 用例 / 716.5s / 0 红**
 web/src/components/KanbanPanel.tsx|web/src/components/KanbanCard.tsx|web/src/lib/kanban.ts|web/src/lib/kanbanUnread.ts|web/src/hooks/useBoardSnapshot.ts|web/src/styles/kanban.css	kanban.spec.ts|kanban-ws.spec.ts	看板是「会话行 → 四列投影」的纯投影面：面板 / 卡片 / 未读标记 / WS 快照 hook / 样式都在这里；两支持有 AC-1~AC-18 与 AC-14 的帧计数判据	#1476（b-triage-table.md §1–§2）	树 a5250089f（tree 5c8ca801）：`kanban` **36 用例 / 88.0s / 0 红**；`kanban-ws` **8 用例 / 18.3s / 0 红**
@@ -53,4 +54,5 @@ web/src/components/MemoryPanel.tsx|web/src/components/MemoryActivity.tsx|web/src
 web/src/components/CommandPalette.tsx	i-keyboard.spec.ts|composer-session-target.spec.ts|y-inspector-peek.spec.ts|kanban.spec.ts|s-memories.spec.ts	命令面板（Ctrl/Cmd+K）的浮层本体：层级（52/53 抬升 vs 面板层族 51）、按打开周期重挂载、Esc/遮罩/Enter 三条关闭路径与关闭后的焦点落点。specs 名单由 `grep -l -E "Control\+k|palette-input|palette-item|palette-content" web/e2e/*.spec.ts` 机械求出	#1706	树 d554cbf28+本票改动：`s-memories` **40 用例 / 两视口全绿**；`i-keyboard`+`composer-session-target`+`y-inspector-peek` **28 用例 / 两视口全绿**；`kanban` **36 用例 / 两视口全绿**（命令面板用例在每个 spec 内，不是整支都由它触发）
 web/e2e/s-memories.spec.ts	s-memories.spec.ts	记忆管理 e2e（#160 MEM-5）：自身改动必然要跑它；同时承载 #1706 的层级回归（命令面板压在记忆面板之上、三条关闭路径、Enter、同层族 recovery-list-panel 复验）	#1706	树 d554cbf28+本票改动：`s-memories` **20 用例 / chromium-1920 全绿**；两视口 **40 用例 / 0 红**；`:309` 单跑 **6/6**
 web/src/components/RecoveryListPanel.tsx|web/src/lib/recovery.ts|web/src/styles/recovery.css	recovery-w13.spec.ts	恢复列表面板（#357 W-13）：四要素展示 + 进度文件版本诚实标注 + 「先列后继续」的 loading 门	#1476（b-triage-table.md §5）	树 a5250089f（tree 5c8ca801）：`recovery-w13` **4 用例 / 11.3s / 0 红**
-web/src/App.tsx|web/src/index.css|web/src/styles/app.css|web/src/lib/api.ts|web/src/components/TopBar.tsx|web/src/components/menuDialogTiming.ts|web/src/components/focusReturn.ts|web/playwright.config.ts|web/package.json|web/pnpm-lock.yaml|web/index.html|web/e2e/|web/scripts/preflight-port.mjs	ALL	全局面：应用外壳 / 主题 token / HTTP 客户端 / 顶栏与菜单-弹窗焦点时序 / e2e 运行配置 —— 这些文件任何一处变化都可能改变**任一支** spec 的前提（外壳改动影响所有页，`playwright.config.ts` 与 `web/scripts/preflight-port.mjs` 是所有 spec 的运行前置），故选中本表内全部 spec（与常驻集去重后 21）。**`web/scripts/` 只收 `preflight-port.mjs`**：它是 `web/playwright.config.ts` 直接 import 的端口预检（每个 spec 起测前必跑）；同目录另三个 `perf-*.mjs` 是性能探针、无 e2e 引用 ⇒ 移出全局面，改动它们只记 warning	#1694 **仅覆盖** `menuDialogTiming.ts` / `focusReturn.ts` 的 menu→dialog 焦点时序；其余面是**设计决策**（外壳 / 构建配置 / e2e 运行前置可影响任一支 spec，故选中全部），**无逐支 #1476 条目**	树 a5250089f（tree 5c8ca801）：命中即选表内全部 21 支；全量基线 **940 用例 / 2666.0s / 1 红**（唯一红 = `design-tokens.spec.ts:127`，既有红见 `docs/flake-ledger.md` §7.1）
+web/src/components/ArtifactViewer.tsx	z-artifact-content.spec.ts	产出文件内容查看器（#186 AC1/AC2/AC7）：**一个渲染器两个入口**——Inspector 的 Artifacts 清单默认预览与切换选中卡片、中心列归档 diff / 外置命令输出的就地展开，三态（loading / 拿不到分因 / ready）与截断标注都在这里。surface 只收这一个文件：`z-artifact-content` 七例的断言面（`.artifact-content` / `.artifact-content-error` / `.artifact-line-no` / 重试钮）全部由它渲染，diff 归档占位与工具卡只是入口；`DiffBlock.tsx` / `ToolCard.tsx` / `StepDetail.tsx` 的展开入口也改动时，需再补各自 surface（他们的未映射现状不在本票范围）	#1625（`docs/phase_status/2026-10.md` 2026-10-27「#1625 nightly E2E 契约漂移修复」+「补充：Artifact 多卡片切换 E2E 缺口」）；#1723 补 surface，两跑读数见本行 baseline_ref	#1723 两跑（沙箱 `shell/ia-test-1713`，`--workers=2` 双视口）：tip `b8e1f3876`（tree `fa2b8400`，仅尾笔 docs 收据改变树）**14 用例 / 单支逐用例耗时合计 46.9s / 0 红**；基线 `25f617979`（tree `7c9b9b57`）**14 用例 / 46.8s / 0 红**；日志 `~/workspace/ticket-1723/logs/1723-e2e-tip.log`、`1723-e2e-base.log`
+web/src/App.tsx|web/src/index.css|web/src/styles/app.css|web/src/lib/api.ts|web/src/components/TopBar.tsx|web/src/components/menuDialogTiming.ts|web/src/components/focusReturn.ts|web/playwright.config.ts|web/package.json|web/pnpm-lock.yaml|web/index.html|web/e2e/|web/scripts/preflight-port.mjs	ALL	全局面：应用外壳 / 主题 token / HTTP 客户端 / 顶栏与菜单-弹窗焦点时序 / e2e 运行配置 —— 这些文件任何一处变化都可能改变**任一支** spec 的前提（外壳改动影响所有页，`playwright.config.ts` 与 `web/scripts/preflight-port.mjs` 是所有 spec 的运行前置），故选中本表内全部 spec（与常驻集去重后 22）。**`web/scripts/` 只收 `preflight-port.mjs`**：它是 `web/playwright.config.ts` 直接 import 的端口预检（每个 spec 起测前必跑）；同目录另三个 `perf-*.mjs` 是性能探针、无 e2e 引用 ⇒ 移出全局面，改动它们只记 warning	#1694 **仅覆盖** `menuDialogTiming.ts` / `focusReturn.ts` 的 menu→dialog 焦点时序；其余面是**设计决策**（外壳 / 构建配置 / e2e 运行前置可影响任一支 spec，故选中全部），**无逐支 #1476 条目**	树 a5250089f（tree 5c8ca801）：命中即选表内全部 22 支；全量基线 **940 用例 / 2666.0s / 1 红**（唯一红 = `design-tokens.spec.ts:127`，既有红见 `docs/flake-ledger.md` §7.1）
