@@ -13,7 +13,7 @@
 | `artifact_id` 形态非法（非 16 位小写十六进制） | 422 |
 | 会话不存在 | 404 `SessionNotFound` |
 | **本部署未配置 artifact 存储** | 503（如实：不是"没有这个 artifact"） |
-| artifact 不存在（含"它属于别的会话"） | 404 |
+| artifact 不存在 / 属于别的会话 / 元数据缺失或损坏 | 404（detail 刻意不区分原因，`#1723`） |
 | 正常 | 200（`lines`/`total_lines`/`returned_lines`/`truncated`/`query`） |
 
 跨会话隔离的测法
@@ -190,6 +190,56 @@ def test_unknown_artifact_is_404(tmp_path: Path) -> None:
         resp = client.get(f"/api/sessions/{session_id}/artifacts/0123456789abcdef")
 
     assert resp.status_code == 404, resp.text
+
+
+@pytest.mark.parametrize(
+    ("case", "metadata"),
+    (
+        ("no-user-metadata", None),
+        ("corrupt-json", {"artifact": "{not json"}),
+        ("missing-required-fields", {"artifact": '{"artifact_id": "0123456789abcdef"}'}),
+    ),
+)
+def test_unreadable_metadata_is_404_with_neutral_detail(
+    tmp_path: Path, case: str, metadata: dict[str, str] | None
+) -> None:
+    """对象在、元数据缺失/损坏 → 404，且 detail 中立（#1723 AC3）。
+
+    #1723 之前：无元数据抛裸 `KeyError('artifact')`（落到本路由的 404），坏元数据抛
+    `ValidationError`（**未捕获 → 500**）。两者都不是"这个 id 不属于本会话"，
+    详情也不得声称"属于别的会话"——否则把归属泄漏成可探测的信息。
+    走真实 `S3ArtifactStore.inspect`（只替换 SDK），路由行为不靠替身伪造。
+    """
+    pytest.importorskip("aioboto3")
+    from agent_harness.storage.s3_artifact import S3ArtifactStore
+
+    content = "hello\n"
+    artifact_id = compute_artifact_id(content)
+    settings = Settings(
+        _env_file=None,
+        workspace_dir=str(tmp_path),
+        model_api_key="sk-test",
+        artifact_store_endpoint="https://s3.example.test",
+        artifact_store_bucket="b",
+        artifact_store_region="us-east-1",
+        artifact_store_access_key="k",
+        artifact_store_secret_key="s",
+    )
+    client_double = FakeS3Client(payload=content.encode(), metadata=metadata)
+    client = _client(tmp_path)
+    session_id = _create_session(client)
+    # 读回 key 用 URL 里的 session_id 构造（路由已钉），这里把 store 绑定到该会话。
+    store = S3ArtifactStore(settings, session_id=session_id)
+    with (
+        patch.object(store, "_sdk_session", FakeSDKSession(client_double)),
+        patch(_FACTORY, return_value=store),
+    ):
+        resp = client.get(f"/api/sessions/{session_id}/artifacts/{artifact_id}")
+
+    assert resp.status_code == 404, (case, resp.text)
+    detail = resp.json()["detail"]
+    assert "属于别的会话" not in detail, (case, detail)
+    assert "不存在" not in detail, (case, detail)
 
 
 def test_store_is_built_with_the_url_session_id(tmp_path: Path) -> None:
