@@ -206,12 +206,12 @@ async def test_s3_load_maps_missing_or_corrupt_metadata_to_contract_keyerror(
 ) -> None:
     """对象存在但 user metadata 缺失/损坏 ⇒ 契约内 `KeyError`，不是裸键名/`ValidationError`。
 
-    #1723（#1542 §7 缺陷 A）：`response["Metadata"]["artifact"]` 在几种真实服务端形态下
-    逃出契约——`Metadata` 为空 dict（MinIO 适配器写的对象被 S3 适配器读）或整个键缺失
-    （部分 SDK/代理回包）时抛 `KeyError`，JSON 损坏/缺必填字段时抛 pydantic `ValidationError`
-    （Web 层只捕获 `KeyError` ⇒ 前者显示"不存在"、后者 500）。本用例钉住两件事：
-    异常类型是 `KeyError`，且 `args[0]` 沿用 `Artifact '<id>' …` 文案形态（含 id、
-    不等于裸键名 `'artifact'`）。
+    #1723（#1542 §7 缺陷 A）：`response["Metadata"]["artifact"]` 在真实观测到的形态下
+    逃出契约——`Metadata` 为空 dict（MinIO 适配器写的对象被 S3 适配器读）时抛 `KeyError`，
+    JSON 损坏/缺必填字段时抛 pydantic `ValidationError`（Web 层只捕获 `KeyError` ⇒ 前者
+    显示"不存在"、后者 500）。整键缺失为防御性覆盖：实现 `(response.get("Metadata") or {})`
+    一行同时容忍两种形状。本用例钉住两件事：异常类型是 `KeyError`，且 `args[0]` 沿用
+    `Artifact '<id>' …` 文案形态（含 id、不等于裸键名 `'artifact'`）。
     """
     pytest.importorskip("botocore")
     settings, _endpoint, bucket, _access, _secret = provider_settings("s3")

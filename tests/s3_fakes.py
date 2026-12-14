@@ -44,9 +44,9 @@ class FakeS3Client:
         self._payload = payload
         self._content_type = content_type
         #: `None` = 回包**没有** `Metadata` 键；传 dict 则原样带上（含空 dict 与坏
-        #: JSON / 缺字段的用例）。两种"无 user metadata"形状都须容忍：空 dict 是 #1542
-        #: 实测形状（`KeyError('artifact')` 要求回包**有** `Metadata`），键缺失见于
-        #: 部分 SDK / 代理回包。
+        #: JSON / 缺字段的用例）。空 dict 是 #1542 实测形状（`KeyError('artifact')`
+        #: 要求回包**有** `Metadata`）；键缺失为防御性覆盖——实现
+        #: `(response.get("Metadata") or {})` 一行同时容忍两种形状。
         self._metadata = metadata
 
     async def put_object(self, **kwargs: object) -> dict:
