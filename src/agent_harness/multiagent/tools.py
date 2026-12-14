@@ -520,8 +520,10 @@ class DelegateTool(Tool):
                 session.session_id, result.summary,
                 mime_type="text/plain", source_tool=self.name,
                 # execute 期拿不到 tool_call_id（executor 在 execute 返回后才绑定
-                # 调用 id）；今日无任何消费方读 Artifact.tool_call_id，空串 =
-                # 如实"无值"。委派事实的关联走 pending_events 里的 child_session_id。
+                # 调用 id）；空串 = 如实"无值"。#1722 起 session/service.py 把事件
+                # 作为归属权威、对象元数据兜底读取，且空串视同无归属 → 本外置的
+                # artifact 在归属判定里 fail-closed。委派事实的关联走 pending_events
+                # 里的 child_session_id。
                 tool_call_id="",
             )
         except Exception:  # noqa: BLE001 - 外置失败必须回退全文，不丢结论

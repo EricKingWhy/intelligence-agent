@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import pytest
 
 from agent_harness.config import Settings
@@ -29,6 +30,7 @@ from agent_harness.session.event import (
     TOOL_CALL,
     TOOL_RESULT,
 )
+from agent_harness.session.evidence import derive_evidence_state
 from agent_harness.session.service import (
     ActiveRunConflict,
     SnapshotTokenMismatch,
@@ -84,7 +86,9 @@ async def _add_artifact(settings, session_id, content):
     return artifact.artifact_id, artifact.size
 
 
-def _evidence_payload(session_id, *, evidence_id, criterion_id, artifact_ref=None):
+def _evidence_payload(
+    session_id, *, evidence_id, criterion_id, artifact_ref=None, tool_call_id=None
+):
     """合法 14 字段证据 DTO（derive_evidence_state 能解析）。"""
     return {
         "evidence_id": evidence_id,
@@ -93,7 +97,7 @@ def _evidence_payload(session_id, *, evidence_id, criterion_id, artifact_ref=Non
         "criterion_id": criterion_id,
         "kind": "test",
         "source_event_seq": 1,
-        "tool_call_id": None,
+        "tool_call_id": tool_call_id,
         "captured_at": "2026-10-06T15:00:00.000+00:00",
         "result": "pass",
         "command_or_action": "pytest -q",
@@ -925,6 +929,367 @@ async def test_check_evidence_artifact_fallback_uses_request_session(
     assert await service._check_evidence_artifact(_KeyErrorStore(), record, sid_b) == (
         False, None, False,
     )
+
+
+# ── l) #1722：归属事件优先、对象元数据兜底 ───────────────────────────────
+#
+# 判别形态按票面：只有 artifact/externalized 事件、``store.load()`` 的
+# ``tool_call_id`` 为 None。MinIO 部署下 load 恒返回三字段 None（#1542 §5.3），
+# 本文件用「删掉 Local 旁挂 .json」造同一形态（等价性由真实服务端读数保证）。
+
+
+async def _minio_shaped_session(
+    settings, store, tmp_path, *, evidence_tcid="tc-real", with_workspace=True
+):
+    """带出生证明事件的会话；旁挂元数据被删（load 的 tcid = None）。
+
+    ``with_workspace=False`` → 无 cwd，证据 freshness 因 manifest 缺失 fail-closed
+    判 stale（stale 证据不阻断清理，沿用 ``_session_with_evidence_artifact`` 的形状）。
+    返回 ``(session, sid, ref, criterion_id)``，事件流为
+    ``tool/call → artifact/externalized → tool/result``（真实溢出顺序）。
+    """
+    workspace = tmp_path / "ws"
+    if with_workspace:
+        workspace.mkdir()
+    session = Session.start(store, cwd=str(workspace) if with_workspace else None)
+    sid = session.session_id
+    outcome = apply_task_definition(
+        session, task_text="归属事件优先", criteria=[{"text": "证据归属可用"}]
+    )
+    assert outcome.ok, outcome.reason
+    criterion_id = derive_task_state(session.events).criteria[0].item_id
+
+    artifact = await LocalArtifactStore(settings, session_id=sid).save(
+        sid,
+        "overflow-content",
+        mime_type="text/plain",
+        source_tool="bash",
+        tool_call_id="tc-real",
+    )
+    ref = artifact.artifact_id
+    # MinIO 形态：对象元数据读不到（Local 旁挂 .json 缺失 → load 如实返回 None）
+    (Path(settings.artifact_dir) / sid / f"{ref}.json").unlink()
+
+    session.append(
+        TOOL_CALL, {"tool_call_id": "tc-real", "tool_name": "bash", "arguments": {}}
+    )
+    session.append(
+        ARTIFACT_EXTERNALIZED,
+        {
+            "artifact_id": ref,
+            "session_id": sid,
+            "source_tool": "bash",
+            "tool_call_id": "tc-real",
+            "size": artifact.size,
+            "mime_type": "text/plain",
+        },
+    )
+    session.append(
+        TOOL_RESULT,
+        {"tool_call_id": "tc-real", "content": json.dumps({"artifact_ref": ref})},
+    )
+    session.append(
+        EVIDENCE_RECORDED,
+        _evidence_payload(
+            sid,
+            evidence_id="ev-attr",
+            criterion_id=criterion_id,
+            artifact_ref=ref,
+            tool_call_id=evidence_tcid,
+        ),
+    )
+    return session, sid, ref, criterion_id
+
+
+@pytest.mark.asyncio
+async def test_minio_shaped_evidence_attribution_stays_fresh(
+    make_session_service, env, tmp_path
+):
+    """只有 externalized 事件 + load().tcid=None：证据归属 match → fresh。"""
+    settings, store = env
+    _session, sid, _ref, criterion_id = await _minio_shaped_session(
+        settings, store, tmp_path
+    )
+    service = _make_service(make_session_service, settings, store)
+
+    records = derive_evidence_state(
+        await anyio.to_thread.run_sync(store.read_events, sid)
+    ).by_criterion[criterion_id]
+    assert (
+        await service._check_evidence_artifact(
+            service._artifact_store_for(sid), records[0], sid
+        )
+    ) == (True, True, False)
+
+    state = await service.evidence_state(sid)
+    assert _freshness_reasons(state, criterion_id) == []
+
+
+@pytest.mark.asyncio
+async def test_minio_shaped_birth_certificate_is_reclaimable(
+    make_session_service, env, tmp_path
+):
+    """只有 externalized 事件 + load().tcid=None：出生证明可清理。"""
+    settings, store = env
+    _session, sid, ref, _criterion_id = await _minio_shaped_session(
+        settings, store, tmp_path, with_workspace=False
+    )
+    service = _make_service(make_session_service, settings, store)
+    preview = await service.preview_artifact_cleanup(sid)
+
+    affected = {item["artifact_ref"] for item in preview["affected"]}
+    assert ref in affected, (
+        f"出生证明 artifact 应可清理，实际 blocked={preview['blocked']}"
+    )
+    assert preview["reclaimable_bytes"] > 0
+
+
+@pytest.mark.asyncio
+async def test_minio_shaped_mismatched_evidence_still_stale(
+    make_session_service, env, tmp_path
+):
+    """前置钉死：事件优先不等于放宽——record.tcid 与事件值不一致仍 stale。"""
+    settings, store = env
+    _session, sid, _ref, criterion_id = await _minio_shaped_session(
+        settings, store, tmp_path, evidence_tcid="tc-other"
+    )
+    service = _make_service(make_session_service, settings, store)
+    reasons = _freshness_reasons(await service.evidence_state(sid), criterion_id)
+    assert any("归属校验未通过" in reason for reason in reasons)
+
+
+@pytest.mark.asyncio
+async def test_event_and_metadata_conflict_event_wins(
+    make_session_service, env, tmp_path
+):
+    """两来源冲突以事件为准：元数据 tc-meta、事件 tc-event。"""
+    settings, store = env
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    session = Session.start(store, cwd=str(workspace))
+    sid = session.session_id
+    outcome = apply_task_definition(
+        session, task_text="事件优先", criteria=[{"text": "冲突取事件"}]
+    )
+    assert outcome.ok, outcome.reason
+    artifact = await LocalArtifactStore(settings, session_id=sid).save(
+        sid,
+        "conflict-content",
+        mime_type="text/plain",
+        source_tool="bash",
+        tool_call_id="tc-meta",
+    )
+    ref = artifact.artifact_id
+    session.append(
+        ARTIFACT_EXTERNALIZED,
+        {
+            "artifact_id": ref,
+            "session_id": sid,
+            "source_tool": "bash",
+            "tool_call_id": "tc-event",
+            "size": artifact.size,
+            "mime_type": "text/plain",
+        },
+    )
+    session.append(
+        TOOL_RESULT,
+        {"tool_call_id": "tc-event", "content": json.dumps({"artifact_ref": ref})},
+    )
+
+    service = _make_service(make_session_service, settings, store)
+    matching = SimpleNamespace(
+        artifact_ref=ref, tool_call_id="tc-event", task_session_id=sid
+    )
+    stale = SimpleNamespace(
+        artifact_ref=ref, tool_call_id="tc-meta", task_session_id=sid
+    )
+    store_for_sid = service._artifact_store_for(sid)
+    assert await service._check_evidence_artifact(store_for_sid, matching, sid) == (
+        True,
+        True,
+        False,
+    )
+    assert await service._check_evidence_artifact(store_for_sid, stale, sid) == (
+        True,
+        False,
+        False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result_tcid", "expected"), [("tc-event", "affected"), ("tc-meta", "blocked")]
+)
+async def test_cleanup_conflict_event_wins(
+    make_session_service, env, result_tcid, expected
+):
+    """清理侧与证据侧同口径：元数据 tc-meta、事件 tc-event，出生证明取事件值。
+
+    tool/result 的 tcid 与事件一致 → 判出生证明（可清理）；只与元数据一致 → 不是
+    出生证明（``referenced`` 阻断）。取源若写成「元数据优先」，两臂结论都反。
+    """
+    settings, store = env
+    session = Session.start(store)
+    sid = session.session_id
+    artifact = await LocalArtifactStore(settings, session_id=sid).save(
+        sid,
+        "cleanup-conflict",
+        mime_type="text/plain",
+        source_tool="bash",
+        tool_call_id="tc-meta",
+    )
+    ref = artifact.artifact_id
+    session.append(
+        ARTIFACT_EXTERNALIZED,
+        {
+            "artifact_id": ref,
+            "session_id": sid,
+            "source_tool": "bash",
+            "tool_call_id": "tc-event",
+            "size": artifact.size,
+            "mime_type": "text/plain",
+        },
+    )
+    session.append(
+        TOOL_RESULT,
+        {"tool_call_id": result_tcid, "content": json.dumps({"artifact_ref": ref})},
+    )
+
+    service = _make_service(make_session_service, settings, store)
+    preview = await service.preview_artifact_cleanup(sid)
+    affected = {item["artifact_ref"] for item in preview["affected"]}
+    blocked = {item["artifact_ref"]: item["reason"] for item in preview["blocked"]}
+    if expected == "affected":
+        assert ref in affected, f"应判出生证明可清理，实际 blocked={preview['blocked']}"
+        assert preview["reclaimable_bytes"] > 0
+    else:
+        assert blocked[ref] == "referenced"
+        assert ref not in affected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_tcids", "winner"),
+    [
+        (["tc-old", ""], "tc-old"),  # 先非空后空 → 保留早的非空
+        (["", "tc-new"], "tc-new"),  # 先空后非空 → 取新的非空
+        # 两条都非空 → 取最后一条（区分「最后非空」与「第一非空」）
+        (["tc-old", "tc-new"], "tc-new"),
+    ],
+)
+async def test_multiple_creation_events_tie_break_keeps_last_non_empty(
+    make_session_service, env, tmp_path, event_tcids, winner
+):
+    """同 ref 多条 creation 事件：取最后一条**非空**值（#1722 裁决）。
+
+    元数据 tc-meta 与两事件值都不同 → 回落元数据或取错事件都会判 False。
+    """
+    settings, store = env
+    session = Session.start(store, cwd=str(tmp_path))
+    sid = session.session_id
+    artifact = await LocalArtifactStore(settings, session_id=sid).save(
+        sid,
+        "tie-break-content",
+        mime_type="text/plain",
+        source_tool="bash",
+        tool_call_id="tc-meta",
+    )
+    ref = artifact.artifact_id
+    for tcid in event_tcids:
+        session.append(
+            ARTIFACT_EXTERNALIZED,
+            {
+                "artifact_id": ref,
+                "session_id": sid,
+                "source_tool": "bash",
+                "tool_call_id": tcid,
+                "size": artifact.size,
+                "mime_type": "text/plain",
+            },
+        )
+
+    service = _make_service(make_session_service, settings, store)
+    store_for_sid = service._artifact_store_for(sid)
+    record = SimpleNamespace(artifact_ref=ref, tool_call_id=winner, task_session_id=sid)
+    assert await service._check_evidence_artifact(store_for_sid, record, sid) == (
+        True,
+        True,
+        False,
+    )
+    fallback = SimpleNamespace(
+        artifact_ref=ref, tool_call_id="tc-meta", task_session_id=sid
+    )
+    assert await service._check_evidence_artifact(store_for_sid, fallback, sid) == (
+        True,
+        False,
+        False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [None, "", 123, ["x"]])
+async def test_empty_event_tool_call_id_falls_back_to_metadata(
+    make_session_service, env, tmp_path, empty
+):
+    """事件 tcid 为空值（None/""/非字符串）→ 视同无归属，回落元数据 tc-meta。"""
+    settings, store = env
+    session = Session.start(store, cwd=str(tmp_path))
+    sid = session.session_id
+    artifact = await LocalArtifactStore(settings, session_id=sid).save(
+        sid,
+        "fallback-content",
+        mime_type="text/plain",
+        source_tool="bash",
+        tool_call_id="tc-meta",
+    )
+    ref = artifact.artifact_id
+    session.append(
+        ARTIFACT_EXTERNALIZED,
+        {
+            "artifact_id": ref,
+            "session_id": sid,
+            "source_tool": "bash",
+            "tool_call_id": empty,
+            "size": artifact.size,
+            "mime_type": "text/plain",
+        },
+    )
+
+    service = _make_service(make_session_service, settings, store)
+    record = SimpleNamespace(
+        artifact_ref=ref, tool_call_id="tc-meta", task_session_id=sid
+    )
+    assert await service._check_evidence_artifact(
+        service._artifact_store_for(sid), record, sid
+    ) == (True, True, False)
+
+
+@pytest.mark.asyncio
+async def test_both_sources_missing_remains_fail_closed(make_session_service, env):
+    """事件与元数据都无值：证据 stale、清理仍阻断（不放宽）。"""
+    settings, store = env
+    session = Session.start(store)
+    sid = session.session_id
+    ref, _ = await _add_artifact(settings, sid, "no-owner-content")
+    # 删旁挂元数据 → load().tcid = None；且没有 creation 事件 → 事件侧也无值
+    (Path(settings.artifact_dir) / sid / f"{ref}.json").unlink()
+    session.append(
+        TOOL_RESULT,
+        {"tool_call_id": "tc-any", "content": json.dumps({"artifact_ref": ref})},
+    )
+
+    service = _make_service(make_session_service, settings, store)
+    record = SimpleNamespace(
+        artifact_ref=ref, tool_call_id="tc-any", task_session_id=sid
+    )
+    assert await service._check_evidence_artifact(
+        service._artifact_store_for(sid), record, sid
+    ) == (True, None, False)
+
+    preview = await service.preview_artifact_cleanup(sid)
+    blocked = {item["artifact_ref"]: item["reason"] for item in preview["blocked"]}
+    assert blocked[ref] == "referenced"
+    assert preview["reclaimable_bytes"] == 0
 
 
 # ── get_session_usage ────────────────────────────────────────────────────

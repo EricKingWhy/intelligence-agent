@@ -1,7 +1,11 @@
 # ADR-0006: Artifact Store — 七牛云 Kodo S3 兼容，不做 Local/MinIO
 
-**Status**: Accepted  
-**Date**: 2026-09-04  
+**Status**: Superseded
+
+**Superseded by**: SPEC 06 §3（MinIO Provider 可替换 Local）+ #1542 裁决（2026-12-13，事件为归属权威事实）
+
+**Date**: 2026-09-04
+
 **Phase**: 5 (Artifact + MinIO + Context Compaction)
 
 ## Context
