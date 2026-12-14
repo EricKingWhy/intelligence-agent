@@ -98,8 +98,9 @@ class S3ArtifactStore(RemoteByteStoreMixin, ArtifactStore):
                 raise
             async with response["Body"] as stream:
                 body = await stream.read()
-        # 先验哈希后解码：损坏对象可能在 decode 前就被识破（UnicodeDecodeError
-        # 不外泄——错误契约统一是 KeyError，与 id 非法/对象缺失一致）。
+        # 顺序：先解元数据，再 decode 并做内容哈希自证。这几步的失败都收敛成
+        # KeyError（与 id 非法/对象缺失同一契约），不让 UnicodeDecodeError /
+        # pydantic ValidationError 逃到 Web 层变成 500（#1723）。
         #
         # 元数据缺失/损坏是**合法的服务端状态**（别的写入方没发 user metadata：MinIO
         # 适配器写的对象被本适配器读；或对象被带外改写），但它不在契约内——裸

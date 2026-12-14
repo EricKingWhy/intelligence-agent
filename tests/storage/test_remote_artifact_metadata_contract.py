@@ -196,18 +196,19 @@ async def test_s3_and_minio_text_metadata_boundary(monkeypatch: pytest.MonkeyPat
     ("case", "metadata"),
     (
         ("no-user-metadata", {}),
+        ("metadata-key-absent", None),
         ("corrupt-json", {"artifact": "{not json"}),
         ("missing-required-fields", {"artifact": '{"artifact_id": "0123456789abcdef"}'}),
     ),
 )
 async def test_s3_load_maps_missing_or_corrupt_metadata_to_contract_keyerror(
-    monkeypatch: pytest.MonkeyPatch, case: str, metadata: dict[str, str]
+    monkeypatch: pytest.MonkeyPatch, case: str, metadata: dict[str, str] | None
 ) -> None:
     """对象存在但 user metadata 缺失/损坏 ⇒ 契约内 `KeyError`，不是裸键名/`ValidationError`。
 
-    #1723（#1542 §7 缺陷 A）：`response["Metadata"]["artifact"]` 在两种真实服务端形态下
-    逃出契约——`Metadata` 为空 dict（MinIO 适配器写的对象被 S3 适配器读）时抛
-    `KeyError('artifact')`，JSON 损坏/缺必填字段时抛 pydantic `ValidationError`
+    #1723（#1542 §7 缺陷 A）：`response["Metadata"]["artifact"]` 在几种真实服务端形态下
+    逃出契约——`Metadata` 为空 dict（MinIO 适配器写的对象被 S3 适配器读）或整个键缺失
+    （部分 SDK/代理回包）时抛 `KeyError`，JSON 损坏/缺必填字段时抛 pydantic `ValidationError`
     （Web 层只捕获 `KeyError` ⇒ 前者显示"不存在"、后者 500）。本用例钉住两件事：
     异常类型是 `KeyError`，且 `args[0]` 沿用 `Artifact '<id>' …` 文案形态（含 id、
     不等于裸键名 `'artifact'`）。
@@ -225,7 +226,10 @@ async def test_s3_load_maps_missing_or_corrupt_metadata_to_contract_keyerror(
         source_tool="shell", tool_call_id="call-42",
     )
     stored = client.objects[(bucket, f"session-1/{saved.artifact_id}")]
-    stored["Metadata"] = metadata
+    if metadata is None:
+        del stored["Metadata"]
+    else:
+        stored["Metadata"] = metadata
 
     with pytest.raises(KeyError) as error:
         await store.load(saved.artifact_id)

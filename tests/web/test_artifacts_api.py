@@ -195,7 +195,8 @@ def test_unknown_artifact_is_404(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("case", "metadata"),
     (
-        ("no-user-metadata", None),
+        ("no-user-metadata", {}),
+        ("metadata-key-absent", None),
         ("corrupt-json", {"artifact": "{not json"}),
         ("missing-required-fields", {"artifact": '{"artifact_id": "0123456789abcdef"}'}),
     ),
@@ -205,9 +206,9 @@ def test_unreadable_metadata_is_404_with_neutral_detail(
 ) -> None:
     """对象在、元数据缺失/损坏 → 404，且 detail 中立（#1723 AC3）。
 
-    #1723 之前：无元数据抛裸 `KeyError('artifact')`（落到本路由的 404），坏元数据抛
-    `ValidationError`（**未捕获 → 500**）。两者都不是"这个 id 不属于本会话"，
-    详情也不得声称"属于别的会话"——否则把归属泄漏成可探测的信息。
+    #1723 之前：无元数据（`Metadata` 空 dict）抛裸 `KeyError('artifact')`（落到本路由的
+    404），坏元数据抛 `ValidationError`（**未捕获 → 500**）。两者都不是"这个 id 不属于
+    本会话"，详情也不得声称"属于别的会话"——否则把归属泄漏成可探测的信息。
     走真实 `S3ArtifactStore.inspect`（只替换 SDK），路由行为不靠替身伪造。
     """
     pytest.importorskip("aioboto3")
