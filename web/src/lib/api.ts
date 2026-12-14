@@ -1645,9 +1645,9 @@ export async function cancelQueueItem(sessionId: string, queueId: string): Promi
 
 /** artifact 内容为什么拿不到——**三态分开**，因为对用户是三句不同的话。
  *
- *  - `gone`（404）：这个 id 不在本会话的命名空间里（不存在，或属于别的会话）。
- *    后端刻意不区分这两者——`artifact_id` 是内容哈希、跨会话可重复，区分"不存在"与
- *    "存在但不可读"会把归属变成可探测的信息（`web/app.py` 的 404 注释）。
+ *  - `gone`（404）：这个 id 在本会话里没有，或对象在但当前不可读（元数据缺失/损坏，
+ *    #1723）。后端刻意不区分这些原因——`artifact_id` 是内容哈希、跨会话可重复，区分
+ *    "不存在"与"存在但不可读"会把归属变成可探测的信息（`web/app.py` 的 404 注释）。
  *  - `no-storage`（503 + `code=artifact_storage_unavailable`）：本部署**确实没有可读的
  *    存储**。不能降级成"不存在"——那会让用户以为产物丢了，而其实是这个部署没配存储。
  *  - `error`：其它失败（5xx / 网络 / 形状不符）。`detail` 是后端原文。
