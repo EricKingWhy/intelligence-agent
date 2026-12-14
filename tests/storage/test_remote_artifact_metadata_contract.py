@@ -193,6 +193,74 @@ async def test_s3_and_minio_text_metadata_boundary(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("case", "metadata"),
+    (
+        ("no-user-metadata", {}),
+        ("corrupt-json", {"artifact": "{not json"}),
+        ("missing-required-fields", {"artifact": '{"artifact_id": "0123456789abcdef"}'}),
+    ),
+)
+async def test_s3_load_maps_missing_or_corrupt_metadata_to_contract_keyerror(
+    monkeypatch: pytest.MonkeyPatch, case: str, metadata: dict[str, str]
+) -> None:
+    """对象存在但 user metadata 缺失/损坏 ⇒ 契约内 `KeyError`，不是裸键名/`ValidationError`。
+
+    #1723（#1542 §7 缺陷 A）：`response["Metadata"]["artifact"]` 在两种真实服务端形态下
+    逃出契约——`Metadata` 为空 dict（MinIO 适配器写的对象被 S3 适配器读）时抛
+    `KeyError('artifact')`，JSON 损坏/缺必填字段时抛 pydantic `ValidationError`
+    （Web 层只捕获 `KeyError` ⇒ 前者显示"不存在"、后者 500）。本用例钉住两件事：
+    异常类型是 `KeyError`，且 `args[0]` 沿用 `Artifact '<id>' …` 文案形态（含 id、
+    不等于裸键名 `'artifact'`）。
+    """
+    pytest.importorskip("botocore")
+    settings, _endpoint, bucket, _access, _secret = provider_settings("s3")
+    client = RecordingS3Client()
+    sdk_session = RecordingSDKSession(client)
+    monkeypatch.setitem(
+        sys.modules, "aioboto3", SimpleNamespace(Session=lambda: sdk_session)
+    )
+    store = S3ArtifactStore(settings, session_id="session-1")
+    saved = await store.save(
+        "session-1", "abc", mime_type="text/plain",
+        source_tool="shell", tool_call_id="call-42",
+    )
+    stored = client.objects[(bucket, f"session-1/{saved.artifact_id}")]
+    stored["Metadata"] = metadata
+
+    with pytest.raises(KeyError) as error:
+        await store.load(saved.artifact_id)
+
+    message = error.value.args[0]
+    assert saved.artifact_id in message, (case, message)
+    assert message != "artifact", (case, message)
+
+
+@pytest.mark.asyncio
+async def test_s3_load_keeps_signature_mismatch_as_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """坏凭据不是"不存在"：`SignatureDoesNotMatch` 原样上抛，不被元数据映射吞掉。"""
+    pytest.importorskip("botocore")
+    from botocore.exceptions import ClientError
+
+    settings, _endpoint, _bucket, _access, _secret = provider_settings("s3")
+    client = RecordingS3Client()
+    sdk_session = RecordingSDKSession(client)
+    monkeypatch.setitem(
+        sys.modules, "aioboto3", SimpleNamespace(Session=lambda: sdk_session)
+    )
+    store = S3ArtifactStore(settings, session_id="session-1")
+    client.get_error = ClientError(
+        {"Error": {"Code": "SignatureDoesNotMatch", "Message": "bad secret"}}, "GetObject"
+    )
+
+    with pytest.raises(ClientError) as error:
+        await store.load("0123456789abcdef")
+    assert error.value.response["Error"]["Code"] == "SignatureDoesNotMatch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("provider", "store_type"),
     (("s3", S3ArtifactStore), ("minio", MinioArtifactStore)),
 )
