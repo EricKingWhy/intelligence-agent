@@ -1,6 +1,7 @@
 """Artifact overflow 的公开边界与完整输出恢复。"""
 
 import json
+import logging
 
 import pytest
 
@@ -373,3 +374,75 @@ async def test_new_entries_preserve_fail_open_and_fail_closed(tmp_path, data):
         await ArtifactOverflowHandler(
             None, fail_open=False,
         ).maybe_overflow(session, "call", "read", ToolResult.success("ok", data=data))
+
+
+# ── #1724：metadata 超限时上层两条路径 ──
+
+
+def _s3_store_with_recording_client(monkeypatch, session_id="session-1"):
+    """真实 S3ArtifactStore + 只替换 SDK 的录制替身；不发网络。"""
+    pytest.importorskip("botocore")
+    import sys
+    from types import SimpleNamespace
+
+    from agent_harness.config import Settings
+    from agent_harness.storage.s3_artifact import S3ArtifactStore
+    from tests.s3_fakes import FakeS3Client, FakeSDKSession
+
+    client = FakeS3Client()
+    sdk_session = FakeSDKSession(client)
+    monkeypatch.setitem(
+        sys.modules, "aioboto3", SimpleNamespace(Session=lambda: sdk_session)
+    )
+    settings = Settings(
+        _env_file=None,
+        artifact_store_endpoint="https://s3.example.test",
+        artifact_store_bucket="test-bucket",
+        artifact_store_region="cn-east-1",
+        artifact_store_access_key="k",
+        artifact_store_secret_key="s",
+    )
+    return S3ArtifactStore(settings, session_id=session_id), client
+
+
+@pytest.mark.asyncio
+async def test_metadata_too_large_fails_open_keeps_original_result(
+    tmp_path, monkeypatch, caplog
+):
+    """fail_open=True（默认）：metadata 超限仍保留原文、不向上抛。"""
+    from agent_harness.storage.s3_artifact import ArtifactMetadataTooLargeError
+
+    session = make_session(tmp_path)
+    store, client = _s3_store_with_recording_client(monkeypatch, session.session_id)
+    result = ToolResult.success("x" * 5000)
+    # 直接确认这颗 store 对该长 id 抛的确实是本票新异常，而不是别的问题。
+    with pytest.raises(ArtifactMetadataTooLargeError):
+        await store.save(
+            session.session_id, "x" * 5000, mime_type="text/plain",
+            source_tool="bash", tool_call_id="x" * 4000,
+        )
+    with caplog.at_level(logging.WARNING, logger="agent_harness.tooling.overflow"):
+        compact, deferred = await ArtifactOverflowHandler(store).maybe_overflow(
+            session, "x" * 4000, "bash", result,
+        )
+    assert compact is result
+    assert compact.artifact_ref is None
+    assert deferred == []
+    assert client.requests == []
+    assert any("2048" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_metadata_too_large_fail_closed_raises_overflow_unavailable(tmp_path, monkeypatch):
+    """fail_open=False（web/workspace_files.py:384 审计路径）：超限 → ArtifactOverflowUnavailable。"""
+    from agent_harness.storage.s3_artifact import ArtifactMetadataTooLargeError
+
+    session = make_session(tmp_path)
+    store, client = _s3_store_with_recording_client(monkeypatch, session.session_id)
+    result = ToolResult.success("x" * 5000)
+    with pytest.raises(ArtifactOverflowUnavailable, match="Artifact store failed") as excinfo:
+        await ArtifactOverflowHandler(store, fail_open=False).maybe_overflow(
+            session, "x" * 4000, "git_status", result,
+        )
+    assert isinstance(excinfo.value.__cause__, ArtifactMetadataTooLargeError)
+    assert client.requests == []

@@ -24,6 +24,20 @@ from agent_harness.storage.artifact import (
 )
 from agent_harness.storage.remote_byte_store import RemoteByteStoreMixin
 
+#: 单个 user metadata 头（键名 + JSON 值）的字节上限。依据：AWS S3 文档口径
+#: "user-defined metadata ≤ 2KB，按每个键和值的 UTF-8 字节数之和计"（PUT 头
+#: ≤8KB）；真实 MinIO 实测（#1542 §6，session_id=session-1542sz / content="abcde"）
+#: 序列化值 2029 B 接受、2030 B 拒（MetadataTooLarge）。头名 x-amz-meta-artifact
+#: 占 19 B，故 19 + 2029 = 2048（值侧 ≤2029 B，边界含端点）。计算口径：
+#: len("x-amz-meta-artifact") + len(json.dumps(artifact.model_dump(exclude={"content"}),
+#: ensure_ascii=True).encode("utf-8")) <= ARTIFACT_METADATA_MAX_BYTES。
+ARTIFACT_METADATA_MAX_BYTES = 2048
+
+#: metadata JSON（含头名）超过上限时在发请求前抛出；不截断 tool_call_id/source_tool
+#: （截断会伪造归属），交上层按 fail-open/fail-closed 决定保留原文或报错。
+class ArtifactMetadataTooLargeError(RuntimeError):
+    """Artifact user metadata 超过对象存储服务端可接受大小。"""
+
 
 class S3ArtifactStore(RemoteByteStoreMixin, ArtifactStore):
     """绑定 Session 命名空间，无需内存索引即可恢复 artifact_id 的 key。
@@ -75,12 +89,20 @@ class S3ArtifactStore(RemoteByteStoreMixin, ArtifactStore):
             tool_call_id=tool_call_id,
             created_at=datetime.now(UTC).isoformat(timespec="milliseconds"),
         )
+        metadata_json = json.dumps(
+            artifact.model_dump(exclude={"content"}), ensure_ascii=True
+        )
+        metadata_bytes = len("x-amz-meta-artifact") + len(metadata_json.encode("utf-8"))
+        if metadata_bytes > ARTIFACT_METADATA_MAX_BYTES:
+            raise ArtifactMetadataTooLargeError(
+                f"Artifact user metadata is {metadata_bytes} bytes, "
+                f"exceeds the {ARTIFACT_METADATA_MAX_BYTES} byte limit"
+            )
         async with self._sdk_session.client("s3", **self._client_kwargs) as client:
             await client.put_object(
                 Bucket=self._bucket, Key=f"{session_id}/{artifact.artifact_id}",
                 Body=body, ContentType=mime_type,
-                Metadata={"artifact": json.dumps(artifact.model_dump(exclude={"content"}),
-                                                  ensure_ascii=True)},
+                Metadata={"artifact": metadata_json},
             )
         return artifact
 
