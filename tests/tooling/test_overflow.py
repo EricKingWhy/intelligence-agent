@@ -411,7 +411,10 @@ async def test_metadata_too_large_fails_open_keeps_original_result(
     tmp_path, monkeypatch, caplog
 ):
     """fail_open=True（默认）：metadata 超限仍保留原文、不向上抛。"""
-    from agent_harness.storage.s3_artifact import ArtifactMetadataTooLargeError
+    from agent_harness.storage.s3_artifact import (
+        ARTIFACT_METADATA_MAX_BYTES,
+        ArtifactMetadataTooLargeError,
+    )
 
     session = make_session(tmp_path)
     store, client = _s3_store_with_recording_client(monkeypatch, session.session_id)
@@ -442,8 +445,7 @@ async def test_metadata_too_large_fails_open_keeps_original_result(
     assert expected_error in message
     actual_bytes = re.search(r"Artifact user metadata is (\d+) bytes", expected_error)
     assert actual_bytes is not None
-    assert int(actual_bytes.group(1)) > 2048
-    assert actual_bytes.group(1) in message and "2048" in message
+    assert int(actual_bytes.group(1)) > ARTIFACT_METADATA_MAX_BYTES
 
 
 @pytest.mark.asyncio

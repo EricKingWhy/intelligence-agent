@@ -278,7 +278,34 @@ def test_metadata_limit_constant_single_definition_with_documented_basis():
         and node.value.keys[0].id == "_ARTIFACT_METADATA_KEY"
     ]
     assert len(metadata_dicts) == 1, "发送 Metadata 必须引用 _ARTIFACT_METADATA_KEY"
-    assert "len(_ARTIFACT_METADATA_HEADER)" in source, "计长必须引用 _ARTIFACT_METADATA_HEADER"
+    save_defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "save"
+    ]
+    assert len(save_defs) == 1, "save 方法必须有且只有一个定义"
+    metadata_bytes_assignments = [
+        node
+        for node in save_defs[0].body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "metadata_bytes"
+            for target in node.targets
+        )
+    ]
+    assert len(metadata_bytes_assignments) == 1, "save 内 metadata_bytes 必须且只能赋值一次"
+    header_len_calls = [
+        node
+        for node in ast.walk(metadata_bytes_assignments[0].value)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "len"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "_ARTIFACT_METADATA_HEADER"
+    ]
+    assert len(header_len_calls) == 1, "计长必须引用 _ARTIFACT_METADATA_HEADER"
 
 
 @pytest.mark.asyncio
