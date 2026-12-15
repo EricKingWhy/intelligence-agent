@@ -46,7 +46,7 @@ function failureText(state: Extract<ArtifactContentState, { status: 'error' }>):
     case 'gone':
       return {
         title: '这个产出文件不在本会话里',
-        hint: '它可能不存在，或属于另一个会话（文件编号由内容算出，不同会话可能重名）。',
+        hint: '它可能不存在，或当前不可读（文件编号由内容算出，不是会话内序号）。',
       };
     case 'no-storage':
       return {

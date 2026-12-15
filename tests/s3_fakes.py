@@ -37,11 +37,17 @@ class FakeS3Client:
         error: Exception | None = None,
         payload: bytes = b"",
         content_type: str = "text/plain",
+        metadata: dict[str, str] | None = None,
     ) -> None:
         self.requests: list[dict] = []
         self._error = error
         self._payload = payload
         self._content_type = content_type
+        #: `None` = 回包**没有** `Metadata` 键；传 dict 则原样带上（含空 dict 与坏
+        #: JSON / 缺字段的用例）。空 dict 是 #1542 实测形状（`KeyError('artifact')`
+        #: 要求回包**有** `Metadata`）；键缺失为防御性覆盖——实现
+        #: `(response.get("Metadata") or {})` 一行同时容忍两种形状。
+        self._metadata = metadata
 
     async def put_object(self, **kwargs: object) -> dict:
         self.requests.append(kwargs)
@@ -51,7 +57,10 @@ class FakeS3Client:
         self.requests.append(kwargs)
         if self._error is not None:
             raise self._error
-        return {"Body": FakeBody(self._payload), "ContentType": self._content_type}
+        response = {"Body": FakeBody(self._payload), "ContentType": self._content_type}
+        if self._metadata is not None:
+            response["Metadata"] = self._metadata
+        return response
 
 
 class FakeSDKSession:

@@ -4252,9 +4252,10 @@ def create_app(
         状态码语义：
 
         - 422 → `session_id` 或 `artifact_id` 形态非法（客户端 bug，不是冲突）；
-        - 404 → 会话不存在，或该 artifact 不在这个会话的命名空间里。**别的会话的
-          产物也走这条**：`artifact_id` 是内容哈希、跨会话可重复，区分"不存在"与
-          "存在但不可读"只会把归属变成可探测的信息；
+        - 404 → 会话不存在，或该 artifact 不可读。**这条出口刻意不区分原因**：
+          不存在、属于别的会话、对象元数据缺失/损坏（#1723）都走这里——
+          `artifact_id` 是内容哈希、跨会话可重复，区分"不存在"与"存在但不可读"
+          只会把归属变成可探测的信息，所以 detail 也不声称"属于别的会话"；
         - 503 → 本部署**确实没有可读取的存储**（`artifact_dir` 置空、或对象存储半配置）
           ——**如实上报**，不假装成 404：那会让用户以为"这个产物不存在"；
         - 200 → 切片，`truncated` 如实表示返回内容是否完整。
@@ -4323,8 +4324,7 @@ def create_app(
             raise HTTPException(
                 status_code=404,
                 detail=(
-                    f"artifact {artifact_id!r} 不在会话 {session_id!r} 的命名空间里"
-                    "（不存在，或属于别的会话）"
+                    f"artifact {artifact_id!r} 不在会话 {session_id!r} 中，或当前不可读"
                 ),
             ) from e
         return slice_.model_dump()

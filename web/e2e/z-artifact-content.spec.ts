@@ -354,7 +354,7 @@ test('AC1：拿不到时分因说明——503"部署没配存储"与 404"不在�
   // 404：不在本会话
   await page.unroute('**/api/**');
   await openSession(page, frames, {
-    artifactContentError: { status: 404, detail: `artifact '${AID}' 不在会话 's1' 的命名空间里` },
+    artifactContentError: { status: 404, detail: `artifact '${AID}' 不在会话 's1' 中，或当前不可读` },
   });
   await openArtifactsTab(page);
   const gone = page.locator('.artifact-content-error');

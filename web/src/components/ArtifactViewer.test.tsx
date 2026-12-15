@@ -72,9 +72,15 @@ describe('#186 AC1：三态如实', () => {
   });
 
   it('后端 detail **原文**照显（不替它翻译成更短的话）', () => {
-    const detail = "artifact '0123456789abcdef' 不在会话 's1' 的命名空间里（不存在，或属于别的会话）";
+    const detail = "artifact '0123456789abcdef' 不在会话 's1' 中，或当前不可读";
     const html = render({ status: 'error', kind: 'gone', detail, code: null });
     expect(html).toContain('不在会话');
+  });
+
+  it('404 hint 中性：不猜归属（不声称属于另一个会话）', () => {
+    const html = render({ status: 'error', kind: 'gone', detail: '', code: null });
+    expect(html).toContain('当前不可读');
+    expect(html).not.toContain('另一个会话');
   });
 
   it('#227：后端给了机读码就照显（通用失败态下它是唯一指向真因的东西）', () => {
