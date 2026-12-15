@@ -198,13 +198,15 @@ def _call_id_and_payload_for_value_bytes(
     session_id: str = "session-1542sz",
     content: str = "abcde",
     source_tool: str = "bash",
+    call_id_prefix: str = "",
 ) -> tuple[str, str]:
     base = len(
         _metadata_payload(
-            session_id, content, source_tool=source_tool, tool_call_id=""
+            session_id, content, source_tool=source_tool,
+            tool_call_id=call_id_prefix,
         ).encode("utf-8")
     )
-    call_id = "x" * (target_value_bytes - base)
+    call_id = call_id_prefix + "x" * (target_value_bytes - base)
     payload = _metadata_payload(
         session_id, content, source_tool=source_tool, tool_call_id=call_id
     )
@@ -216,6 +218,9 @@ def test_metadata_limit_constant_single_definition_with_documented_basis():
     from agent_harness.storage import s3_artifact
 
     assert s3_artifact.ARTIFACT_METADATA_MAX_BYTES == 2048
+    assert s3_artifact._ARTIFACT_METADATA_KEY == "artifact"
+    assert s3_artifact._ARTIFACT_METADATA_HEADER == "x-amz-meta-artifact"
+    assert len(s3_artifact._ARTIFACT_METADATA_HEADER) == 19
     source = Path(s3_artifact.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     definitions = [
@@ -235,8 +240,45 @@ def test_metadata_limit_constant_single_definition_with_documented_basis():
         if isinstance(node, ast.Constant) and node.value == 2048
     ]
     assert len(literal_2048) == 1, "2048 只允许出现在常量定义处，校验必须引用常量"
-    for required in ("AWS", "2029", "2030", "2KB", "x-amz-meta-artifact", "ensure_ascii"):
-        assert required in source, required
+    # 实测分界数字（#1542 §6）与头名字面量是结构化事实：改写注释措辞不该红，
+    # 但删掉/改错这两个数字或头名必须红。
+    assert "2029" in source and "2030" in source
+    # 键名字面量只允许出现在 `_ARTIFACT_METADATA_KEY` 定义处，计长与发送共用同一来源。
+    artifact_literals = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and node.value == "artifact"
+    ]
+    assert len(artifact_literals) == 1, "metadata 键名只允许在常量处出现一次字面量"
+    header_prefix_literals = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and node.value == "x-amz-meta-"
+    ]
+    assert len(header_prefix_literals) == 1, "头名前缀字面量只允许在常量定义处出现一次"
+    header_def = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name)
+            and target.id == "_ARTIFACT_METADATA_HEADER"
+            for target in node.targets
+        )
+    ]
+    assert len(header_def) == 1, "头名常量必须有且只有一个模块级定义处"
+    metadata_dicts = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.keyword)
+        and node.arg == "Metadata"
+        and isinstance(node.value, ast.Dict)
+        and len(node.value.keys) == 1
+        and isinstance(node.value.keys[0], ast.Name)
+        and node.value.keys[0].id == "_ARTIFACT_METADATA_KEY"
+    ]
+    assert len(metadata_dicts) == 1, "发送 Metadata 必须引用 _ARTIFACT_METADATA_KEY"
+    assert "len(_ARTIFACT_METADATA_HEADER)" in source, "计长必须引用 _ARTIFACT_METADATA_HEADER"
 
 
 @pytest.mark.asyncio
@@ -265,48 +307,48 @@ async def test_metadata_value_2029_bytes_is_accepted_at_limit(s3_sdk, monkeypatc
     client.put_object.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_metadata_value_2030_bytes_is_rejected_before_request(s3_sdk, monkeypatch):
-    from agent_harness.storage.s3_artifact import ArtifactMetadataTooLargeError
-
-    sdk_session, client, objects = s3_sdk
-    _freeze_now(monkeypatch)
-    call_id, payload = _call_id_and_payload_for_value_bytes(2030)
-    total = len(_METADATA_HEADER) + len(payload.encode("utf-8"))
-    assert total == 2049
-    store = S3ArtifactStore(settings(), session_id="session-1542sz")
-    with pytest.raises(ArtifactMetadataTooLargeError) as excinfo:
-        await store.save(
-            "session-1542sz",
-            "abcde",
-            mime_type="text/plain",
-            source_tool="bash",
-            tool_call_id=call_id,
+def _rejected_case_inputs(case: str) -> tuple[str, str, str, str, str]:
+    """(session_id, content, source_tool, tool_call_id, expected_payload)"""
+    if case == "exact_2030":
+        call_id, payload = _call_id_and_payload_for_value_bytes(2030)
+        return "session-1542sz", "abcde", "bash", call_id, payload
+    if case == "arbitrary_oversized":
+        call_id = "x" * 2000
+        payload = _metadata_payload(
+            "s1", "abcde", source_tool="bash", tool_call_id=call_id
         )
-    assert isinstance(excinfo.value, RuntimeError)
-    message = str(excinfo.value)
-    assert str(total) in message and "2048" in message
-    sdk_session.client.assert_not_called()
-    client.put_object.assert_not_awaited()
-    assert objects == {}
+        return "s1", "abcde", "bash", call_id, payload
+    if case == "oversized_source_tool":
+        source_tool = "tool-" + "x" * 2000
+        payload = _metadata_payload(
+            "session-1542sz", "abcde", source_tool=source_tool, tool_call_id="c1"
+        )
+        return "session-1542sz", "abcde", source_tool, "c1", payload
+    raise AssertionError(case)
 
 
-@pytest.mark.asyncio
-async def test_oversized_metadata_raises_error_with_actual_bytes_before_send(s3_sdk, monkeypatch):
-    from agent_harness.storage.s3_artifact import ArtifactMetadataTooLargeError
-
-    sdk_session, client, objects = s3_sdk
-    _freeze_now(monkeypatch)
-    call_id = "x" * 2000
-    payload = _metadata_payload(
-        "s1", "abcde", source_tool="bash", tool_call_id=call_id
+async def _assert_rejected_before_request(
+    s3_sdk, monkeypatch, case: str,
+) -> None:
+    from agent_harness.storage.s3_artifact import (
+        ARTIFACT_METADATA_MAX_BYTES,
+        ArtifactMetadataTooLargeError,
     )
+
+    sdk_session, client, objects = s3_sdk
+    _freeze_now(monkeypatch)
+    session_id, content, source_tool, call_id, payload = _rejected_case_inputs(case)
     total = len(_METADATA_HEADER) + len(payload.encode("utf-8"))
-    assert total > 2048
-    store = S3ArtifactStore(settings(), session_id="s1")
+    assert total > ARTIFACT_METADATA_MAX_BYTES
+    if case == "exact_2030":
+        assert total == 2049
+    store = S3ArtifactStore(settings(), session_id=session_id)
     with pytest.raises(ArtifactMetadataTooLargeError) as excinfo:
         await store.save(
-            "s1", "abcde", mime_type="text/plain", source_tool="bash",
+            session_id,
+            content,
+            mime_type="text/plain",
+            source_tool=source_tool,
             tool_call_id=call_id,
         )
     assert isinstance(excinfo.value, RuntimeError)
@@ -315,6 +357,52 @@ async def test_oversized_metadata_raises_error_with_actual_bytes_before_send(s3_
     sdk_session.client.assert_not_called()
     client.put_object.assert_not_awaited()
     assert objects == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["exact_2030", "arbitrary_oversized", "oversized_source_tool"],
+)
+async def test_metadata_over_limit_is_rejected_before_request(s3_sdk, monkeypatch, case):
+    await _assert_rejected_before_request(s3_sdk, monkeypatch, case)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_value_bytes", [2029, 2030])
+async def test_non_ascii_metadata_boundary_uses_ascii_escaped_bytes(
+    s3_sdk, monkeypatch, target_value_bytes,
+):
+    """非 ASCII（中文/emoji）按 ensure_ascii=True 的 \\uXXXX 转义计长。"""
+    from agent_harness.storage.s3_artifact import ArtifactMetadataTooLargeError
+
+    sdk_session, client, objects = s3_sdk
+    _freeze_now(monkeypatch)
+    call_id, payload = _call_id_and_payload_for_value_bytes(
+        target_value_bytes, call_id_prefix="中文😀",
+    )
+    assert "\\u4e2d" in payload and "\\ud83d" in payload
+    assert len(_METADATA_HEADER) + len(payload.encode("utf-8")) == (
+        2048 if target_value_bytes == 2029 else 2049
+    )
+    store = S3ArtifactStore(settings(), session_id="session-1542sz")
+    if target_value_bytes == 2029:
+        saved = await store.save(
+            "session-1542sz", "abcde", mime_type="text/plain",
+            source_tool="bash", tool_call_id=call_id,
+        )
+        stored = objects[f"session-1542sz/{saved.artifact_id}"]["Metadata"]["artifact"]
+        assert stored == payload
+        client.put_object.assert_awaited_once()
+    else:
+        with pytest.raises(ArtifactMetadataTooLargeError) as excinfo:
+            await store.save(
+                "session-1542sz", "abcde", mime_type="text/plain",
+                source_tool="bash", tool_call_id=call_id,
+            )
+        assert "2049" in str(excinfo.value) and "2048" in str(excinfo.value)
+        sdk_session.client.assert_not_called()
+        client.put_object.assert_not_awaited()
+        assert objects == {}
 
 
 @pytest.mark.asyncio

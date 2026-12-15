@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 
 import pytest
 
@@ -416,11 +417,12 @@ async def test_metadata_too_large_fails_open_keeps_original_result(
     store, client = _s3_store_with_recording_client(monkeypatch, session.session_id)
     result = ToolResult.success("x" * 5000)
     # 直接确认这颗 store 对该长 id 抛的确实是本票新异常，而不是别的问题。
-    with pytest.raises(ArtifactMetadataTooLargeError):
+    with pytest.raises(ArtifactMetadataTooLargeError) as excinfo:
         await store.save(
             session.session_id, "x" * 5000, mime_type="text/plain",
             source_tool="bash", tool_call_id="x" * 4000,
         )
+    expected_error = str(excinfo.value)
     with caplog.at_level(logging.WARNING, logger="agent_harness.tooling.overflow"):
         compact, deferred = await ArtifactOverflowHandler(store).maybe_overflow(
             session, "x" * 4000, "bash", result,
@@ -429,7 +431,19 @@ async def test_metadata_too_large_fails_open_keeps_original_result(
     assert compact.artifact_ref is None
     assert deferred == []
     assert client.requests == []
-    assert any("2048" in record.getMessage() for record in caplog.records)
+    warnings = [
+        record for record in caplog.records
+        if record.name == "agent_harness.tooling.overflow"
+        and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "Artifact store unavailable" in message
+    assert expected_error in message
+    actual_bytes = re.search(r"Artifact user metadata is (\d+) bytes", expected_error)
+    assert actual_bytes is not None
+    assert int(actual_bytes.group(1)) > 2048
+    assert actual_bytes.group(1) in message and "2048" in message
 
 
 @pytest.mark.asyncio
