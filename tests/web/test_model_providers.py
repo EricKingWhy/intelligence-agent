@@ -307,3 +307,13 @@ class TestDeletedProviderResolution:
                                            model_id="deepseek-chat")
         # 被删 provider：返回 None（调用方给明确错误），不静默 fallback。
         assert resolved is None
+
+
+# ── #1725：延迟导入后路由请求路径 2xx ────────────────────────────────
+
+
+def test_model_providers_route_returns_2xx_after_lazy_import(client):
+    """#1725：model_providers 的 provider 导入延迟后，路由仍在请求路径正常生效。"""
+    resp = client.get("/api/model-providers")
+    assert resp.status_code == 200
+    assert resp.json() == {"providers": []}

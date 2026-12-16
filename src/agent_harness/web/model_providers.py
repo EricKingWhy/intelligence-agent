@@ -21,7 +21,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from agent_harness.logging import log_event
 from agent_harness.model.config import ModelConfig, endpoint_allowlist
 from agent_harness.model.endpoint_guard import misconfiguration_rejection
-from agent_harness.model.provider import create_chat_model
 from agent_harness.model.provider_store import (
     CredentialError,
     ProviderStore,
@@ -146,6 +145,19 @@ def _classify_failure(error: Exception) -> tuple[str, str]:
 
 def _provider_store(request: Request) -> ProviderStore:
     return request.app.state.agent.provider_store
+
+
+def create_chat_model(*args, **kwargs):
+    """延迟导入 provider SDK（#1725，同 #1527 手法）：只有连接测试路由真正被
+    调用时才拉起 `model.provider` -> `langchain_openai` -> `openai`。
+
+    模块顶层曾直接 `from agent_harness.model.provider import create_chat_model`，
+    而 `create_app()` 会导入本模块，导致每次应用构造都付一次 SDK 首次导入成本
+    （#1541 实测 ~951ms）。`ImportError` 按原样向上传播，不新增错误映射。
+    """
+    from agent_harness.model.provider import create_chat_model as _create
+
+    return _create(*args, **kwargs)
 
 
 def register_model_provider_routes(app: FastAPI) -> None:
