@@ -24,6 +24,31 @@ from agent_harness.storage.artifact import (
 )
 from agent_harness.storage.remote_byte_store import RemoteByteStoreMixin
 
+#: artifact user metadata 的键名；发送时 boto3 映射为 `x-amz-meta-<key>` 头，
+#: 计长与 `put_object(..., Metadata=...)` 共用这一份定义。
+_ARTIFACT_METADATA_KEY = "artifact"
+#: 发送头名（`x-amz-meta-` + 键名），19 B，计入下面公式。
+_ARTIFACT_METADATA_HEADER = "x-amz-meta-" + _ARTIFACT_METADATA_KEY
+
+#: 单个 user metadata 头（键名 + JSON 值）的字节上限。依据：AWS S3 文档口径
+#: "user-defined metadata ≤ 2KB，按每个键和值的 UTF-8 字节数之和计"（PUT 头
+#: ≤8KB）；真实 MinIO 实测（#1542 §6，session_id=session-1542sz / content="abcde"）
+#: 序列化值 2029 B 接受、2030 B 拒（MetadataTooLarge）。头名 x-amz-meta-artifact
+#: 占 19 B（`_ARTIFACT_METADATA_HEADER`），故 19 + 2029 = 2048（值侧 ≤2029 B，
+#: 边界含端点）。计算口径：
+#: len(_ARTIFACT_METADATA_HEADER) + len(json.dumps(
+#: artifact.model_dump(exclude={"content"}), ensure_ascii=True).encode("utf-8"))
+#: <= ARTIFACT_METADATA_MAX_BYTES。
+ARTIFACT_METADATA_MAX_BYTES = 2048
+
+
+class ArtifactMetadataTooLargeError(RuntimeError):
+    """Artifact user metadata 超过对象存储服务端可接受大小，在发请求前抛出。
+
+    metadata JSON（含头名）超限时不截断 tool_call_id/source_tool（截断会伪造归属），
+    交上层按 fail-open/fail-closed 决定保留原文或报错。
+    """
+
 
 class S3ArtifactStore(RemoteByteStoreMixin, ArtifactStore):
     """绑定 Session 命名空间，无需内存索引即可恢复 artifact_id 的 key。
@@ -75,12 +100,22 @@ class S3ArtifactStore(RemoteByteStoreMixin, ArtifactStore):
             tool_call_id=tool_call_id,
             created_at=datetime.now(UTC).isoformat(timespec="milliseconds"),
         )
+        metadata_json = json.dumps(
+            artifact.model_dump(exclude={"content"}), ensure_ascii=True
+        )
+        metadata_bytes = (
+            len(_ARTIFACT_METADATA_HEADER) + len(metadata_json.encode("utf-8"))
+        )
+        if metadata_bytes > ARTIFACT_METADATA_MAX_BYTES:
+            raise ArtifactMetadataTooLargeError(
+                f"Artifact user metadata is {metadata_bytes} bytes, "
+                f"exceeds the {ARTIFACT_METADATA_MAX_BYTES} byte limit"
+            )
         async with self._sdk_session.client("s3", **self._client_kwargs) as client:
             await client.put_object(
                 Bucket=self._bucket, Key=f"{session_id}/{artifact.artifact_id}",
                 Body=body, ContentType=mime_type,
-                Metadata={"artifact": json.dumps(artifact.model_dump(exclude={"content"}),
-                                                  ensure_ascii=True)},
+                Metadata={_ARTIFACT_METADATA_KEY: metadata_json},
             )
         return artifact
 
@@ -106,7 +141,7 @@ class S3ArtifactStore(RemoteByteStoreMixin, ArtifactStore):
         # 适配器写的对象被本适配器读；或对象被带外改写），但它不在契约内——裸
         # `KeyError('artifact')` 与 pydantic `ValidationError` 会让 Web 层分别显示
         # "不存在"与 500（#1723）。这里统一映射成与 not-found 同形的错误契约。
-        metadata_json = (response.get("Metadata") or {}).get("artifact")
+        metadata_json = (response.get("Metadata") or {}).get(_ARTIFACT_METADATA_KEY)
         try:
             artifact = Artifact.model_validate_json(metadata_json or "")
         except ValidationError as error:

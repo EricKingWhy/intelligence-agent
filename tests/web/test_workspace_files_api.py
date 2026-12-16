@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agent_harness.config import Settings
@@ -509,6 +510,54 @@ def test_web_git_oversized_output_without_artifact_store_returns_structured_503(
             "SELECT status, artifact_ref_json FROM transport_ledger ORDER BY rowid"
         ).fetchall()
     assert rows == [("started", None), ("failed", None)]
+
+
+def test_web_git_oversized_metadata_with_s3_store_returns_503(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#1724：真实 S3 store 在 metadata 超限（发请求前校验）→ 路由 503 artifact_store_unavailable。"""
+    import sys
+    from types import SimpleNamespace
+
+    from tests.s3_fakes import FakeS3Client, FakeSDKSession
+
+    pytest.importorskip("botocore")
+    client_double = FakeS3Client()
+    monkeypatch.setitem(
+        sys.modules, "aioboto3",
+        SimpleNamespace(Session=lambda: FakeSDKSession(client_double)),
+    )
+    client = _client(
+        tmp_path,
+        artifact_overflow_chars=100,
+        artifact_store_endpoint="https://s3.example.test",
+        artifact_store_bucket="test-bucket",
+        artifact_store_region="cn-east-1",
+        artifact_store_access_key="k",
+        artifact_store_secret_key="s",
+    )
+    sid = _create_session(client)
+    root = _root(client, sid)
+    _init_git_repo(client, sid)
+    for index in range(20):
+        _seed(root, f"untracked-{index:02d}.py", "print('oversized output')\n")
+
+    # 注入超长 transport 操作 id → metadata 序列化值超 2048 B（头名 19 B + 值）。
+    class _HugeUuid:
+        hex = "0" * 2200
+
+    monkeypatch.setattr(
+        "agent_harness.web.workspace_files.uuid4", lambda: _HugeUuid(),
+    )
+
+    response = client.get(_url(sid, "/git/status"))
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == {
+        "code": "artifact_store_unavailable",
+        "message": "大输出暂时无法安全外置，请稍后重试。",
+    }
+    assert client_double.requests == []
 
 
 def test_web_git_oversized_503_settles_operation_row(tmp_path: Path) -> None:
