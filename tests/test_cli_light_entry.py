@@ -67,12 +67,16 @@ def _run(code: str, *, cwd: Path | None = None) -> subprocess.CompletedProcess[s
     )
 
 
-_LEAK_PROBE = """
-import sys
-import {entry}
+# 泄漏判定尾部（#1725）：两个探针共用同一份 sys.modules 判定口径与输出格式。
+_LEAK_CHECK = """
 leaked = sorted({{m for m in sys.modules if m.split(".")[0] in {sdk}}})
 print("|".join(leaked))
 """
+
+_LEAK_PROBE = """
+import sys
+import {entry}
+""" + _LEAK_CHECK
 
 
 @pytest.mark.parametrize(
@@ -156,15 +160,14 @@ import sys
 import tempfile
 from agent_harness.config import Settings
 from agent_harness.web.app import create_app
-d = tempfile.mkdtemp()
-create_app(
-    Settings(_env_file=None, workspace_dir=d, provider_store_path=d + "/model-providers.json"),
-    enable_cors=False,
-    allow_testserver=True,
-)
-leaked = sorted({{m for m in sys.modules if m.split(".")[0] in {sdk}}})
-print("|".join(leaked))
-"""
+with tempfile.TemporaryDirectory() as d:
+    create_app(
+        Settings(_env_file=None, workspace_dir=d,
+                 provider_store_path=d + "/model-providers.json"),
+        enable_cors=False,
+        allow_testserver=True,
+    )
+""" + _LEAK_CHECK
 
 
 def test_create_app_does_not_load_provider_sdk() -> None:

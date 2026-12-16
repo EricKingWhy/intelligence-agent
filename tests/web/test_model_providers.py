@@ -309,11 +309,47 @@ class TestDeletedProviderResolution:
         assert resolved is None
 
 
-# ── #1725：延迟导入后路由请求路径 2xx ────────────────────────────────
+# ── #1725：延迟导入在连接测试请求路径上生效 ─────────────────────────────
 
 
-def test_model_providers_route_returns_2xx_after_lazy_import(client):
-    """#1725：model_providers 的 provider 导入延迟后，路由仍在请求路径正常生效。"""
-    resp = client.get("/api/model-providers")
+def test_connection_test_uses_lazily_imported_create_chat_model(client):
+    """#1725：连接测试路由经延迟包装转发到请求时点的 `model.provider.create_chat_model`。
+
+    patch 目标模块的符号（而非 web 包装器自身）：只有包装器在请求时点才执行
+    `from agent_harness.model.provider import create_chat_model` 本注入才生效；
+    顶层早绑定实现会绕过 patch 走真实 SDK 构造并失败。base_url 用 loopback，
+    避免变异/回归时对公网发起请求。
+    """
+    resp = client.post(
+        "/api/model-providers", json=_body(base_url="http://127.0.0.1:1/v1"),
+    )
+    assert resp.status_code in (200, 201)
+
+    seen: dict = {}
+
+    class _FakeModel:
+        async def ainvoke(self, messages, **kwargs):
+            seen["max_tokens"] = kwargs.get("max_tokens")
+            return "ok"
+
+    def _fake_create(config, *, reasoning_effort, request_timeout):
+        seen["model"] = config.model_name
+        seen["base_url"] = config.base_url
+        seen["api_key"] = config.get_secret_value()
+        seen["reasoning_effort"] = reasoning_effort
+        seen["request_timeout"] = request_timeout
+        return _FakeModel()
+
+    with patch("agent_harness.model.provider.create_chat_model", side_effect=_fake_create):
+        resp = client.post("/api/model-providers/my-proxy/test")
+
     assert resp.status_code == 200
-    assert resp.json() == {"providers": []}
+    assert resp.json()["ok"] is True
+    assert seen == {
+        "model": "deepseek-chat",
+        "base_url": "http://127.0.0.1:1/v1",
+        "api_key": "sk-test-not-a-real-key",
+        "reasoning_effort": None,
+        "request_timeout": 15.0,
+        "max_tokens": 1,
+    }
