@@ -14,6 +14,7 @@
  * 运行：npx vitest run -c vitest.perf.config.ts
  */
 import { describe, expect, it } from 'vitest';
+import { expectAbsoluteBudget } from './__tests__/perfGuard';
 import type { AgentEvent } from '../types';
 import { applyEvent, deriveChain, initConversation, projectHistory } from './projection';
 
@@ -117,7 +118,7 @@ describe('bench: 10k 逻辑节点（#102，PRD §15.3）', () => {
     const ms = performance.now() - t0;
     console.log(`projectHistory 15k 节点（23k 事件）: ${ms.toFixed(1)}ms`);
     expect(countNodes(s)).toBe(15000);
-    expect(ms).toBeLessThan(400);
+    expectAbsoluteBudget('projectHistory 15k nodes ms', ms, 400, 'ms', { budgetNote: 'ms < 400ms' });
   });
 
   it('applyEvent 尾部追加 @15k 节点 < 10µs/事件（热路径后实测 ≈5µs；剩余为 turns 数组 COW 拷贝的 O(turns) 结构性下界——O(N²) 回潮由比例探测器守）', () => {
@@ -136,7 +137,7 @@ describe('bench: 10k 逻辑节点（#102，PRD §15.3）', () => {
     }
     const us = ((performance.now() - t0) / 500) * 1000;
     console.log(`applyEvent @15k 节点: ${us.toFixed(2)}µs/事件`);
-    expect(us).toBeLessThan(10);
+    expectAbsoluteBudget('applyEvent @15k nodes us/event', us, 10, 'us', { budgetNote: 'us < 10us' });
   });
 
   it('重复 seq 全量重放（15k 节点全命中去重）< 100ms——T1 幂等在 10k+ 规模的成本上界', () => {
@@ -146,7 +147,7 @@ describe('bench: 10k 逻辑节点（#102，PRD §15.3）', () => {
     for (const ev of events) applyEvent(s, ev);
     const ms = performance.now() - t0;
     console.log(`10k 重复 seq 重放（全去重）: ${ms.toFixed(1)}ms`);
-    expect(ms).toBeLessThan(100);
+    expectAbsoluteBudget('duplicate-seq replay ms', ms, 100, 'ms', { budgetNote: 'ms < 100ms' });
   });
 
   it('deriveChain @3 活动轮 < 0.1ms/次（Lookup 有界，锁 deriveChain 不引入全量扫描）', () => {
@@ -156,7 +157,7 @@ describe('bench: 10k 逻辑节点（#102，PRD §15.3）', () => {
     for (let i = 0; i < 1000; i++) deriveChain(big);
     const ms = (performance.now() - t0) / 1000;
     console.log(`deriveChain @${big.activities.length} 活动: ${(ms * 1000).toFixed(2)}µs/次`);
-    expect(ms).toBeLessThan(0.1);
+    expectAbsoluteBudget('deriveChain @3 activities ms', ms, 0.1, 'ms', { budgetNote: 'ms < 0.1ms' });
   });
 });
 

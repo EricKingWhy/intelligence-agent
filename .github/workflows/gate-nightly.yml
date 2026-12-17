@@ -11,7 +11,10 @@
 #      它回来）；
 #   ④ playwright e2e（Chromium，1280/1920 两档；webServer 自动起 vite :5173，
 #      API 由 page.route 拦截 mock，**不需要真后端** —— 见 web/playwright.config.ts；
-#      e2e 慢且偶发，放夜间不占 PR 时间）。
+#      e2e 慢且偶发，放夜间不占 PR 时间）；
+#   ⑤ perf 车道（#1733：`pnpm test:perf`，PERF_CI_MODE=1）。**CI 只判机器无关判据**
+#      （比例探测器 <8 及同类相对量 + 正确性断言）；400ms/10µs/50µs/1000ms/Timeline
+#      基线等绝对预算只记录不判定（落 artifacts/perf-absolutes.jsonl + 日志）。
 #
 # 手动触发：集成前想临时跑一次完整 e2e 时用 workflow_dispatch。
 # 产物：junit/coverage/e2e trace 上传 artifact，30 天自动删除。
@@ -152,6 +155,53 @@ jobs:
       - name: tui 单测（#908：套件含 mkfifo/truncate/symlink 等宿主能力用例，两宿主同跑）
         working-directory: tui
         run: npm test
+
+  perf:
+    name: vitest perf（只判比例探测器；绝对值只记录）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 装 pnpm 10.32.1
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.32.1
+      - name: 装 Node 22（pnpm store 缓存）
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: 装前端依赖
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+      # #1733 判定口径（依据 #1540 终报 §4.3/§8 草稿 3）：
+      #   - CI 判定面 = 机器无关判据：比例探测器 <8（及同类相对量）+ 正确性断言；
+      #   - 一切绝对计时预算（400ms、10µs、50µs、1000ms、Timeline 基线 +20% 等）
+      #     在 CI 只记录不判定：PERF_CI_MODE=1 令 web/src/lib/__tests__/perfGuard.ts
+      #     把绝对断言降级为记录（日志逐条打 `PERF_CI_ABSOLUTE {...}`，并落
+      #     artifacts/perf-absolutes.jsonl）；本地 `pnpm test:perf` 不设该 env，照常硬判。
+      #   - 失败形态可区分：job 红 = 比例探测器/正确性断言红（真回潮，不可 waive）；
+      #     绝对值超限只是记录里的 `overBudget:true`（机器漂移，不产生红、不会被当 flake waive）。
+      - name: perf 车道（CI 模式：只判比例探测器，绝对值只记录）
+        working-directory: web
+        env:
+          PERF_CI_MODE: '1'
+          PERF_CI_RECORD: ../artifacts/perf-absolutes.jsonl
+        run: |
+          mkdir -p ../artifacts
+          # 等价 `pnpm run test:perf`（vitest run -c vitest.perf.config.ts）＋双 reporter 落 JSON。
+          pnpm exec vitest run -c vitest.perf.config.ts --reporter=default --reporter=json --outputFile=../artifacts/perf-results.json
+      - name: 上传 perf 产物（日志/JSON，失败也传）
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: nightly-perf-artifacts
+          path: artifacts/
+          retention-days: 30
 
   e2e:
     name: playwright e2e（Chromium）

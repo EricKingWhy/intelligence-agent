@@ -17,6 +17,7 @@
  *     src/components/conversation-chain.perf.test.ts
  */
 import { describe, expect, it, vi } from 'vitest';
+import { expectAbsoluteBudget } from '../lib/__tests__/perfGuard';
 import type * as VirtualModule from '@tanstack/react-virtual';
 
 vi.mock('@tanstack/react-virtual', async (importOriginal) => {
@@ -136,8 +137,8 @@ describe('#1429 中间对话区渲染成本（N=200 / 500 chain 节点）', () =
 
     // 节点数 ×2.5，成本不该出现超线性爆炸（O(N²) 回潮时 ≈6.25×）。留 4× 余量给抖动。
     expect(large.median).toBeLessThan(small.median * 4 + 5);
-    // 绝对预算：500 节点的静态渲染 1s 已是机器无关的"明显劣化"线。
-    expect(large.median).toBeLessThan(1000);
+    // 绝对预算（机器相关；CI 模式只记录不判定，见 perfGuard）：500 节点的静态渲染 1s 已是"明显劣化"线。
+    expectAbsoluteBudget('#1429 chain N=500 median ms', large.median, 1000, 'ms', { budgetNote: 'large.median < 1000ms' });
     // 节点真的渲染出来了（不是空树）：每个节点至少吐一次 act-node。
     expect((large.bytes - small.bytes) / 300).toBeGreaterThan(200);
   });

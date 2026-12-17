@@ -12,6 +12,7 @@
  *    < 8（append-only 修复后应≈1；O(N²) 回潮时为 ~180x）。
  */
 import { describe, expect, it } from 'vitest';
+import { expectAbsoluteBudget } from './__tests__/perfGuard';
 import type { AgentEvent } from '../types';
 import { EventType } from '../types';
 import { applyEvent, initConversation, projectHistory } from './projection';
@@ -75,7 +76,7 @@ describe('budget: O(N²) 回潮探测器（HANDOFF §6 P2-6）', () => {
     const per1k = measure(1000, 500);
     const per20k = measure(20000, 200);
     // 绝对预算：50µs = 健康值 0.2µs 的 250 倍余量，仍只有 O(N²) 形态（1.35ms）的 1/27
-    expect(per20k * 1000).toBeLessThan(50);
+    expectAbsoluteBudget('applyEvent @20k us/event', per20k * 1000, 50, 'us', { budgetNote: 'per20k * 1000 < 50us' });
     // 比例探测器：机器无关
     expect(per20k / per1k).toBeLessThan(8);
   });
@@ -84,13 +85,13 @@ describe('budget: O(N²) 回潮探测器（HANDOFF §6 P2-6）', () => {
     const events = Array.from({ length: 4650 }, (_, i) => mkDelta(i));
     const t0 = performance.now();
     projectHistory('b', events);
-    expect(performance.now() - t0).toBeLessThan(50);
+    expectAbsoluteBudget('projectHistory 4650 events ms', performance.now() - t0, 50, 'ms', { budgetNote: 'projectHistory 4650 < 50ms' });
   });
 
   it('projectHistory 20000 事件 < 200ms（基线 7.2ms，28x 余量）', () => {
     const events = Array.from({ length: 20000 }, (_, i) => mkDelta(i));
     const t0 = performance.now();
     projectHistory('b', events);
-    expect(performance.now() - t0).toBeLessThan(200);
+    expectAbsoluteBudget('projectHistory 20000 events ms', performance.now() - t0, 200, 'ms', { budgetNote: 'projectHistory 20000 < 200ms' });
   });
 });

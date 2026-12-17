@@ -1,0 +1,64 @@
+/** perf 车道的 CI 判定开关（#1733）。
+ *
+ * 口径（#1540 终报 §4.3/§8 草稿 3）：CI 只判机器无关判据（比例探测器 <8 等相对量 +
+ * 正确性断言）；绝对计时预算随机器争用漂移，**CI 模式下只记录不判定**，本地
+ * `pnpm test:perf` 仍按原预算硬判。开关 = 环境变量 `PERF_CI_MODE=1`（nightly perf
+ * job 设为 1）；记录输出 = `PERF_CI_RECORD=<jsonl 路径>`（未设则只打印）。
+ *
+ * 本文件放在 `__tests__/` 下：不是产品面（`scripts/e2e_scope.py` 对 `/__tests__/`
+ * 未映射只 warning），默认 vitest 车道只收集 `*.test.*`，不会把本文件当用例。
+ */
+// @ts-expect-error node 内置模块没有声明（web 的 tsconfig 只带 vite/client）
+import { appendFileSync } from 'node:fs';
+// @ts-expect-error node 内置模块没有声明
+import { env } from 'node:process';
+
+export interface AbsoluteBudgetOptions {
+  /** 比较用 `<=`（默认严格 `<`）。 */
+  inclusive?: boolean;
+  /** 等价的本地断言原文，落记录用（便于回看 CI 降级前判的是什么）。 */
+  budgetNote?: string;
+}
+
+/** 当前是否处于 CI 判定模式（`PERF_CI_MODE=1`）。 */
+export function isPerfCiMode(): boolean {
+  return env.PERF_CI_MODE === '1';
+}
+
+/** 绝对计时预算断言：本地照常硬判；CI 模式只记录（打印 + 可选 JSONL）。 */
+export function expectAbsoluteBudget(
+  label: string,
+  observed: number,
+  budget: number,
+  unit: string,
+  opts: AbsoluteBudgetOptions = {},
+): void {
+  const overBudget = opts.inclusive ? observed > budget : observed >= budget;
+  if (isPerfCiMode()) {
+    const record = {
+      mode: 'ci-record-only',
+      label,
+      observed,
+      budget,
+      unit,
+      inclusive: Boolean(opts.inclusive),
+      overBudget,
+      note: opts.budgetNote ?? 'absolute timing budget: recorded only in CI (#1733)',
+    };
+    console.log('PERF_CI_ABSOLUTE ' + JSON.stringify(record));
+    const recordPath = env.PERF_CI_RECORD;
+    if (recordPath) {
+      appendFileSync(recordPath, JSON.stringify(record) + '\n', 'utf8');
+    }
+    return;
+  }
+  if (opts.inclusive) {
+    if (observed > budget) {
+      throw new Error(`expected ${observed}${unit} to be <= ${budget}${unit} (${label})`);
+    }
+    return;
+  }
+  if (observed >= budget) {
+    throw new Error(`expected ${observed}${unit} to be < ${budget}${unit} (${label})`);
+  }
+}
