@@ -41,7 +41,7 @@
 
 | 要素 | 规定 |
 |---|---|
-| 每 case 独占进程 | 一个 case 一个全新进程：`vitest run -c vitest.perf.config.ts -t '<转义标题>$' --maxWorkers=1 --no-file-parallelism`（锚 `$` 只命中该 case）；不共享进程跑多 case。`-t` 是**正则**不是子串：标题里的 `+ . ( ) [ ] ? *` 等须按正则字面量转义（实测 `N=200 中位数 ≤ 基线 +20%` 不转义 0 命中、写 `\+20%` 才命中），可用 `vitest list -c vitest.perf.config.ts -t '<转义标题>$'` 先核对命中 1 条 |
+| 每 case 独占进程 | 一个 case 一个全新进程：`vitest run -c vitest.perf.config.ts -t '<转义标题>$' --maxWorkers=1 --no-file-parallelism --reporter=verbose`（锚 `$` 只命中该 case；输出里该 case 一条 `✓`/`×`、其余 skipped 即命中）；不共享进程跑多 case。`-t` 是**正则**不是子串：标题里的 `+ . ( ) [ ] ? *` 等须按正则字面量转义（实测 `N=200 中位数 ≤ 基线 +20%` 不转义 0 命中、写 `\+20%` 才命中）。别拿 `vitest list -t` 当命中判据——它对 `N=${n}` 这类模板生成的标题会 0 命中 |
 | 整重放（whole replay） | 先**丢弃 3 次**预热，再取 **5 样本**（丢 3 取 5）；样本为整段 `projectHistory` 墙钟 ms |
 | 每事件路径 | 先**预热 400 次**再取 **200 样本**，每路径跑 **3 遍**；**pass 1 单独标注不报**，只报 **pass 2/3** |
 | 判定统计量 | 用**中位**与**轮间中位**（各遍中位数的中位），不用单次读数；报告同时标样本数与 pass 号 |
