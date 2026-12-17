@@ -25,7 +25,27 @@ export function isPerfCiMode(): boolean {
   return env.PERF_CI_MODE === '1';
 }
 
-/** 绝对计时预算断言：本地照常硬判；CI 模式只记录（打印 + 可选 JSONL）。 */
+/** 记录文件写失败的告警只打一次（写失败不转红，见下方容错说明）。 */
+let recordWriteWarned = false;
+
+function appendRecord(recordPath: string, record: Record<string, unknown>): void {
+  try {
+    appendFileSync(recordPath, JSON.stringify(record) + '\n', 'utf8');
+  } catch (err) {
+    /* CI 里绝对值只是记录：记录文件写失败是基础设施问题，让 job 红会与
+     * 「比例探测器/正确性断言红（真回潮）」不可区分（#1733 复审 P3）。日志里的
+     * `PERF_CI_ABSOLUTE` 行仍在，丢掉的是 JSONL 副本。 */
+    if (!recordWriteWarned) {
+      recordWriteWarned = true;
+      console.warn(`PERF_CI_RECORD write failed (${recordPath}): ${String(err)}`);
+    }
+  }
+}
+
+/** 绝对计时预算断言：本地照常硬判；CI 模式只记录（打印 + 可选 JSONL）。
+ *
+ *  非有限读数（NaN/undefined 传播）不容静默放行：本地抛错（旧 `toBeLessThan`
+ *  在 NaN 上同样失败），CI 记为 `invalid: true` 且 `overBudget: true`。 */
 export function expectAbsoluteBudget(
   label: string,
   observed: number,
@@ -33,24 +53,30 @@ export function expectAbsoluteBudget(
   unit: string,
   opts: AbsoluteBudgetOptions = {},
 ): void {
-  const overBudget = opts.inclusive ? observed > budget : observed >= budget;
+  const finite = Number.isFinite(observed) && Number.isFinite(budget);
+  const overBudget = !finite || (opts.inclusive ? observed > budget : observed >= budget);
   if (isPerfCiMode()) {
     const record = {
       mode: 'ci-record-only',
       label,
-      observed,
+      observed: Number.isFinite(observed) ? observed : String(observed),
       budget,
       unit,
       inclusive: Boolean(opts.inclusive),
+      invalid: !finite,
       overBudget,
       note: opts.budgetNote ?? 'absolute timing budget: recorded only in CI (#1733)',
     };
     console.log('PERF_CI_ABSOLUTE ' + JSON.stringify(record));
-    const recordPath = env.PERF_CI_RECORD;
-    if (recordPath) {
-      appendFileSync(recordPath, JSON.stringify(record) + '\n', 'utf8');
+    if (!finite) {
+      console.warn(`PERF_CI_ABSOLUTE invalid non-finite reading (${label}): observed=${String(observed)}`);
     }
+    const recordPath = env.PERF_CI_RECORD;
+    if (recordPath) appendRecord(recordPath, record);
     return;
+  }
+  if (!finite) {
+    throw new Error(`expected finite ${unit} reading for ${label}, got observed=${String(observed)} budget=${String(budget)}`);
   }
   if (opts.inclusive) {
     if (observed > budget) {

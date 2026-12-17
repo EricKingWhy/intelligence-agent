@@ -99,6 +99,7 @@ python scripts/gate0.py          # 或让 .githooks/pre-push 自动跑
 - 期望证据：`Test Files … / Tests N passed`。
 - 耗时：未在本批实测（按 spec 数规模判断为十秒级，不要在这里写死数字）。
 - 性能专用配置：`node node_modules/vitest/vitest.mjs run -c vitest.perf.config.ts`。
+- 性能车道的测量协议与 CI 判定口径（#1733）：协议见 `docs/STREAMING_UI_10K_BENCHMARK.md`「测量协议」节；nightly `perf` job 设 `PERF_CI_MODE=1`，**只判比例探测器/正确性断言，绝对计时预算只记录不判定**（本地 `pnpm test:perf` 不设该 env，照常硬判）。
 
 ### ⑥ 前端 lint — `oxlint`
 

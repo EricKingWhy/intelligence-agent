@@ -12,12 +12,13 @@
 #   ④ playwright e2e（Chromium，1280/1920 两档；webServer 自动起 vite :5173，
 #      API 由 page.route 拦截 mock，**不需要真后端** —— 见 web/playwright.config.ts；
 #      e2e 慢且偶发，放夜间不占 PR 时间）；
-#   ⑤ perf 车道（#1733：`pnpm test:perf`，PERF_CI_MODE=1）。**CI 只判机器无关判据**
+#   ⑤ perf 车道（#1733：`pnpm test:perf` 等价命令，PERF_CI_MODE=1）。**CI 只判机器无关判据**
 #      （比例探测器 <8 及同类相对量 + 正确性断言）；400ms/10µs/50µs/1000ms/Timeline
-#      基线等绝对预算只记录不判定（落 artifacts/perf-absolutes.jsonl + 日志）。
+#      基线等绝对预算只记录不判定（落 artifacts/perf-absolutes.jsonl + 日志；只是粗诊断，
+#      不是按 docs/STREAMING_UI_10K_BENCHMARK.md「测量协议」测的读数）。
 #
 # 手动触发：集成前想临时跑一次完整 e2e 时用 workflow_dispatch。
-# 产物：junit/coverage/e2e trace 上传 artifact，30 天自动删除。
+# 产物：junit/coverage/e2e trace 与 perf 日志/JSON/JSONL（nightly-perf-artifacts）上传 artifact，30 天自动删除。
 
 name: gate-nightly
 
@@ -186,6 +187,9 @@ jobs:
       #     artifacts/perf-absolutes.jsonl）；本地 `pnpm test:perf` 不设该 env，照常硬判。
       #   - 失败形态可区分：job 红 = 比例探测器/正确性断言红（真回潮，不可 waive）；
       #     绝对值超限只是记录里的 `overBudget:true`（机器漂移，不产生红、不会被当 flake waive）。
+      #     记录文件写失败只告警（PERF_CI_RECORD write failed），不把绝对值记录变成红。
+      #   - perf-absolutes.jsonl 是粗诊断记录、不是测量协议读数（非每 case 独占进程、无样本数/
+      #     pass 号/机器元数据），不得用作定级或改判依据（协议见 docs/STREAMING_UI_10K_BENCHMARK.md）。
       - name: perf 车道（CI 模式：只判比例探测器，绝对值只记录）
         working-directory: web
         env:
@@ -193,7 +197,7 @@ jobs:
           PERF_CI_RECORD: ../artifacts/perf-absolutes.jsonl
         run: |
           mkdir -p ../artifacts
-          # 等价 `pnpm run test:perf`（vitest run -c vitest.perf.config.ts）＋双 reporter 落 JSON。
+          # 与 `pnpm run test:perf` 同一条 vitest 命令（-c vitest.perf.config.ts），另加双 reporter 落 JSON。
           pnpm exec vitest run -c vitest.perf.config.ts --reporter=default --reporter=json --outputFile=../artifacts/perf-results.json
       - name: 上传 perf 产物（日志/JSON，失败也传）
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

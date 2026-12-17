@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error node 内置模块没有声明
 import { env } from 'node:process';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { expectAbsoluteBudget, isPerfCiMode } from './perfGuard';
 
 const saved = {
@@ -61,6 +61,61 @@ describe('perfGuard（#1733 CI 只判比例探测器）', () => {
   it('CI 模式：未超限时同样记录（overBudget=false）', () => {
     env.PERF_CI_MODE = '1';
     delete env.PERF_CI_RECORD;
-    expect(() => expectAbsoluteBudget('ci within budget', 3, 10, 'ms')).not.toThrow();
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(() => expectAbsoluteBudget('ci within budget', 3, 10, 'ms')).not.toThrow();
+      const printed = logSpy.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('PERF_CI_ABSOLUTE '));
+      expect(printed).toHaveLength(1);
+      expect(JSON.parse(printed[0].slice('PERF_CI_ABSOLUTE '.length))).toMatchObject({
+        label: 'ci within budget',
+        observed: 3,
+        budget: 10,
+        overBudget: false,
+        invalid: false,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('非有限读数（NaN/undefined）：本地抛错，CI 记为 invalid 且 overBudget', () => {
+    delete env.PERF_CI_MODE;
+    expect(() => expectAbsoluteBudget('local NaN', Number.NaN, 10, 'ms')).toThrow(/finite/);
+    expect(() => expectAbsoluteBudget('local undefined', undefined as unknown as number, 10, 'ms')).toThrow(/finite/);
+
+    env.PERF_CI_MODE = '1';
+    const dir = mkdtempSync(join(tmpdir(), 'perf-guard-nan-'));
+    try {
+      const recordPath = join(dir, 'perf-absolutes.jsonl');
+      env.PERF_CI_RECORD = recordPath;
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(() => expectAbsoluteBudget('ci NaN', Number.NaN, 10, 'ms')).not.toThrow();
+        expect(warnSpy).toHaveBeenCalled();
+        const record = JSON.parse(readFileSync(recordPath, 'utf8').trim());
+        expect(record).toMatchObject({ label: 'ci NaN', invalid: true, overBudget: true, observed: 'NaN' });
+        expect(logSpy.mock.calls.some((call) => String(call[0]).includes('"invalid":true'))).toBe(true);
+      } finally {
+        logSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('CI 模式：记录文件不可写不抛错（只告警，不把绝对值变成红）', () => {
+    env.PERF_CI_MODE = '1';
+    env.PERF_CI_RECORD = join(tmpdir(), 'perf-guard-no-such-dir-1733', 'nested', 'out.jsonl');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(() => expectAbsoluteBudget('ci unwritable record', 1, 10, 'ms')).not.toThrow();
+      expect(warnSpy.mock.calls.some((call) => String(call[0]).includes('PERF_CI_RECORD write failed'))).toBe(true);
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });
