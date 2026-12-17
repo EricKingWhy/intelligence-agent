@@ -67,12 +67,16 @@ def _run(code: str, *, cwd: Path | None = None) -> subprocess.CompletedProcess[s
     )
 
 
-_LEAK_PROBE = """
-import sys
-import {entry}
+# 泄漏判定尾部（#1725）：两个探针共用同一份 sys.modules 判定口径与输出格式。
+_LEAK_CHECK = """
 leaked = sorted({{m for m in sys.modules if m.split(".")[0] in {sdk}}})
 print("|".join(leaked))
 """
+
+_LEAK_PROBE = """
+import sys
+import {entry}
+""" + _LEAK_CHECK
 
 
 @pytest.mark.parametrize(
@@ -149,3 +153,32 @@ def test_model_client_construction_error_single_identity() -> None:
     assert result.stdout.strip() == "True", (
         "owner 迁移后 provider 侧 re-export 与 model.config 必须是同一个类"
     )
+
+
+_CREATE_APP_PROBE = """
+import sys
+import tempfile
+from agent_harness.config import Settings
+from agent_harness.web.app import create_app
+with tempfile.TemporaryDirectory() as d:
+    create_app(
+        Settings(_env_file=None, workspace_dir=d,
+                 provider_store_path=d + "/model-providers.json"),
+        enable_cors=False,
+        allow_testserver=True,
+    )
+""" + _LEAK_CHECK
+
+
+def test_create_app_does_not_load_provider_sdk() -> None:
+    """#1725：守卫必须覆盖 create_app() 之后，而不只是 import web.app 之后。
+
+    `app.py` 在 create_app 函数内导入 `web.model_providers`；该模块顶层 import
+    `model.provider` 会把 openai / langchain_openai / langsmith 拖进 `create_app`
+    构造墙钟（#1541 §4.3 实测 951ms）。这里钉住构造完成后的 sys.modules 必须仍
+    不含 SDK 三件套（与 import 时点守卫同一 _PROVIDER_SDK 口径）。
+    """
+    result = _run(_CREATE_APP_PROBE.format(sdk=repr(set(_PROVIDER_SDK))))
+    assert result.returncode == 0, result.stderr[-2000:]
+    leaked = result.stdout.strip()
+    assert leaked == "", f"create_app() 之后加载了 provider SDK：{leaked}"

@@ -21,7 +21,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from agent_harness.logging import log_event
 from agent_harness.model.config import ModelConfig, endpoint_allowlist
 from agent_harness.model.endpoint_guard import misconfiguration_rejection
-from agent_harness.model.provider import create_chat_model
 from agent_harness.model.provider_store import (
     CredentialError,
     ProviderStore,
@@ -146,6 +145,29 @@ def _classify_failure(error: Exception) -> tuple[str, str]:
 
 def _provider_store(request: Request) -> ProviderStore:
     return request.app.state.agent.provider_store
+
+
+def create_chat_model(
+    config: ModelConfig, *, reasoning_effort: str | None = None,
+    request_timeout: float = 300.0,
+) -> Any:
+    """延迟导入 provider SDK（#1725，同 #1527 手法）：只有连接测试路由真正被
+    调用时才拉起 `model.provider` -> `langchain_openai` -> `openai`。
+
+    模块顶层曾直接 `from agent_harness.model.provider import create_chat_model`，
+    而 `create_app()` 会导入本模块，导致每次应用构造都付一次 SDK 首次导入成本
+    （#1541 实测 ~951ms）。签名与 `model.provider.create_chat_model` 逐字同形
+    （含 `reasoning_effort` / `request_timeout`）：同名注入点签名收窄会让未来
+    调用点的 TypeError 被 mock 全绿掩盖（#1527 审查 P3）。
+
+    本函数不捕获 `ImportError`，交由调用点 `test_provider` 既有
+    `except Exception` 统一归类；不新增错误映射（SDK 缺失场景本票不覆盖）。
+    """
+    from agent_harness.model.provider import create_chat_model as _create
+
+    return _create(
+        config, reasoning_effort=reasoning_effort, request_timeout=request_timeout,
+    )
 
 
 def register_model_provider_routes(app: FastAPI) -> None:
