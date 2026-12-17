@@ -12,13 +12,16 @@
 #   ④ playwright e2e（Chromium，1280/1920 两档；webServer 自动起 vite :5173，
 #      API 由 page.route 拦截 mock，**不需要真后端** —— 见 web/playwright.config.ts；
 #      e2e 慢且偶发，放夜间不占 PR 时间）；
-#   ⑤ perf 车道（#1733：`pnpm test:perf` 等价命令，PERF_CI_MODE=1）。**CI 只判机器无关判据**
-#      （比例探测器 <8 及同类相对量 + 正确性断言）；400ms/10µs/50µs/1000ms/Timeline
-#      基线等绝对预算只记录不判定（落 artifacts/perf-absolutes.jsonl + 日志；只是粗诊断，
-#      不是按 docs/STREAMING_UI_10K_BENCHMARK.md「测量协议」测的读数）。
+#   ⑤ perf 车道（#1733：与 `pnpm test:perf` 同一 vitest 配置，另加 PERF_CI_MODE=1 与
+#      JSON reporter）。**CI 只判机器无关判据**（比例探测器 <8 及同类相对量 + 正确性断言）；
+#      全部 absolute budget 调用（400ms/1000ms/200ms/100ms/50ms/0.1ms/50µs/10µs、
+#      Timeline 基线 ×1.2）只记录不判定（`PERF_CI_ABSOLUTE` 打日志 +
+#      artifacts/perf-absolutes.jsonl；只是粗诊断，不是按
+#      docs/STREAMING_UI_10K_BENCHMARK.md「测量协议」测的读数）。
 #
 # 手动触发：集成前想临时跑一次完整 e2e 时用 workflow_dispatch。
-# 产物：junit/coverage/e2e trace 与 perf 日志/JSON/JSONL（nightly-perf-artifacts）上传 artifact，30 天自动删除。
+# 产物：junit/coverage/e2e trace 与 perf JSON/JSONL（nightly-perf-artifacts，含 artifacts/perf-results.json 与
+#      artifacts/perf-absolutes.jsonl；`PERF_CI_ABSOLUTE` console 行留在 Actions 日志）上传 artifact，30 天自动删除。
 
 name: gate-nightly
 
@@ -181,8 +184,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       # #1733 判定口径（依据 #1540 终报 §4.3/§8 草稿 3）：
       #   - CI 判定面 = 机器无关判据：比例探测器 <8（及同类相对量）+ 正确性断言；
-      #   - 一切绝对计时预算（400ms、10µs、50µs、1000ms、Timeline 基线 +20% 等）
-      #     在 CI 只记录不判定：PERF_CI_MODE=1 令 web/src/lib/__tests__/perfGuard.ts
+      #   - 全部绝对计时预算（`expectAbsoluteBudget` 全部调用：400ms、1000ms、200ms、100ms、
+      #     50ms、0.1ms、50µs、10µs、Timeline 基线 ×1.2）在 CI 只记录不判定：PERF_CI_MODE=1 令 web/src/lib/__tests__/perfGuard.ts
       #     把绝对断言降级为记录（日志逐条打 `PERF_CI_ABSOLUTE {...}`，并落
       #     artifacts/perf-absolutes.jsonl）；本地 `pnpm test:perf` 不设该 env，照常硬判。
       #   - 失败形态可区分：job 红 = 比例探测器/正确性断言红（真回潮，不可 waive）；

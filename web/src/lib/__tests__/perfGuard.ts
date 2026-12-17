@@ -28,6 +28,11 @@ export function isPerfCiMode(): boolean {
 /** 记录文件写失败的告警只打一次（写失败不转红，见下方容错说明）。 */
 let recordWriteWarned = false;
 
+/** 重置「只告警一次」状态：仅供测试的 afterEach 隔离（生产不调用）。 */
+export function resetPerfGuardWarnState(): void {
+  recordWriteWarned = false;
+}
+
 function appendRecord(recordPath: string, record: Record<string, unknown>): void {
   try {
     appendFileSync(recordPath, JSON.stringify(record) + '\n', 'utf8');

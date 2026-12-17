@@ -13,7 +13,7 @@ import { join } from 'node:path';
 // @ts-expect-error node 内置模块没有声明
 import { env } from 'node:process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { expectAbsoluteBudget, isPerfCiMode } from './perfGuard';
+import { expectAbsoluteBudget, isPerfCiMode, resetPerfGuardWarnState } from './perfGuard';
 
 const saved = {
   mode: env.PERF_CI_MODE,
@@ -21,6 +21,7 @@ const saved = {
 };
 
 afterEach(() => {
+  resetPerfGuardWarnState();
   if (saved.mode === undefined) delete env.PERF_CI_MODE;
   else env.PERF_CI_MODE = saved.mode;
   if (saved.record === undefined) delete env.PERF_CI_RECORD;
@@ -106,16 +107,21 @@ describe('perfGuard（#1733 CI 只判比例探测器）', () => {
   });
 
   it('CI 模式：记录文件不可写不抛错（只告警，不把绝对值变成红）', () => {
-    env.PERF_CI_MODE = '1';
-    env.PERF_CI_RECORD = join(tmpdir(), 'perf-guard-no-such-dir-1733', 'nested', 'out.jsonl');
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dir = mkdtempSync(join(tmpdir(), 'perf-guard-unwritable-'));
     try {
-      expect(() => expectAbsoluteBudget('ci unwritable record', 1, 10, 'ms')).not.toThrow();
-      expect(warnSpy.mock.calls.some((call) => String(call[0]).includes('PERF_CI_RECORD write failed'))).toBe(true);
+      env.PERF_CI_MODE = '1';
+      env.PERF_CI_RECORD = join(dir, 'nested', 'out.jsonl');
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(() => expectAbsoluteBudget('ci unwritable record', 1, 10, 'ms')).not.toThrow();
+        expect(warnSpy.mock.calls.some((call) => String(call[0]).includes('PERF_CI_RECORD write failed'))).toBe(true);
+      } finally {
+        logSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
     } finally {
-      logSpy.mockRestore();
-      warnSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

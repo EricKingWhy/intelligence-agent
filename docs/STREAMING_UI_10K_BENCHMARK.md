@@ -41,7 +41,7 @@
 
 | 要素 | 规定 |
 |---|---|
-| 每 case 独占进程 | 一个 case 一个全新进程：`vitest run -c vitest.perf.config.ts -t '<转义标题>$' --maxWorkers=1 --no-file-parallelism --reporter=verbose`（锚 `$` 只命中该 case；输出里该 case 一条 `✓`/`×`、其余 skipped 即命中）；不共享进程跑多 case。`-t` 是**正则**不是子串：标题里的 `+ . ( ) [ ] ? *` 等须按正则字面量转义（实测 `N=200 中位数 ≤ 基线 +20%` 不转义 0 命中、写 `\+20%` 才命中）。别拿 `vitest list -t` 当命中判据——它对 `N=${n}` 这类模板生成的标题会 0 命中 |
+| 每 case 独占进程 | 一个 case 一个全新进程：`pnpm exec vitest run -c vitest.perf.config.ts -t '<转义标题>$' --maxWorkers=1 --no-file-parallelism --reporter=verbose`（锚 `$` 只命中该 case；输出里该 case 一条 `✓`/`×`、其余 skipped 即命中）；不共享进程跑多 case。`-t` 是**正则**不是子串：标题里的 `+ . ( ) [ ] ? *` 等须按正则字面量转义（实测 `N=200 中位数 ≤ 基线 +20%` 不转义 0 命中、写 `\+20%` 才命中）。别拿 `vitest list -t` 当命中判据——实测 `vitest list -t 'TimelineTab'` 只列模板字面标题 `N=${n} 中位数 ≤ 基线 +20%`，按该 case 渲染后的标题（`N=200 中位数 ≤ 基线 +20%`）去 `-t` 匹配是 0 行输出 |
 | 整重放（whole replay） | 先**丢弃 3 次**预热，再取 **5 样本**（丢 3 取 5）；样本为整段 `projectHistory` 墙钟 ms |
 | 每事件路径 | 先**预热 400 次**再取 **200 样本**，每路径跑 **3 遍**；**pass 1 单独标注不报**，只报 **pass 2/3** |
 | 判定统计量 | 用**中位**与**轮间中位**（各遍中位数的中位），不用单次读数；报告同时标样本数与 pass 号 |
@@ -49,4 +49,4 @@
 | 冷 / 热 | **冷** = 每个新进程前 `sync; echo 3 > /proc/sys/vm/drop_caches`（`sudo -n`，读回 `DROP_OK`）；**热** = 不丢 cache。两者都是全新进程（冷热只在各自口径内比，不互比绝对值） |
 | 夹具与哈希 | 夹具 = `web/src/lib/streaming.perf.test.ts` 的 `turnEvents` / `buildFixture`（5,000 轮 × 7 事件 = 35,001 事件 / 15,000 activity）；#1540 终报按整文件 blob `ce0c3356a8b4729b9bce490b140a6f13eb5c08a7` 逐轮 `git hash-object` 校验；本票（#1733）只改该文件的断言接线（`perfGuard`），夹具函数逐字符未动，新整文件 blob 为 `2dfa2c423f9e5e11c2f2b491cd43d6c5d9d54e1e` |
 | 计时原语与负载 | Node `performance.now()`；每 run 记 `/proc/loadavg`，报告标机器 / Node / Vitest 版本 / worker 数 |
-| CI 判定口径（#1733） | nightly `perf` job 设 `PERF_CI_MODE=1`：**只判机器无关判据**（比例探测器 <8 及同类相对量、正确性断言）；一切绝对计时预算（400 ms、10 µs、50 µs、100 ms、1000 ms、Timeline 基线 +20% 等）**只记录不判定**（日志 `PERF_CI_ABSOLUTE` + `artifacts/perf-absolutes.jsonl`）。本地 `pnpm test:perf` 不设该 env，绝对断言照常硬判。**nightly 的 JSONL 是粗诊断记录、不是按本协议测的读数**（整条车道一次进程跑完，且每条只有单次读数，无样本数 / pass 号 / 机器元数据）⇒ 不得用作定级或改判依据；绝对值要改判须先按本节协议另测，并以多晚按协议实测的分布为前置证据另行决策 |
+| CI 判定口径（#1733） | nightly `perf` job 设 `PERF_CI_MODE=1`：**只判机器无关判据**（比例探测器 <8 及同类相对量、正确性断言）；一切绝对计时预算（`expectAbsoluteBudget` 全部调用：400 ms、1000 ms、200 ms、100 ms、50 ms、0.1 ms、50 µs、10 µs、Timeline 基线 ×1.2）**只记录不判定**（日志 `PERF_CI_ABSOLUTE` + `artifacts/perf-absolutes.jsonl`）。本地 `pnpm test:perf` 不设该 env，绝对断言照常硬判。**nightly 的 JSONL 是粗诊断记录、不是按本协议测的读数**（整条车道一次进程跑完，且每条只有单次读数，无样本数 / pass 号 / 机器元数据）⇒ 不得用作定级或改判依据；绝对值要改判须先按本节协议另测，并以多晚按协议实测的分布为前置证据另行决策 |
