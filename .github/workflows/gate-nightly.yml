@@ -202,7 +202,7 @@ jobs:
           mkdir -p ../artifacts
           # 与 `pnpm run test:perf` 同一条 vitest 命令（-c vitest.perf.config.ts），另加双 reporter 落 JSON。
           pnpm exec vitest run -c vitest.perf.config.ts --reporter=default --reporter=json --outputFile=../artifacts/perf-results.json
-      - name: 上传 perf 产物（日志/JSON，失败也传）
+      - name: 上传 perf 产物（JSON/JSONL，失败也传）
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
