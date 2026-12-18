@@ -174,10 +174,8 @@ def test_projection_and_types_map_to_the_18_frame_injecting_specs() -> None:
         assert payload["unmapped_product"] == [], path
         names = {Path(s).name for s in payload["selected"]}
         assert names == RESIDENT_14 | PROJECTION_FRAME_18, (path, names ^ (RESIDENT_14 | PROJECTION_FRAME_18))
-        # 非常驻的那 5 支正好来自 18 支里的非常驻项；无帧的 kanban/kanban-ws/s-memories 不在。
-        assert {n for n in PROJECTION_FRAME_18 if n not in RESIDENT_14} <= names
-        assert not (names - RESIDENT_14 - PROJECTION_FRAME_18)
-        assert not ((FRAMELESS_4 - RESIDENT_14) & names)  # 仅常驻的 u-project-task 不在本行；另三支不成帧
+        # 意图：4 支无帧 spec 中只有常驻的 u-project-task 可选，另三支不得因本行带进来。
+        assert not ((FRAMELESS_4 - RESIDENT_14) & names)
 
 
 def test_duplicate_specs_are_deduped_and_resident_never_dropped() -> None:

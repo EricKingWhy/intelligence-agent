@@ -789,11 +789,12 @@ export interface ConversationState {
   /** #1732：`turns` 的 `step_id` → 下标侧索引（投影派生物，不是第二事实源；
    *  与 `projectHistory` / 增量 `applyEvent` 重建结果一致）。共享 append-only
    *  纪律（同 `seenSeqs` / `events`）：跨快照共享引用、绝不整体替换；已有条目
-   *  不改写——唯一例外是共享 Map 被更长派生链写入、对本快照**越界或 step 失配**
-   *  的旧条目：`withTurnAt` 护栏把它按「未登记」处理，并在本快照建新轮成功后改写为
-   *  自己的下标（自愈）。正常登记**首写保留首个下标**（重复 step_id 的退化输入对齐
-   *  `findIndex` 首匹配；末轮重复仍先命中 `withTurnAt` 既有尾部快路，不静默改语义）。
-   *  新轮登记在投影分支成功后才写入（抛错不登记，保 at-least-once 重投契约）。
+   *  **绝不改写**（无例外）。`withTurnAt` 护栏把对本快照**越界或 step 失配**的旧
+   *  条目按「未登记」处理并在本快照建新轮，但**不写回**共享 Map（该条目对更长
+   *  派生链可能仍有效）；仅 `!has(step)` 时首写登记。正常登记**首写保留首个下标**
+   *  （重复 step_id 的退化输入对齐 `findIndex` 首匹配；末轮重复仍先命中
+   *  `withTurnAt` 既有尾部快路，不静默改语义）。新轮登记在投影分支成功后才写入
+   *  （抛错不登记，保 at-least-once 重投契约）。
    *  `turns` 只追加、不删除、不重排（supersede 只改 `superseded` 标记，
    *  `finalizeRun` 只换元素引用）⇒ 有效条目的下标永不变。只存投影层：**不进**
    *  SessionEvent / 持久化 / JSONL。 */

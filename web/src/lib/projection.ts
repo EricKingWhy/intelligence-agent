@@ -289,10 +289,12 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
     fn(turn);
     // #1732 登记（复审 Standards P2-1）：放在 fn 成功之后——投影分支抛错时本快照不登记，
     // 保持 at-least-once「seq 不入册、重投重投影」契约（与 seenSeqs.add 同序）。
-    // 首写保留首个下标：正常重复 step_id（已有有效条目）在上面就命中，不会走到这里；
-    // 此处 set 只覆盖「本来无条目」或「条目对本快照已失效（越界/step 失配）」——
-    // 后者让旧快照把自己的新轮下标写回共享 Map（自愈，后续同 step 事件不再重复建轮）。
-    state.turnIndexByStep.set(step, state.turns.length - 1);
+    // 共享 append-only、**已有条目绝不改写**（复审修复轮2 P2-1）：本快照条目越界/失配
+    // 只表示「本快照该按未登记建轮」，该条目对更长派生链可能仍有效，不得覆盖；
+    // 仅本 Map 尚无 step 条目时首写登记（后续同 step 事件由尾快路 / 再建轮兜底）。
+    if (!state.turnIndexByStep.has(step)) {
+      state.turnIndexByStep.set(step, state.turns.length - 1);
+    }
     return;
   }
   const turn = cloneTurn(state.turns[idx]);
@@ -2296,13 +2298,13 @@ function applyReasoningEvent(turn: Turn, event: AgentEvent, type: string): void 
  *  ② step 侧索引——`turnIndexByStep.get(step)` 命中的轮 step 对得上且持有此
  *     tool_call_id（非尾轮 O(1) 定位；`host && host.step_id === step` 是防共享
  *     Map 越界/漂移的防御性校验，见 withTurnAt 护栏）；
- *  ③ 回退——先在全部轮里找「step 相同且持有该 tool」的轮，再退全局按
+ *  ③ 回退——单趟扫描保持旧 `findIndex(t => t.step_id === step && hasTool)` 的
+ *     **首匹配**：先在全部轮里找「step 相同且持有该 tool」的轮，再退全局按
  *     tool_call_id 配对（recover 合成的无 step_id 事件、或后端 step 落点不一致；
- *     df4f7d8：无 step_id 走 resolveStep 会造幽灵轮次）。找不到返回入参 step
- *     （withTurnAt 按 resolveStep 语义处理，与 TOOL_RESULT 既有行为一致）。
- *  ③ 单趟扫描保持旧 `findIndex(t => t.step_id === step && hasTool)` 的**首匹配**：
- *  同 step 含 tool 的轮优先于其它 step 的 owner（重复 step_id + 重复 tool_call_id
- *  的退化输入下与旧实现落点一致，不再退化成只按全局 ownerIdx）。 */
+ *     df4f7d8：无 step_id 走 resolveStep 会造幽灵轮次；同 step 含 tool 的轮优先于
+ *     其它 step 的 owner，重复 step_id + 重复 tool_call_id 的退化输入下与旧实现
+ *     落点一致）。找不到返回入参 step（withTurnAt 按 resolveStep 语义处理，与
+ *     TOOL_RESULT 既有行为一致）。 */
 function locateToolHostTurn(state: ConversationState, callId: string, step: number): number {
   // 热路径（T9，与 withTurnAt 同理）：工具事件的目标几乎总是最后一轮
   const last = state.turns[state.turns.length - 1];

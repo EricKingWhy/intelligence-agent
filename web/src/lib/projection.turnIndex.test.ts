@@ -268,22 +268,50 @@ describe('#1732 withTurnAt side-index', () => {
     expect(g.turns).toHaveLength(4);
     expect(g.turnIndexByStep.get(4)).toBe(3);
     // 旧快照 s 上引用 step 4：旧下标 3 越界（s.turns 只有 1 项）⇒ 护栏按未登记处理，
-    // 建本快照新轮（index 1）并把自己的下标写回共享 Map（自愈，覆盖越界旧条目）。
+    // 建本快照新轮（index 1）；但**不写回**共享 Map（复审修复轮2 P2-1：4→3 对更长
+    // 派生链仍有效，已有条目绝不改写）。
     const next = applyEvent(s, delta(4, 'Z'));
     expect(next.turns).toHaveLength(2);
     expect(next.turns[1].step_id).toBe(4);
     expect(next.turns[1].model.text).toBe('Z');
-    expect(next.turnIndexByStep.get(4)).toBe(1);
+    expect(next.turnIndexByStep.get(4)).toBe(3);
     // 同快照再引用 step 4：tail 快路命中（不重复建轮）。
     const again = applyEvent(next, delta(4, 'Y'));
     expect(again.turns).toHaveLength(2);
     expect(again.turns[1].model.text).toBe('ZY');
-    // 溢出写回只影响「共享 Map 的条目」：更长的 g 尾轮仍是 step 4 ⇒ 尾快路照常命中
-    // （不抛错、不重复建轮）；若 g 的非尾回指命中失配的索引条目，护栏会按未登记自愈。
+    // 更长派生链 g 的尾轮仍是 step 4 ⇒ 尾快路照常命中且 Map 条目仍是 g 自己的 3。
     const gNext = applyEvent(g, delta(4, 'G'));
     expect(gNext.turns).toHaveLength(4);
     expect(gNext.turns[3].model.text).toBe('G');
-    expect(gNext.turnIndexByStep.get(4)).toBe(1);
+    expect(gNext.turnIndexByStep.get(4)).toBe(3);
+  });
+
+  it('护栏：旧快照不写回共享 Map，长链后续非尾回指 step 4 仍原地更新不造重复轮', () => {
+    // s 停在 1 轮（step 1）；派生链 g 长到 4 轮（step 1..4），共享 Map 有 4→3。
+    let s = initConversation('s');
+    s = applyEvent(s, userMsg(1, 1));
+    let g = s;
+    g = applyEvent(g, userMsg(2, 3));
+    g = applyEvent(g, userMsg(3, 5));
+    g = applyEvent(g, userMsg(4, 7));
+    // 旧快照 s 引用 step 4：护栏按未登记建本快照新轮，但**不得写回**共享 Map
+    // （4→3 对更长派生链仍有效）。
+    const sNext = applyEvent(s, delta(4, 'Z'));
+    expect(sNext.turns).toHaveLength(2);
+    expect(sNext.turns[1].step_id).toBe(4);
+    expect(sNext.turnIndexByStep.get(4)).toBe(3);
+    // 长链 g 再长一轮 step 5（5→4），此时 step 4 成为非尾轮。
+    const g5 = applyEvent(g, userMsg(5, 9));
+    expect(g5.turns).toHaveLength(5);
+    expect(g5.turnIndexByStep.get(5)).toBe(4);
+    const prevT3 = g5.turns[3];
+    // 非尾回指 step 4：索引仍命中 index 3 ⇒ 原地更新、不新增重复轮。
+    const gBack = applyEvent(g5, delta(4, 'G'));
+    expect(gBack.turns).toHaveLength(5);
+    expect(gBack.turns[3].step_id).toBe(4);
+    expect(gBack.turns[3].model.text).toBe('G');
+    expect(gBack.turns[3]).not.toBe(prevT3);
+    expect(gBack.turnIndexByStep.get(4)).toBe(3);
   });
 
   it('护栏：旧快照共享已增长 Map 且下标在界内但 step 失配，同样按未登记建新轮', () => {
@@ -296,7 +324,8 @@ describe('#1732 withTurnAt side-index', () => {
     expect(next.turns[3].step_id).toBe(2);
     expect(next.turns[3].model.text).toBe('Q');
     expect(next.turns[1]).toBe(prevT2);
-    expect(next.turnIndexByStep.get(2)).toBe(3);
+    // 失配条目同样不写回（append-only 无例外）：Map 保持原值 0。
+    expect(next.turnIndexByStep.get(2)).toBe(0);
   });
 
   it('真实登记路径（不手写 Map）：缺条目的 step 经 applyEvent 建新轮即登记，之后非尾回指命中索引不再造轮', () => {
