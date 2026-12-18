@@ -165,6 +165,10 @@ export function initConversation(session_id: string): ConversationState {
   return {
     session_id,
     turns: [],
+    // #1732：step_id → turns 下标的侧索引（投影派生物，非第二事实源；不进
+    // SessionEvent / 持久化）。共享 append-only 纪律（同 seenSeqs）：只增不改、
+    // 跨快照共享引用。`projectHistory` 经 initConversation 从空 Map 重建。
+    turnIndexByStep: new Map(),
     active_step_id: null,
     run_status: 'idle',
     run_cancelled: false,
@@ -264,8 +268,12 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
     fn(turn);
     return;
   }
-  const idx = state.turns.findIndex((t) => t.step_id === step);
-  if (idx === -1) {
+  // #1732：尾部未命中 ⇒ 走 side-index Map（新轮登记 + 回指 O(1)），不再每事件
+  // findIndex 全扫；重复 step_id 的首匹配语义 = Map 首次登记保留首个下标
+  // （下标此前未登记时只在新建轮处 set）。尾部快路保留（比 Map.get 快、且保住
+  // 尾轮重复步的既有尾部命中语义，删掉会静默改语义）。
+  const idx = state.turnIndexByStep.get(step);
+  if (idx === undefined) {
     const turn = newTurn(step);
     // #1429 F6 / 复审 P2：恢复续轮（`run/resumed` 之后的新执行按 step_base+1 建轮）继承
     // 同一 run 的轮次号。**只交给该 run 的首个续轮**：继承槽消费即清空，且该号已被
@@ -277,6 +285,9 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
       turn.turn_index = inherited;
     }
     state.turns = [...state.turns, turn];
+    // #1732 同步点：新轮追加即登记。只增不改、首写保留首个下标（重复 step_id
+    // 已在索引里时 lookup 命中、不会走到这里；turns 不删除/不重排，下标永不变）。
+    state.turnIndexByStep.set(step, state.turns.length - 1);
     fn(turn);
     return;
   }
@@ -2288,10 +2299,13 @@ function locateToolHostTurn(state: ConversationState, callId: string, step: numb
   if (last && last.step_id === step && last.tools.some((x) => x.tool_call_id === callId)) {
     return last.step_id;
   }
-  const hostIdx = state.turns.findIndex(
-    (t) => t.step_id === step && t.tools.some((x) => x.tool_call_id === callId),
-  );
-  if (hostIdx !== -1) return state.turns[hostIdx].step_id;
+  const hostIdx = state.turnIndexByStep.get(step);
+  if (hostIdx !== undefined) {
+    const host = state.turns[hostIdx];
+    if (host && host.step_id === step && host.tools.some((x) => x.tool_call_id === callId)) {
+      return host.step_id;
+    }
+  }
   const ownerIdx = state.turns.findIndex((t) => t.tools.some((x) => x.tool_call_id === callId));
   return ownerIdx !== -1 ? state.turns[ownerIdx].step_id : step;
 }
