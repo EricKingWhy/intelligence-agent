@@ -4,17 +4,19 @@
 
 ## 逻辑节点定义
 
-执行链 activity（model 段 / tool / reasoning 块）= Conversation 虚拟化与 Inspector Timeline 的真实渲染单元。fixture：5000 轮 × 3 activity（user/message + model burst + reasoning 块 + tool call/result，共 7 事件/轮）= **15k 节点 / 23k 事件**——超出 PRD 10k 验收线 50%，且覆盖 T2/T3 新事件管线（reasoning/started|completed、tool 配对）。
+执行链 activity（model 段 / tool / reasoning 块）= Conversation 虚拟化与 Inspector Timeline 的真实渲染单元。fixture：5000 轮 × 3 activity（user/message + model burst + reasoning 块 + tool call/result，共 7 事件/轮 + 1 条 `run/started` = 35,001 事件；3 activity/轮 = 15,000 activity 节点）= **15,000 节点 / 35,001 事件**——超出 PRD 10k 验收线 50%，且覆盖 T2/T3 新事件管线（reasoning/started|completed、tool 配对）。
 
-## 实测数字（预算 = 20x+ 余量，拦回潮非精确基准）
+## 实测数字（预算为防回潮护栏，非阈值/SLA）
+
+> 余量口径（#1734 更正；协议见下文「测量协议」节，此处不复制全文）：400 ms 是防回潮**预算**、不是阈值/SLA（出处 `web/src/lib/streaming.perf.test.ts` 断言、提交 `f1aba2c35`）。#1540 终报在 Linux / AMD EPYC 4 vCPU 沙箱（`shell/ia-test-1615`，Node v22.22.1）**按用例自身写法（无预热进程首跑，非协议稳态读数；终报 §4.3）**测得：**无预热进程首跑** 232.1–314.5 ms（暖 234.6 / 270.7 / 261.6 ms，冷 232.1 / 237.2 / 314.5 ms），对 400 ms 预算余量 **1.5–1.7×**（暖跑首跑），含冷跑全部首跑 **1.27–1.72×**（最坏 314.5 ms 时 1.27×，最好 232.1 ms 时 1.72×）；按「测量协议」的**稳态整重放中位**（终报 §6.1；§3.1 稳态表 153.6–161.7 ms、§3.6 暖 151.6 ms）**151.6–161.7 ms**（首跑与稳态是两个量，不混比）。按下文协议口径，首跑单次读数不用于定级，此处仅如实列当前树实测余量。跨机绝对值不可比。
 
 | 指标 | 实测 | 预算 | 备注 |
 |---|---|---|---|
-| projectHistory 全量重建（23k 事件 → 15k 节点） | **203.4ms** | < 400ms | 历史加载一次性成本 |
+| projectHistory 全量重建（35,001 事件 → 15,000 节点） | **203.4ms** | < 400ms（预算，非阈值/SLA） | 历史加载一次性成本；入库时读数（Windows 10.0.26200 x64 / Node 22） |
 | applyEvent 尾部追加 @15k 节点 | **5.40µs/事件** | < 10µs | 流式 O(1) 契约；修复前 8.79µs（见下） |
 | 重复 seq 全量重放（全命中去重） | **~4ms** | < 100ms | T1 幂等在 10k+ 规模的上界 |
 | deriveChain（3 活动轮） | **~1µs/次** | < 0.1ms | 锁 deriveChain 不引入全量扫描 |
-| **比例探测器**：每轮重建成本 @5k 轮 vs @1k 轮 | **2.6x** | < 8 | 机器无关 O(N²) 回潮探测 |
+| **比例探测器**：每轮重建成本 @5k 轮 vs @1k 轮 | **2.6x**（入库时读数，Windows 10.0.26200 x64 / Node 22） | < 8 | 机器无关 O(N²) 回潮探测；#1540 同夹具复测 **2.09×**（Linux AMD EPYC 4 vCPU 沙箱，终报 §3.1；暖子集 2.22×） |
 
 既有基线（纯 model/delta 流，projection.perf.test.ts 持续守护）：applyEvent @20k = 0.1-0.3µs/事件、projectHistory 20k = 17.2ms。
 
