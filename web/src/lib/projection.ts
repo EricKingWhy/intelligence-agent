@@ -165,9 +165,8 @@ export function initConversation(session_id: string): ConversationState {
   return {
     session_id,
     turns: [],
-    // #1732：step_id → turns 下标的侧索引（投影派生物，非第二事实源；不进
-    // SessionEvent / 持久化）。共享 append-only 纪律（同 seenSeqs）：只增不改、
-    // 跨快照共享引用。`projectHistory` 经 initConversation 从空 Map 重建。
+    // #1732：侧索引从空 Map 重建（`projectHistory` 经 initConversation 同构）；
+    // 契约与共享纪律见 `ConversationState.turnIndexByStep` 注释。
     turnIndexByStep: new Map(),
     active_step_id: null,
     run_status: 'idle',
@@ -254,12 +253,12 @@ function cloneTurn(t: Turn): Turn {
  *  clone ONLY that turn, and hand the clone to `fn` for mutation.
  *
  * 未触及的 turn 保持引用稳定——这是渲染层 React.memo(TurnView) 的前提：
- * 流式期间每个 delta 只应重渲染活跃轮次，而不是整条会话。 */
+ * 流式期间每个 delta 只应重渲染活跃轮次，而不是整条会话。
+ *
+ * 三段路径：尾快路（`last.step_id === step`）→ 侧索引命中（`turnIndexByStep`）→
+ * 未登记（或索引条目对本快照失效）建新轮。索引契约与重复 step_id 口径见
+ * `ConversationState.turnIndexByStep` 注释。 */
 function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => void): void {
-  // 热路径（T9 10k 基准发现）：流式与顺序历史重放的目标几乎总是最后一轮——
-  // findIndex O(turns) 在长会话（数千轮）成为每事件主导成本（实测 5000 轮
-  // 8.79µs/事件）。前提 = turn.step_id 唯一（resolveStep 单调递增设计不变量；
-  // 退化重复步场景语义与 findIndex 首匹配可能不同，属既 broken 不变量）。
   const lastIdx = state.turns.length - 1;
   const last = lastIdx >= 0 ? state.turns[lastIdx] : undefined;
   if (last && last.step_id === step) {
@@ -268,11 +267,13 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
     fn(turn);
     return;
   }
-  // #1732：尾部未命中 ⇒ 走 side-index Map（新轮登记 + 回指 O(1)），不再每事件
-  // findIndex 全扫；重复 step_id 的首匹配语义 = Map 首次登记保留首个下标
-  // （下标此前未登记时只在新建轮处 set）。尾部快路保留（比 Map.get 快、且保住
-  // 尾轮重复步的既有尾部命中语义，删掉会静默改语义）。
-  const idx = state.turnIndexByStep.get(step);
+  let idx = state.turnIndexByStep.get(step);
+  // #1732 护栏（复审 Standards P2-2 / Spec P4-1）：共享 Map 可能被更长的派生链写入
+  // 越界下标（本快照 turns 长度落后），或（防御）下标指向的轮 step 对不上；两种都
+  // 按「未登记」处理——旧 findIndex 在此只会返回 -1，不会越界崩。
+  if (idx !== undefined && (idx >= state.turns.length || state.turns[idx].step_id !== step)) {
+    idx = undefined;
+  }
   if (idx === undefined) {
     const turn = newTurn(step);
     // #1429 F6 / 复审 P2：恢复续轮（`run/resumed` 之后的新执行按 step_base+1 建轮）继承
@@ -285,10 +286,13 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
       turn.turn_index = inherited;
     }
     state.turns = [...state.turns, turn];
-    // #1732 同步点：新轮追加即登记。只增不改、首写保留首个下标（重复 step_id
-    // 已在索引里时 lookup 命中、不会走到这里；turns 不删除/不重排，下标永不变）。
-    state.turnIndexByStep.set(step, state.turns.length - 1);
     fn(turn);
+    // #1732 登记（复审 Standards P2-1）：放在 fn 成功之后——投影分支抛错时本快照不登记，
+    // 保持 at-least-once「seq 不入册、重投重投影」契约（与 seenSeqs.add 同序）。
+    // 首写保留首个下标：正常重复 step_id（已有有效条目）在上面就命中，不会走到这里；
+    // 此处 set 只覆盖「本来无条目」或「条目对本快照已失效（越界/step 失配）」——
+    // 后者让旧快照把自己的新轮下标写回共享 Map（自愈，后续同 step 事件不再重复建轮）。
+    state.turnIndexByStep.set(step, state.turns.length - 1);
     return;
   }
   const turn = cloneTurn(state.turns[idx]);
@@ -971,9 +975,9 @@ function projectToolCall(state: ConversationState, event: AgentEvent): void {
   });
 }
 
-/** 工具结果配对定位两段式（性能修复：旧实现无条件 O(轮×工具) 全局扫描，正常流
+/** 工具结果配对定位（性能修复：旧实现无条件 O(轮×工具) 全局扫描，正常流
  *  每个结果都白付）——定位逻辑抽 locateToolHostTurn 共享（T3 起与
- *  tool/output_delta 同用）：快路径按 step、慢路径按 tool_call_id 全局。 */
+ *  tool/output_delta 同用，三段式见该函数注释）。 */
 function projectToolResult(state: ConversationState, event: AgentEvent): void {
   const data = event.data;
   const callId = String(data.tool_call_id ?? '');
@@ -1032,7 +1036,7 @@ function projectToolResult(state: ConversationState, event: AgentEvent): void {
 }
 
 /** T3（#96，契约 C2）：stdout/stderr 逐段发射——配对复用 tool/result 的
- *  两段式定位（快路径 step、慢路径全局 tool_call_id）。未知工具不伪造；
+ *  定位复用 locateToolHostTurn（三段式，见该函数注释）。未知工具不伪造；
  *  channel 严格两值（其余帧丢弃，不误标通道）；相邻同通道 delta 合并进
  *  尾块（数组规模有界）；result 到达后 chunks 保留（流式内容不丢弃）。 */
 function projectToolOutputDelta(state: ConversationState, event: AgentEvent): void {
@@ -2286,13 +2290,19 @@ function applyReasoningEvent(turn: Turn, event: AgentEvent, type: string): void 
   };
 }
 
-/** 工具事件宿主轮定位（两段式，性能修复同 df4f7d8；TOOL_RESULT 与
- *  tool/output_delta 共享单一实现——T3 Standards 轴 Duplicated Code 收敛）：
- *  快路径——事件 step 所在轮持有此 tool_call_id（正常流 call 与后继事件同
- *  step），直接定位；慢路径——全局按 tool_call_id 配对（recover 合成的无
- *  step_id 事件、或后端 step 落点不一致；df4f7d8：无 step_id 走 resolveStep
- *  会造幽灵轮次）。找不到宿主轮时返回入参 step（withTurnAt 按 resolveStep
- *  语义处理，与 TOOL_RESULT 既有行为一致）。 */
+/** 工具事件宿主轮定位（三段式；TOOL_RESULT 与 tool/output_delta 共享单一实现——
+ *  T3 Standards 轴 Duplicated Code 收敛）：
+ *  ① 尾快路——事件 step 正是最后一轮且该轮持有此 tool_call_id（正常流热路径）；
+ *  ② step 侧索引——`turnIndexByStep.get(step)` 命中的轮 step 对得上且持有此
+ *     tool_call_id（非尾轮 O(1) 定位；`host && host.step_id === step` 是防共享
+ *     Map 越界/漂移的防御性校验，见 withTurnAt 护栏）；
+ *  ③ 回退——先在全部轮里找「step 相同且持有该 tool」的轮，再退全局按
+ *     tool_call_id 配对（recover 合成的无 step_id 事件、或后端 step 落点不一致；
+ *     df4f7d8：无 step_id 走 resolveStep 会造幽灵轮次）。找不到返回入参 step
+ *     （withTurnAt 按 resolveStep 语义处理，与 TOOL_RESULT 既有行为一致）。
+ *  ③ 单趟扫描保持旧 `findIndex(t => t.step_id === step && hasTool)` 的**首匹配**：
+ *  同 step 含 tool 的轮优先于其它 step 的 owner（重复 step_id + 重复 tool_call_id
+ *  的退化输入下与旧实现落点一致，不再退化成只按全局 ownerIdx）。 */
 function locateToolHostTurn(state: ConversationState, callId: string, step: number): number {
   // 热路径（T9，与 withTurnAt 同理）：工具事件的目标几乎总是最后一轮
   const last = state.turns[state.turns.length - 1];
@@ -2300,13 +2310,22 @@ function locateToolHostTurn(state: ConversationState, callId: string, step: numb
     return last.step_id;
   }
   const hostIdx = state.turnIndexByStep.get(step);
+  // host && 是防御性校验：Map 可能越界/漂移（与 withTurnAt 护栏同源）；MAP 命中仍须
+  // step 对得上且该轮确实持有此 tool。
   if (hostIdx !== undefined) {
     const host = state.turns[hostIdx];
     if (host && host.step_id === step && host.tools.some((x) => x.tool_call_id === callId)) {
       return host.step_id;
     }
   }
-  const ownerIdx = state.turns.findIndex((t) => t.tools.some((x) => x.tool_call_id === callId));
+  // 单趟保持旧 findIndex 首匹配口径（同 step 含 tool 优先，其次全局首个 owner）。
+  let ownerIdx = -1;
+  for (let i = 0; i < state.turns.length; i++) {
+    const t = state.turns[i];
+    if (!t.tools.some((x) => x.tool_call_id === callId)) continue;
+    if (t.step_id === step) return t.step_id;
+    if (ownerIdx === -1) ownerIdx = i;
+  }
   return ownerIdx !== -1 ? state.turns[ownerIdx].step_id : step;
 }
 
