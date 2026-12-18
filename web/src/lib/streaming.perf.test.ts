@@ -3,9 +3,11 @@
  * 逻辑节点定义 = 执行链 activity（model 段 / tool / reasoning 块）——即
  * Conversation 虚拟化与 Inspector Timeline 的真实渲染单元。fixture：
  * 5000 轮 × 3 activity（reasoning + model + tool，覆盖 T2/T3 新事件管线）
- * = 15k 节点，约 23k 事件——超出 PRD 10k 验收线 50%。
+ * = 15k 节点 / 35,001 事件（5,000 轮 × 7 事件 + 1 条 run/started）——超出 PRD 10k 验收线 50%。
  *
- * 预算纪律同 projection.perf.test.ts：绝对预算放宽 20 倍以上（拦 O(N²)
+ * 预算纪律与 projection.perf.test.ts 同车道；绝对预算口径见 docs/STREAMING_UI_10K_BENCHMARK.md：
+ * 绝对预算是防回潮护栏、非阈值/SLA
+ * （当前实测余量见 docs/STREAMING_UI_10K_BENCHMARK.md；拦 O(N²)
  * 回潮，非精确基准）+ 机器无关比例探测器。DOM 侧（Conversation 虚拟化
  * 动态测高、Timeline 尾窗 200 行、JsonTree 渲染预算、ToolOutputStream
  * 尾窗 8000 字符）由各处既有预算/窗口机制保证——浏览器滚动实测引用
@@ -111,12 +113,12 @@ describe('bench: 10k 逻辑节点（#102，PRD §15.3）', () => {
     expect(countNodes(s)).toBe(15000);
   });
 
-  it('projectHistory 23k 事件 → 15k 节点重建 < 400ms（20x+ 余量）', () => {
+  it('projectHistory 35,001 事件 → 15k 节点重建 < 400ms（预算护栏，非阈值）', () => {
     const events = buildFixture(5000);
     const t0 = performance.now();
     const s = projectHistory('b', events);
     const ms = performance.now() - t0;
-    console.log(`projectHistory 15k 节点（23k 事件）: ${ms.toFixed(1)}ms`);
+    console.log(`projectHistory 15k 节点（35,001 事件）: ${ms.toFixed(1)}ms`);
     expect(countNodes(s)).toBe(15000);
     expectAbsoluteBudget('projectHistory 15k nodes ms', ms, 400, 'ms', { budgetNote: 'ms < 400ms' });
   });
