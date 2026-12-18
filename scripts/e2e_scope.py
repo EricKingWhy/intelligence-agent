@@ -128,6 +128,7 @@ def _is_product_surface(path: str) -> bool:
     lowered = name.lower()
     if any(marker in name for marker in _TEST_MARKERS):
         return False
+    # 测试专用 helper 可放 `__tests__/`（默认 vitest include 不收非 `*.test.*`；首例 web/src/lib/__tests__/perfGuard.ts，#1733）。
     if "/__tests__/" in path or "/__fixtures__/" in path:
         return False
     # 文档与许可证类文本没有「对应 spec」可写，算产品面只会造成无解红（复审第 2 轮 P3-1）。

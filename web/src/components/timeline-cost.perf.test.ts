@@ -17,7 +17,8 @@
  *  "最好的一次也超预算"。
  *  展开只挂载已渲染卡片内部，窗口行数不变——行为断言见 StepDetail.timeline.test.tsx。
  */
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, it } from 'vitest';
+import { expectAbsoluteBudget } from '../lib/__tests__/perfGuard';
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { EventType } from '../types';
@@ -85,7 +86,8 @@ describe('#1419 TimelineTab render cost', () => {
       }
       const html = render();
       console.log(`N=${n} median=${ms.toFixed(3)}ms budget=${budget.toFixed(3)}ms attempts=${attempts} bytes=${html.length} rows=${(html.match(/timeline-row/g) ?? []).length}`);
-      expect(ms).toBeLessThanOrEqual(budget);
+      // 绝对预算（机器相关；CI 模式只记录不判定，见 perfGuard）。
+      expectAbsoluteBudget(`#1419 TimelineTab N=${n} median ms`, ms, budget, 'ms', { inclusive: true, budgetNote: 'ms <= BASELINE_MS[n] * 1.2' });
       /* 同步采样循环不可抢占：超时只能事后判。慢机器上整文件实测 ~92s（5×30×2 轮），
        * 留 120s 让断言本身（预算）决定成败，而不是 vitest 的 5s 默认值。 */
     }, 120_000);

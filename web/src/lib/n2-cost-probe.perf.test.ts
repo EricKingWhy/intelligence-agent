@@ -10,7 +10,8 @@
  * 的占比。运行：
  *   node node_modules/vitest/vitest.mjs run -c vitest.perf.config.ts src/lib/n2-cost-probe.perf.test.ts
  */
-import { describe, expect, it } from 'vitest';
+import { describe, it } from 'vitest';
+import { expectAbsoluteBudget } from './__tests__/perfGuard';
 import type { AgentEvent } from '../types';
 import { EventType } from '../types';
 import { applyEvent, initConversation } from './projection';
@@ -75,6 +76,6 @@ describe('N2 探针：新增字段对投影热路径的增量（应可忽略）'
     const us = median(samples);
     console.log(`applyEvent @20000（真实 push 路径，seq=null 不去重）: ${us.toFixed(3)} µs/事件`);
     // 预算沿用 projection.perf.test.ts 的 50µs 绝对上限（健康值 0.2µs 的 250 倍余量）
-    expect(us).toBeLessThan(50);
+    expectAbsoluteBudget('n2 applyEvent @20000 us/event', us, 50, 'us', { budgetNote: 'us < 50us' });
   });
 });
