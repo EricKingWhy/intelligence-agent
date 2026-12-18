@@ -139,6 +139,8 @@ def test_spec_file_change_selects_every_mapped_spec() -> None:
     #1706 起 `s-memories.spec.ts` 进表，同时 `CommandPalette.tsx` 一行按机械 `grep -l`
     带进 `i-keyboard` / `composer-session-target` 两支 ⇒ 18 → 21（14 常驻 + 7 分行）。
     #1723 补 `ArtifactViewer.tsx → z-artifact-content.spec.ts` 一行 ⇒ 21 → 22。
+    #1732 补 `projection.ts|types.ts → 18 支真注入事件帧的 spec` 一行 ⇒ 仍 22（只引表内
+    既有 spec，未扩表外）；本行不改去重数，只新增一条按面选测的守卫。
     """
     payload = _json("web/e2e/kanban.spec.ts")
     assert payload["unmapped_product"] == []
@@ -147,6 +149,35 @@ def test_spec_file_change_selects_every_mapped_spec() -> None:
         "z-artifact-content.spec.ts",
     }
     assert len(payload["selected"]) == 22, payload["selected"]
+
+
+PROJECTION_FRAME_18 = {
+    "task-review.spec.ts", "control-row.spec.ts", "context-usage.spec.ts",
+    "y-inspector-peek.spec.ts", "w-session-delete.spec.ts", "e-reconnect.spec.ts",
+    "d-recover.spec.ts", "stream-fallback.spec.ts", "n-approval-card.spec.ts",
+    "composer-stream-actions.spec.ts", "queue-flush.spec.ts", "multiturn-queue.spec.ts",
+    "keep-text-on-reject.spec.ts", "memory-management.spec.ts", "i-keyboard.spec.ts",
+    "composer-session-target.spec.ts", "recovery-w13.spec.ts", "z-artifact-content.spec.ts",
+}
+FRAMELESS_4 = {"u-project-task.spec.ts", "kanban.spec.ts", "kanban-ws.spec.ts", "s-memories.spec.ts"}
+
+
+def test_projection_and_types_map_to_the_18_frame_injecting_specs() -> None:
+    """#1732 补 `web/src/lib/projection.ts|web/src/types.ts` 行：投影/事件类型面必选那 18 支。
+
+    钉死集合 = 真注入事件帧的 18 支（逐支定性走 `applyEvent` 的帧夹具）；4 支无帧 spec
+    （只读列表/看板/记忆 API）不在该行内。`u-project-task` 仍因常驻在选测集里——故用
+    「非常驻的交集」断言 4 支无帧 spec 没有因本行被带进来。
+    """
+    for path in ("web/src/lib/projection.ts", "web/src/types.ts"):
+        payload = _json(path)
+        assert payload["unmapped_product"] == [], path
+        names = {Path(s).name for s in payload["selected"]}
+        assert names == RESIDENT_14 | PROJECTION_FRAME_18, (path, names ^ (RESIDENT_14 | PROJECTION_FRAME_18))
+        # 非常驻的那 5 支正好来自 18 支里的非常驻项；无帧的 kanban/kanban-ws/s-memories 不在。
+        assert {n for n in PROJECTION_FRAME_18 if n not in RESIDENT_14} <= names
+        assert not (names - RESIDENT_14 - PROJECTION_FRAME_18)
+        assert not ((FRAMELESS_4 - RESIDENT_14) & names)  # 仅常驻的 u-project-task 不在本行；另三支不成帧
 
 
 def test_duplicate_specs_are_deduped_and_resident_never_dropped() -> None:
