@@ -797,7 +797,7 @@ export interface ConversationState {
    *  路径，本票不纳入拷贝点清零）——这两条路径后新 state 与旧快照的 turns 数组分叉
    *  （旧快照看不到这两类改写），但同样 +1 `turnsVersion`；无变化时不重赋值、不递增。 */
   turns: Turn[];
-  /** `turns` 数组**内容变更次数**——「turns 又改了」的精确信号（#1731 / ADR-0059，
+  /** `turns` 数组**写入次数**——「turns 又改了」的精确信号（#1731 / ADR-0059，
    *  体例照 ADR-0037 D2 `eventsVersion`）。
    *
    *  为什么需要它：`turns` 改成可变共享数组后引用**恒定**（刻意），而 `React.memo` /

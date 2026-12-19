@@ -42,7 +42,7 @@ ADR-0037 已把 `events` 改成 append-only 共享数组 + `eventsVersion`（初
 - **元素引用稳定**仍成立：未触及的 turn 对象引用不变（`React.memo(TurnView)` 的前提）；被触及的轮以克隆对象原地替换该下标；
 - **数组引用语义**定版为「可变共享数组 + 版本号信号」：数组引用跨 state 恒定，不再作为「turns 变了」的信号。
 
-### D2. 新增 `turnsVersion: number`，作为「turns 内容变更」的唯一精确信号
+### D2. 新增 `turnsVersion: number`，作为「turns 写入次数」的唯一精确信号
 
 **确切语义（写死，后续不得扩大解释）**：
 
