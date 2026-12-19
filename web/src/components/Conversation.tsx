@@ -266,7 +266,7 @@ export const Conversation = memo(function Conversation({ conversation, loadingHi
   /* #1429 打磨点 6：轮次导航 1..N + 压缩置灰（纯推断在 lib/turnNav）。 */
   const turnNavItems = useMemo(
     () => deriveTurnNav(turns, conversation?.compactions ?? []),
-    // #1731：turns 内容变更键为 turnsVersion；compactions 仍是独立引用。
+    // #1731：turns 写入次数键为 turnsVersion；compactions 仍是独立引用。
     [turns, turnsVersion, conversation?.compactions],
   );
   // #1429 尾项：当前所在轮（V2 `.is-on`）——判定纯函数在 lib/turnNav，见 useCurrentTurn。
@@ -1400,7 +1400,7 @@ function LiveGroupDuration({ startedAt }: { startedAt: string }) {
  *  IntersectionObserver 是连续的）。这里挂一个 passive `scroll` 监听 + rAF 合帧：
  *  滚动本身**不引起任何重渲染**，只有当前轮号真的变了才 setState（每跨一轮一次）。
  *
- *  `turns` / `turnsVersion` 在依赖里：投影每次提交 turns 内容变更都会 +1 版本号
+ *  `turns` / `turnsVersion` 在依赖里：投影每次提交 turns 写入都会 +1 版本号
  *  （#1731 / ADR-0059：数组引用恒定），effect 重挂一次监听并重算一次——
  *  代价是两次 DOM 调用，换来「新轮到达 / 压缩 / 视图起点变化」时高亮必然同步。
  */

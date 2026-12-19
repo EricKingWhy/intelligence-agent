@@ -23,7 +23,7 @@ describe('initConversation', () => {
       events: [], unknown_events: [],
       // N2（#271）：events 的 append 计数初值（ADR-0037 D2）——形状断言要跟着长。
       eventsVersion: 0,
-      // #1731：turns 内容变更计数初值（ADR-0059）——形状断言要跟着长。
+      // #1731：turns 写入次数计数初值（ADR-0059）——形状断言要跟着长。
       turnsVersion: 0,
       model: null, usage_total: null, cost_usd: null, trace_id: null, trace_url: null, run_id: null,
       // #1313：口径 B 的两个新槽（会话累计 S / 当前 run 流式 R）初值——必填字段，形状断言跟着长。
@@ -984,12 +984,12 @@ describe('eventsVersion — events 追加的精确信号（ADR-0037 D2）', () =
   });
 });
 
-/* ── #1731 / ADR-0059：turns 可变共享数组 + turnsVersion（「turns 内容变更」的精确信号）──
+/* ── #1731 / ADR-0059：turns 可变共享数组 + turnsVersion（「turns 写入次数」的精确信号）──
  *
  * 与上一节 eventsVersion 同体例：turns 的引用被刻意固定（跨快照共享、原地写元素），
  * 消费端 `useMemo`/`useEffect` 不能再以 `turns` 引用为键 ⇒ 用 `turnsVersion`。
  * 元素引用稳定（未触及 turn 不换对象）仍是 React.memo(TurnView) 的前提。 */
-describe('turnsVersion — turns 内容变更的精确信号（ADR-0059）', () => {
+describe('turnsVersion — turns 写入次数的精确信号（ADR-0059）', () => {
   it('初值：initConversation() 与 projectHistory(空历史) 的产物都是 0', () => {
     expect(initConversation('v').turnsVersion).toBe(0);
     expect(projectHistory('v', []).turnsVersion).toBe(0);

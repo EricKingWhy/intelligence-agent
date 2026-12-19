@@ -172,7 +172,7 @@ export function initConversation(session_id: string): ConversationState {
   return {
     session_id,
     turns: [],
-    // #1731 / ADR-0059：turns 内容变更计数初值 0（同 eventsVersion 初值 0 口径）。
+    // #1731 / ADR-0059：turns 写入次数计数初值 0（同 eventsVersion 初值 0 口径）。
     turnsVersion: 0,
     // #1732：侧索引从空 Map 重建（`projectHistory` 经 initConversation 同构）；
     // 契约与共享纪律见 `ConversationState.turnIndexByStep` 注释。
