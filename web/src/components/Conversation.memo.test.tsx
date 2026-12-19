@@ -287,6 +287,34 @@ describe('F8 — delta 只重渲染活跃轮', () => {
   });
 });
 
+describe('#1731 — 陈旧渲染回归（turns 可变共享数组 + turnsVersion 键）', () => {
+  it('同数组追加新一轮（turns 引用不变）后轮次导航药丸必须更新到 2 颗', () => {
+    // 起点：1 轮（turn_index 1）→ deriveTurnNav 仅 1 项，导航不渲染（>1 才显示）。
+    const conv = projectHistory('s-memo-nav', [
+      ev({ type: EventType.USER_MESSAGE, seq: 1, step_id: 1, time: '2026-10-20T00:00:00Z', data: { content: '一' } }),
+      ev({ type: EventType.RUN_STARTED, seq: 2, time: '2026-10-20T00:00:00Z', data: { turn_index: 1 } }),
+      ev({ type: EventType.MODEL_STARTED, seq: 3, step_id: 1, data: { step: 1 } }),
+    ]);
+    const arr0 = conv.turns;
+    render(<CenterHost conversation={conv} tick={0} />);
+    expect(arr0).toHaveLength(1);
+    expect(container!.querySelectorAll('.turn-nav .turn-nav-pill')).toHaveLength(0);
+
+    // 追加第二轮（同一 turns 数组原地 push；数组引用不变，turnsVersion +1）。
+    const next = projectHistory('s-memo-nav', [
+      ev({ type: EventType.USER_MESSAGE, seq: 1, step_id: 1, time: '2026-10-20T00:00:00Z', data: { content: '一' } }),
+      ev({ type: EventType.RUN_STARTED, seq: 2, time: '2026-10-20T00:00:00Z', data: { turn_index: 1 } }),
+      ev({ type: EventType.MODEL_STARTED, seq: 3, step_id: 1, data: { step: 1 } }),
+      ev({ type: EventType.USER_MESSAGE, seq: 4, step_id: 2, time: '2026-10-20T00:00:01Z', data: { content: '二' } }),
+      ev({ type: EventType.RUN_STARTED, seq: 5, time: '2026-10-20T00:00:01Z', data: { turn_index: 2 } }),
+    ]);
+    expect(next.turns).toHaveLength(2);
+    render(<CenterHost conversation={next} tick={1} />);
+    // 旧实现若只以 turns 引用为 useMemo 键：数组引用恒定 ⇒ deriveTurnNav 不重算 ⇒ 0 颗。
+    expect(container!.querySelectorAll('.turn-nav .turn-nav-pill')).toHaveLength(2);
+  });
+});
+
 describe('F8 — 分组开合只重渲染被点组', () => {
   /** 一轮里两个组：3 个 bash（span 2s）+ 3 个 read（span 5s）。 */
   function twoGroups(): ConversationState {

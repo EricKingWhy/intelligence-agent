@@ -56,11 +56,15 @@ function applySupersedeShadow(state: ConversationState): void {
   const lastSeq = events.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
   const ranges = supersedeRanges(supersededSeqs, userSeqs, lastSeq);
   if (ranges.length === 0) return;
-  state.turns = state.turns.map((turn) =>
-    isShadowed(turn.user_message_seq, ranges) && !turn.superseded
-      ? { ...turn, superseded: true }
-      : turn,
-  );
+  // #1731 / ADR-0059：本函数仍是整体 reassign（票面前置判定不纳入拷贝点清零，非每事件
+  // 路径），但**确有 turn 被改写**时才 +1 turnsVersion（无真实变更不递增，同 D2 纪律）。
+  let changed = false;
+  state.turns = state.turns.map((turn) => {
+    if (!isShadowed(turn.user_message_seq, ranges) || turn.superseded) return turn;
+    changed = true;
+    return { ...turn, superseded: true };
+  });
+  if (changed) state.turnsVersion += 1;
 }
 
 /** 未投递输入的逐事件折叠（ADR-0030 §5.2：事件流是唯一事实）。
@@ -165,6 +169,8 @@ export function initConversation(session_id: string): ConversationState {
   return {
     session_id,
     turns: [],
+    // #1731 / ADR-0059：turns 内容变更计数初值 0（同 eventsVersion 初值 0 口径）。
+    turnsVersion: 0,
     // #1732：侧索引从空 Map 重建（`projectHistory` 经 initConversation 同构）；
     // 契约与共享纪律见 `ConversationState.turnIndexByStep` 注释。
     turnIndexByStep: new Map(),
@@ -263,8 +269,9 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
   const last = lastIdx >= 0 ? state.turns[lastIdx] : undefined;
   if (last && last.step_id === step) {
     const turn = cloneTurn(last);
-    replaceTurnAt(state, lastIdx, turn);
+    // #1731 / ADR-0059：fn 成功后才原地写回（抛错不污染共享 turns 数组）。
     fn(turn);
+    replaceTurnAt(state, lastIdx, turn);
     return;
   }
   let idx = state.turnIndexByStep.get(step);
@@ -285,8 +292,11 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
     if (inherited !== null && !state.turns.some((t) => t.turn_index === inherited)) {
       turn.turn_index = inherited;
     }
-    state.turns = [...state.turns, turn];
+    // #1731 / ADR-0059：fn 成功后才原地 append（抛错不污染共享 turns 数组、不递增版本）。
+    // 共享可变数组 append-only：已有元素引用不改、下标不变，新轮下标 = 旧长度。
     fn(turn);
+    state.turns.push(turn);
+    state.turnsVersion += 1;
     // #1732 登记（复审 Standards P2-1）：放在 fn 成功之后——投影分支抛错时本快照不登记，
     // 保持 at-least-once「seq 不入册、重投重投影」契约（与 seenSeqs.add 同序）。
     // 共享 append-only、**已有条目绝不改写**（复审修复轮2 P2-1）：本快照条目越界/失配
@@ -298,16 +308,18 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
     return;
   }
   const turn = cloneTurn(state.turns[idx]);
-  replaceTurnAt(state, idx, turn);
+  // #1731 / ADR-0059：fn 成功后才原地替换（抛错不污染共享 turns 数组）。
   fn(turn);
+  replaceTurnAt(state, idx, turn);
 }
 
-/** Swap one cloned turn back into the turns array (array identity changes,
- *  其它元素引用不变）。withTurnAt 与 ARTIFACT_CREATED 共享的落盘路径。 */
+/** 把克隆后的 turn 原地写回共享可变 turns 数组（#1731 / ADR-0059）。
+ *  数组引用跨 state 恒定、其它元素引用不变；**写入即 +1 turnsVersion**。
+ *  withTurnAt 在 fn 成功后才调用本函数（抛错不污染共享数组）；
+ *  projectMemoryRecalled / projectRunStarted / ARTIFACT_CREATED 直接调用。 */
 function replaceTurnAt(state: ConversationState, idx: number, turn: Turn): void {
-  const turns = [...state.turns];
-  turns[idx] = turn;
-  state.turns = turns;
+  state.turns[idx] = turn;
+  state.turnsVersion += 1;
 }
 
 /** Clone a single tool for in-place field updates (tool 级 copy-on-write：
@@ -2444,7 +2456,12 @@ function finalizeRun(
     turns[i] = turn;
     changed = true;
   }
-  if (changed) state.turns = turns;
+  if (changed) {
+    state.turns = turns;
+    // #1731 / ADR-0059：本处整体 reassign 不纳入拷贝点清零（票面前置判定，非每事件路径），
+    // 但确有 turn 被改写 ⇒ 同样 +1 turnsVersion（消费者以版本号为键）。
+    state.turnsVersion += 1;
+  }
 }
 
 /** First touch of a turn records its true start time (event time preferred). */

@@ -785,7 +785,38 @@ export interface PendingPlanApprovalRequest {
 
 export interface ConversationState {
   session_id: string;
+  /** 渲染轮次列表（#1731 / ADR-0059：**可变共享数组**，不再是快照副本）。
+   *
+   *  投影层原地替换元素（`replaceTurnAt`）与新轮 append（`withTurnAt` 的 `push`）——
+   *  跨快照共享同一数组，旧 `ConversationState` 快照的 `turns` 会被后续事件**写穿**
+   *  （同 `events` 的 append-only 语义，ADR-0037 D1）。**元素引用稳定**仍成立：
+   *  未触及 turn 的对象引用不变（`React.memo(TurnView)` 的前提）。
+   *  ⚠ 不要以 `turns` 引用为 memo/effect 依赖（引用不再换新 ⇒ 永不重算 ⇒ 陈旧渲染）；
+   *  需要「turns 变更后重算」的消费端依赖 `turnsVersion`（见下）。
+   *  例外边界：`applySupersedeShadow` 与 `finalizeRun` 仍整体 reassign 新数组（非每事件
+   *  路径，本票不纳入拷贝点清零）——这两条路径后新 state 与旧快照的 turns 数组分叉
+   *  （旧快照看不到这两类改写），但同样 +1 `turnsVersion`。 */
   turns: Turn[];
+  /** `turns` 数组**内容变更次数**——「turns 又改了」的精确信号（#1731 / ADR-0059，
+   *  体例照 ADR-0037 D2 `eventsVersion`）。
+   *
+   *  为什么需要它：`turns` 改成可变共享数组后引用**恒定**（刻意），而 `React.memo` /
+   *  `useMemo` 比较的是引用相等 ⇒ 依赖 `turns` 的派生永不重算（陈旧渲染）。
+   *  需要「turns 变更后重算」的 `useMemo` / `useEffect` 依赖**本字段**，不要依赖 `turns`。
+   *  `turns.length` **不是**替代品：原地替换（delta、工具结果、artifact 附着等）不改
+   *  长度；长度不变而内容变——用长度当版本号是用巧合代替契约。
+   *
+   *  语义边界（不得扩大解释）：初值 `0`；**每一次真实改变 turns 内容的写入 +1**：
+   *  `replaceTurnAt` 原地替换一次 +1；`withTurnAt` 新轮 `push` 一次 +1；
+   *  `applySupersedeShadow` 确有 turn 从非 superseded 变 superseded 时整体 reassign +1
+   *  （无真实变更不递增）；`finalizeRun` 确有 turn 被 settle 时整体 reassign +1
+   *  （无变化不递增）。去重短路（`return state`）与不触及 turns 的事件不递增；
+   *  quarantine 分支只动 events/unknown_events，不递增 `turnsVersion`。
+   *  它**只**度量 turns 的变更次数——**不是**通用脏标记，不度量 events/tools/compactions
+   *  （各归其字段或 eventsVersion），不替代 `step_id` / `seq` / `turnIndexByStep`。
+   *  纯渲染层投影实现细节：**不进** SessionEvent、**不进** JSONL、不参与 resume / replay /
+   *  fork 的任何对账。 */
+  turnsVersion: number;
   /** #1732：`turns` 的 `step_id` → 下标侧索引（投影派生物，不是第二事实源；
    *  与 `projectHistory` / 增量 `applyEvent` 重建结果一致）。共享 append-only
    *  纪律（同 `seenSeqs` / `events`）：跨快照共享引用、绝不整体替换；已有条目
@@ -795,7 +826,8 @@ export interface ConversationState {
    *  （重复 step_id 的退化输入对齐 `findIndex` 首匹配；末轮重复仍先命中
    *  `withTurnAt` 既有尾部快路，不静默改语义）。新轮登记在投影分支成功后才写入
    *  （抛错不登记，保 at-least-once 重投契约）。
-   *  `turns` 只追加、不删除、不重排（supersede 只改 `superseded` 标记，
+   *  `turns` 只追加、不删除、不重排（#1731 起 `replaceTurnAt` 原地替换元素、
+   *  `withTurnAt` 新轮 `push` 到共享数组；supersede 只改 `superseded` 标记，
    *  `finalizeRun` 只换元素引用）⇒ 有效条目的下标永不变。只存投影层：**不进**
    *  SessionEvent / 持久化 / JSONL。 */
   turnIndexByStep: Map<number, number>;

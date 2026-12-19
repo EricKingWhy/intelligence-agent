@@ -154,6 +154,8 @@ describe('shouldShowHistoryLoading — 迁移到 viewing 时是否显示加载�
     session_usage_total: null, run_usage_live: null,
     // N2（#271）：新增必填字段（本夹具是 ConversationState 的字面量构造点，编译器指出的）。
     eventsVersion: 0,
+    // #1731：turns 内容变更计数（同上：ConversationState 字面量构造点跟着长）。
+    turnsVersion: 0,
     trace_id: null, trace_url: null, model_fallback: null, run_id: null,
     run_interrupted: null, run_failure: null, turn_index: null,
     resumed_turn_index: null,

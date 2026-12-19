@@ -23,6 +23,8 @@ describe('initConversation', () => {
       events: [], unknown_events: [],
       // N2（#271）：events 的 append 计数初值（ADR-0037 D2）——形状断言要跟着长。
       eventsVersion: 0,
+      // #1731：turns 内容变更计数初值（ADR-0059）——形状断言要跟着长。
+      turnsVersion: 0,
       model: null, usage_total: null, cost_usd: null, trace_id: null, trace_url: null, run_id: null,
       // #1313：口径 B 的两个新槽（会话累计 S / 当前 run 流式 R）初值——必填字段，形状断言跟着长。
       session_usage_total: null,
@@ -982,6 +984,108 @@ describe('eventsVersion — events 追加的精确信号（ADR-0037 D2）', () =
   });
 });
 
+/* ── #1731 / ADR-0059：turns 可变共享数组 + turnsVersion（「turns 内容变更」的精确信号）──
+ *
+ * 与上一节 eventsVersion 同体例：turns 的引用被刻意固定（跨快照共享、原地写元素），
+ * 消费端 `useMemo`/`useEffect` 不能再以 `turns` 引用为键 ⇒ 用 `turnsVersion`。
+ * 元素引用稳定（未触及 turn 不换对象）仍是 React.memo(TurnView) 的前提。 */
+describe('turnsVersion — turns 内容变更的精确信号（ADR-0059）', () => {
+  it('初值：initConversation() 与 projectHistory(空历史) 的产物都是 0', () => {
+    expect(initConversation('v').turnsVersion).toBe(0);
+    expect(projectHistory('v', []).turnsVersion).toBe(0);
+  });
+
+  it('新轮追加（withTurnAt 建轮）与原地替换（replaceTurnAt）各 +1；数组引用恒定', () => {
+    let s = initConversation('v');
+    const arr0 = s.turns;
+    s = applyEvent(s, ev({ type: EventType.USER_MESSAGE, seq: 1, run_id: 'r', step_id: 1, data: { content: 'q', step: 1 } }));
+    expect(s.turns).toBe(arr0); // 共享可变数组：数组引用跨 state 恒定
+    expect(s.turns).toHaveLength(1);
+    expect(s.turnsVersion).toBe(1); // 新轮 push +1
+    s = applyEvent(s, ev({ type: EventType.MODEL_DELTA, seq: null, run_id: 'r', step_id: 1, data: { delta: 'x' } }));
+    expect(s.turns).toBe(arr0);
+    expect(s.turnsVersion).toBe(2); // 原地替换 +1
+    expect(s.turns[0].model.text).toBe('x');
+  });
+
+  it('不触及 turns 的事件（session/resumed）与去重短路不递增 turnsVersion', () => {
+    let s = applyEvent(initConversation('v'), ev({ type: EventType.USER_MESSAGE, seq: 1, run_id: 'r', step_id: 1, data: { content: 'q', step: 1 } }));
+    const before = s.turnsVersion;
+    s = applyEvent(s, ev({ type: EventType.SESSION_RESUMED, seq: 2, run_id: 'r' }));
+    expect(s.turnsVersion).toBe(before);
+    const perTurnBefore = s.turnsVersion;
+    const dedup = applyEvent(s, ev({ type: EventType.SESSION_RESUMED, seq: 2, run_id: 'r' }));
+    expect(dedup).toBe(s); // 去重短路原样返回
+    expect(dedup.turnsVersion).toBe(perTurnBefore);
+    // quarantine 分支只动 events/unknown_events，不递增 turnsVersion
+    const junk = applyEvent(s, { totally: 'unrecognized' } as unknown as AgentEvent);
+    expect(junk.turnsVersion).toBe(perTurnBefore);
+  });
+
+  it('旧快照共享可变 turns 数组：旧 state 看到后续原地替换/追加（写穿），版本号是各自快照的', () => {
+    let s = initConversation('v');
+    s = applyEvent(s, ev({ type: EventType.USER_MESSAGE, seq: 1, run_id: 'r', step_id: 1, data: { content: 'q', step: 1 } }));
+    const old = s;
+    const oldTurn = old.turns[0];
+    const oldVersion = old.turnsVersion;
+    const next = applyEvent(old, ev({ type: EventType.MODEL_DELTA, seq: null, run_id: 'r', step_id: 1, data: { delta: 'x' } }));
+    expect(next.turns).toBe(old.turns); // 同一个数组
+    expect(old.turns[0]).toBe(next.turns[0]); // 旧快照索引读到的已被写穿
+    expect(old.turns[0]).not.toBe(oldTurn); // 元素对象已替换
+    expect(next.turns[0].model.text).toBe('x');
+    expect(old.turnsVersion).toBe(oldVersion); // 版本号不写穿：旧快照仍是旧读数
+    expect(next.turnsVersion).toBe(oldVersion + 1);
+  });
+
+  it('applySupersedeShadow 仅在确有 turn 被置 superseded 时 +1；重复 supersede 不再递增', () => {
+    let s = initConversation('v');
+    s = applyEvent(s, ev({ type: EventType.USER_MESSAGE, seq: 1, run_id: 'r', step_id: 1, data: { content: 'q1', step: 1 } }));
+    s = applyEvent(s, ev({ type: EventType.MODEL_COMPLETED, seq: 2, run_id: 'r', step_id: 1, data: { content: 'a1', step: 1 } }));
+    s = applyEvent(s, ev({ type: EventType.USER_MESSAGE, seq: 3, run_id: 'r', step_id: 2, data: { content: 'q2', step: 2 } }));
+    const before = s.turnsVersion;
+    s = applyEvent(s, ev({ type: EventType.MESSAGE_SUPERSEDED, seq: 4, run_id: 'r', data: { superseded_seq: 1 } }));
+    expect(s.turns[0].superseded).toBe(true);
+    expect(s.turnsVersion).toBe(before + 1);
+    // 同区间再次 supersede：无 turn 状态变化 ⇒ 不再递增（非恒 +1）
+    const after = applyEvent(s, ev({ type: EventType.MESSAGE_SUPERSEDED, seq: 5, run_id: 'r', data: { superseded_seq: 1 } }));
+    expect(after.turns[0].superseded).toBe(true);
+    expect(after.turnsVersion).toBe(s.turnsVersion);
+  });
+
+  it('finalizeRun 确有 turn 被 settle 时 +1（整体 reassign 边界：旧快照数组不再写穿）', () => {
+    let s = initConversation('v');
+    s = applyEvent(s, ev({ type: EventType.USER_MESSAGE, seq: 1, run_id: 'r', step_id: 1, data: { content: 'q', step: 1 } }));
+    s = applyEvent(s, ev({ type: EventType.MODEL_STARTED, seq: 2, run_id: 'r', step_id: 1, data: { step: 1 } }));
+    const before = s.turnsVersion;
+    const oldArr = s.turns;
+    const oldTurn = s.turns[0];
+    const done = applyEvent(s, ev({ type: EventType.RUN_COMPLETED, seq: 3, run_id: 'r', data: {} }));
+    expect(done.turnsVersion).toBe(before + 1);
+    expect(done.turns).not.toBe(oldArr); // 票面排除的路径仍整体 reassign
+    expect(oldArr[0]).toBe(oldTurn); // 旧快照数组不被写穿
+    expect(done.turns[0].status).toBe('done');
+    // 无可 settle 的 run/started 等在终态后再跑一次 finalize 的情形：无变化不递增（由上面重复
+    // 已收口 run 的路径覆盖，这里断言不变量：turns 未变时版本不变）。
+    const settled = applyEvent(done, ev({ type: EventType.RUN_COMPLETED, seq: 4, run_id: 'r', data: {} }));
+    expect(settled.turnsVersion).toBe(done.turnsVersion);
+  });
+
+  it('两条路径同构：projectHistory 与逐帧 applyEvent 得到相同的 turnsVersion', () => {
+    const events: AgentEvent[] = [
+      ev({ type: EventType.USER_MESSAGE, seq: 1, run_id: 'r', step_id: 1, data: { content: 'q', step: 1 } }),
+      ev({ type: EventType.MODEL_COMPLETED, seq: 2, run_id: 'r', step_id: 1, data: { content: 'a', step: 1 } }),
+      ev({ type: EventType.TOOL_CALL, seq: 3, run_id: 'r', step_id: 1, data: { tool_call_id: 't1', tool_name: 'bash', args: {} } }),
+      ev({ type: EventType.RUN_COMPLETED, seq: 4, run_id: 'r', data: {} }),
+      ev({ type: EventType.RUN_COMPLETED, seq: 4, run_id: 'r', data: {} }), // 去重：不计入
+      ev({ type: EventType.SESSION_RESUMED, seq: 5, data: {} }), // 不触及 turns：不计入
+    ];
+    const replayed = events.reduce(applyEvent, initConversation('v'));
+    const history = projectHistory('v', events);
+    expect(history.turnsVersion).toBe(replayed.turnsVersion);
+    expect(history.turnsVersion).toBe(4); // user/message +1, model/completed +1, tool/call +1, run/completed +1
+  });
+});
+
 describe('applyEvent — Run 观测字段投影（后端 Gap 1/2）', () => {
   it('MODEL_COMPLETED 捕获 model 名与 usage（可选字段）', () => {
     const s = applyEvent(
@@ -1444,18 +1548,27 @@ describe('applyEvent — 引用稳定性（流式渲染 memo 契约）', () => {
 
   it('MODEL_DELTA 只克隆目标 turn——未触及 turn 保持引用', () => {
     const prev = twoDoneTurns();
+    // #1731：turns 是可变共享数组——旧快照的元素引用会被原地写穿，必须在事件前捕获
+    // 目标元素的旧引用（事件后 prev.turns[1] 已指向新元素）。
+    const prevT0 = prev.turns[0];
+    const prevT1 = prev.turns[1];
     const next = applyEvent(prev, ev({ type: EventType.MODEL_DELTA, data: { delta: 'x' }, step_id: 2 }));
-    expect(next.turns[0]).toBe(prev.turns[0]);
-    expect(next.turns[1]).not.toBe(prev.turns[1]);
+    expect(next.turns).toBe(prev.turns); // 数组引用恒定（#1731 新语义：不再换引用）
+    expect(next.turns[0]).toBe(prevT0);
+    expect(next.turns[1]).not.toBe(prevT1);
+    expect(next.turnsVersion).toBe(prev.turnsVersion + 1);
     expect(next.turns[1].model.text).toBe('a2x');
   });
 
   it('不触及 turn 的事件（run/started）保持全部 turn 引用与 turns 数组引用', () => {
     const prev = twoDoneTurns();
     const next = applyEvent(prev, ev({ type: EventType.RUN_STARTED }));
+    // #1731：turns 数组引用跨 state 恒定已是常态，不再作为「turns 未变」的信号；
+    // 「未触及」改由元素引用 + turnsVersion 不变共同钉住。
     expect(next.turns).toBe(prev.turns);
     expect(next.turns[0]).toBe(prev.turns[0]);
     expect(next.turns[1]).toBe(prev.turns[1]);
+    expect(next.turnsVersion).toBe(prev.turnsVersion);
     expect(next.run_status).toBe('running');
   });
 
@@ -1485,6 +1598,8 @@ describe('applyEvent — 引用稳定性（流式渲染 memo 契约）', () => {
     s = applyEvent(s, ev({ type: EventType.TOOL_CALL, data: { tool_call_id: 't3', tool_name: 'bash', args: {} }, step_id: 2 }));
     const otherTool = s.turns[0].tools[1]; // t2
     const otherTurn = s.turns[1];
+    // #1731：共享可变 turns——事件前捕获被改写 tool 的旧引用（事件后 s.turns[0] 已写穿）。
+    const oldTool = s.turns[0].tools[0];
     const next = applyEvent(s, ev({
       type: EventType.TOOL_RESULT,
       data: { tool_call_id: 't1', content: JSON.stringify({ ok: true, data: {} }) },
@@ -1492,7 +1607,7 @@ describe('applyEvent — 引用稳定性（流式渲染 memo 契约）', () => {
     }));
     expect(next.turns[1]).toBe(otherTurn);
     expect(next.turns[0].tools[1]).toBe(otherTool);
-    expect(next.turns[0].tools[0]).not.toBe(s.turns[0].tools[0]);
+    expect(next.turns[0].tools[0]).not.toBe(oldTool);
     expect(next.turns[0].tools[0].status).toBe('success');
   });
 
@@ -1503,14 +1618,18 @@ describe('applyEvent — 引用稳定性（流式渲染 memo 契约）', () => {
       s = applyEvent(s, ev({ type: EventType.TOOL_CALL, data: { tool_call_id: id, tool_name: 'bash', args: {} }, step_id: 1 }));
     }
     const prev = s;
+    // #1731：共享可变 turns——事件前捕获旧元素引用（事件后 prev.turns[0] 已写穿为新元素）。
+    const prevTurn0 = prev.turns[0];
+    const prevTool0 = prevTurn0.tools[0];
+    const prevTool1 = prevTurn0.tools[1];
     const next = applyEvent(s, ev({
       type: EventType.ARTIFACT_CREATED,
       data: { tool_call_id: 't1', artifact_id: 'a1', size: 10, mime_type: 'text/plain', source_tool: 'bash' },
     }));
-    expect(next.turns[0]).not.toBe(prev.turns[0]);
-    expect(next.turns[0].tools[0]).not.toBe(prev.turns[0].tools[0]);
+    expect(next.turns[0]).not.toBe(prevTurn0);
+    expect(next.turns[0].tools[0]).not.toBe(prevTool0);
     expect(next.turns[0].tools[0].artifact?.artifact_id).toBe('a1');
-    expect(next.turns[0].tools[1]).toBe(prev.turns[0].tools[1]);
+    expect(next.turns[0].tools[1]).toBe(prevTool1);
   });
 
   it('克隆后 turn.model 与 segments[最新 model index] 仍同一对象（别名契约不回退）', () => {

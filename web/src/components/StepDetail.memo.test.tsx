@@ -24,8 +24,8 @@
  *    - `deriveAgentProfile` 的键按票面必做 2 必须是 `eventsVersion`，而任何**真正追加
  *      成功**的事件都让 `eventsVersion` +1（`projection.ts:1171/1190`；唯一不增的路径是
  *      去重短路 `return state`，它返回**同一个 state 对象**）⇒ 必然重算；
- *    - `model/delta` 还会经 `withTurnAt → replaceTurnAt`（`projection.ts:251-254`）换掉
- *      `turns` 引用 ⇒ 连 `allTools` 也必然重算。
+ *    - `model/delta` 经 `withTurnAt → replaceTurnAt` 原地写 turn 并 +1 `turnsVersion`
+ *      （#1731 / ADR-0059：`turns` 数组引用恒定，信号是版本号）⇒ 连 `allTools` 也必然重算。
  *  ⇒ 按用户 2026-09-18 的裁决收窄为两条**可成立**的断言：
  *    (a) 与对话无关的提交：`memo` 命中 ⇒ 全部派生一次都不重算（第 2 节）；
  *    (b) 追加一个**不改轮次**的事件：`tools` / `pulse` 命中，`agentProfile` 按 N2 契约
@@ -237,6 +237,7 @@ describe('F2 — AC2 追加不改轮次的事件：轮次派生命中，events �
     expect(second).not.toBe(first);
     expect(second.events).toBe(first.events); // append-only 共享数组（P0-1）
     expect(second.eventsVersion).toBe(first.eventsVersion + 1);
+    expect(second.turnsVersion).toBe(first.turnsVersion);
     expect(second.turns).toBe(first.turns);
 
     render(<InspectorHost conversation={second} tick={1} />);
@@ -299,15 +300,44 @@ describe('F2 — AC6 键盘导航（列表变化后目标更新 / 回调指向�
   });
 });
 
+// ── #1731 陈旧渲染回归（turns 可变共享数组 + turnsVersion 键）──
+
+describe('#1731 — 陈旧渲染回归（turnsVersion 键）', () => {
+  it('原地补齐首轮 user_message（turns 引用不变）后头部标题必须更新', () => {
+    // 起点：MODEL_STARTED 建了 step 1 的空轮（user_message=''）→ runTitle 为空 → 显示回退文案。
+    const first = fold(initConversation('f2'), [
+      { type: EventType.RUN_STARTED, data: { agent_profile: 'main' }, seq: 1, run_id: 'r1', session_id: 'f2' },
+      { type: EventType.MODEL_STARTED, data: { step: 1 }, seq: 2, run_id: 'r1', step_id: 1, session_id: 'f2' },
+    ]);
+    render(<InspectorHost conversation={first} tick={0} />);
+    expect(container!.querySelector('.ih-title-text')?.textContent).toBe('运行详情');
+
+    // 同一轮原地补齐 user_message（replaceTurnAt 原地替换元素；turns 数组引用不变）。
+    const second = fold(first, [
+      { type: EventType.USER_MESSAGE, data: { content: '真实标题', step: 1 }, seq: 3, run_id: 'r1', step_id: 1, session_id: 'f2' },
+    ]);
+    expect(second.turns).toBe(first.turns);
+    expect(second.turnsVersion).toBe(first.turnsVersion + 1);
+    render(<InspectorHost conversation={second} tick={1} />);
+    // 旧实现若只以 conversation?.turns 引用为 useMemo 键：数组引用恒定 ⇒ runTitle 不重算 ⇒ 仍是回退文案。
+    expect(container!.querySelector('.ih-title-text')?.textContent).toBe('真实标题');
+  });
+});
+
 // ── 反例守卫：输入变了必须重算 / 交互必须仍有反应 ──
 
 describe('F2 — 反例守卫（记忆化的键是输入，不是"永不重渲染"）', () => {
-  it('text delta 换掉 turns 引用 ⇒ `allTools` 必须重算（陈旧派生是 N2 那类缺陷）', () => {
+  it('text delta 递增 turnsVersion ⇒ `allTools` 必须重算（陈旧派生是 N2 那类缺陷）', () => {
     const first = seed();
+    const firstTurn = first.turns[0];
     render(<InspectorHost conversation={first} tick={0} />);
     const before = counts().all;
     const second = fold(first, [DELTA]);
-    expect(second.turns).not.toBe(first.turns); // 前提：COW 真的换了引用
+    // #1731 / ADR-0059：turns 是可变共享数组（数组引用恒定、元素原地替换），
+    // 「轮次内容变了」的信号是 turnsVersion +1 且目标 turn 为新对象。
+    expect(second.turns).toBe(first.turns);
+    expect(second.turns[0]).not.toBe(firstTurn);
+    expect(second.turnsVersion).toBe(first.turnsVersion + 1);
     render(<InspectorHost conversation={second} tick={1} />);
     expect(counts().all).toBeGreaterThan(before);
   });
