@@ -1,0 +1,1 @@
+2026-12-19	#1731 收尾笔机械归属（非内容审查主张，非独立复审结论）：610406788 仅改 streaming.perf.test.ts 的 applyEvent 尾部追加用例 title 字符串（消每事件 COW 拷贝后的措辞；断言数值与夹具函数未动，同文件 7 passed），6e8ff7cfd 为 docs/agents/e2e_scope_map.tsv 映射行措辞与实跑读数校正（tip/base 19 支各 280 passed）。独立复审由协调员另行派发，审查主张由其另落行登记。	6e8ff7cfdcbdad7af4fa950efec6f61723391e0c..61040678837e68e9480fd1bd3d44a9663a0d588a

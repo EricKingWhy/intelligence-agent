@@ -83,6 +83,8 @@ P0-1（`3344e34`）把原来「每事件整体克隆」的写法改成 append-on
   - `projection.ts:1161-1163` 的**quarantine 分支**：它也 push 了 events ⇒ **递增**。
 - 它**不**度量 `turns` / `tools` / `compactions` 的变化。那几类本来就有自己的引用变化
   （COW 深克隆被改写的那部分），**不需要** `eventsVersion`。
+  （#1731 / ADR-0059 起：`turns` 改为可变共享数组、数组引用恒定，改用独立的 `turnsVersion`
+  ——见 ADR-0059；本句关于 `turns` 的旧结论已由 ADR-0059 取代，`eventsVersion` 仍不度量 turns。）
 - 它**不是**「state 版本号」，**不得**被当作通用脏标记使用。
 
 ### D3：消费端契约——memo 键写 `eventsVersion`，**不要**写 `events`

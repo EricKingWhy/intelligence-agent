@@ -204,12 +204,14 @@ export const StepDetail = memo(function StepDetail({ conversation, streaming, fo
     [conversation?.eventsVersion], // eslint-disable-line react-hooks/exhaustive-deps
   );
   /* #1419：头部标题取**第一条用户消息**（真实数据）。会话模型没有独立的
-   * run_title 字段——不编一个，也不把最后一条消息当标题。 */
+   * run_title 字段——不编一个，也不把最后一条消息当标题。
+   * #1731 / ADR-0059：turns 是跨快照共享的可变数组，键为 `turnsVersion`（不是 turns
+   * 引用——引用恒定会永不重算；也不是 eventsVersion——turns 变更才 +1）。 */
   const runTitle = useMemo(() => {
     const raw = conversation?.turns[0]?.user_message ?? '';
     const firstLine = raw.split('\n').find((line) => line.trim())?.trim() ?? '';
     return firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine;
-  }, [conversation?.turns]);
+  }, [conversation?.turns, conversation?.turnsVersion]); // eslint-disable-line react-hooks/exhaustive-deps
   /* #183：面板根节点（拖宽要量出"中心列 + 面板"的实际可用宽度）与键盘计时/拖拽状态。
    * 同样是 hook——必须在 early-return 之前。 */
   const panelRef = useRef<HTMLElement>(null);
@@ -264,8 +266,10 @@ export const StepDetail = memo(function StepDetail({ conversation, streaming, fo
    *     以及本票消不掉的那部分代价，见 ADR-0037 D5.3 / D5.4。 */
 
   // 单一走法（#190）：与中心列「输出」面共用 projection.allTools——不在本文件内再造一份。
+  // #1731 / ADR-0059：turns 改为可变共享数组后，依赖键是 `turnsVersion`（不是 turns
+  // 引用）；保留 turns 覆盖换会话（新数组、版本号可能相同）。
   const tools = useMemo(() => (conversation ? allTools(conversation) : EMPTY_TOOLS),
-    [conversation?.turns]); // eslint-disable-line react-hooks/exhaustive-deps
+    [conversation?.turns, conversation?.turnsVersion]); // eslint-disable-line react-hooks/exhaustive-deps
   /* #1451: one light base model feeds the filtered rows shared by the timeline and keyboard navigation. */
   const timelineModel = useMemo(
     () => (conversation ? deriveTimelineModel(conversation.events, tools) : null),
@@ -282,7 +286,8 @@ export const StepDetail = memo(function StepDetail({ conversation, streaming, fo
   const pulse = useMemo(() => deriveRunPulse(conversation, streaming, awaitingDecision),
     [ // eslint-disable-line react-hooks/exhaustive-deps
       conversation?.run_interrupted, conversation?.run_status, conversation?.run_cancelled,
-      conversation?.active_step_id, conversation?.turns, streaming, awaitingDecision,
+      conversation?.active_step_id, conversation?.turns, conversation?.turnsVersion,
+      streaming, awaitingDecision,
     ]);
   /* #1106：当前聚焦 run 的归属——选中项（事件 / 工具行）自己的信封 run_id。
    * run 级视图（无选中项）与子会话视图没有聚焦 run → null → 头标徽标回退

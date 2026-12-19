@@ -224,7 +224,12 @@ export const Conversation = memo(function Conversation({ conversation, loadingHi
   // turn 是虚拟单元（user 消息 + 执行链，高度差异大）→ measureElement 动态测高；
   // overscan 6 保证滚动无白边；流式活跃 turn 高度连续变化由动态测量吸收。
   // 少 turn（<15）时与全渲染等价，统一路径避免双渲染逻辑。
+  // #1731 / ADR-0059：`turns` 是跨快照共享的可变数组（数组引用恒定、元素原地写），
+  // 渲染层感知变化的键是 `turnsVersion`，不是 `turns` 引用。下面所有以 turns 为
+  // 输入的 useMemo / useCallback / useEffect 都同时依赖 `[turns, turnsVersion]`：
+  // `turns` 覆盖换会话（不同数组、版本号可能相同），`turnsVersion` 覆盖同数组原地变更。
   const turns = conversation?.turns ?? EMPTY_TURNS;
+  const turnsVersion = conversation?.turnsVersion ?? 0;
   const virtualizer = useVirtualizer({
     count: turns.length,
     getScrollElement: () => scrollRef.current,
@@ -235,14 +240,14 @@ export const Conversation = memo(function Conversation({ conversation, loadingHi
 
   // B3：**能说「本轮之前没有历史」的那一轮**——纯函数在 projection.ts，见
   // emptyChildTurnIndex 的注释（只有第 0 轮可分叉时才是它，否则不给提示）。
-  // turns 数组每个投影提交都会换引用，所以这趟扫描跟着重算（O(turns)）。
-  const emptyChildTurnIdx = useMemo(() => emptyChildTurnIndex(turns), [turns]);
+  // 键是 turnsVersion（#1731）：turns 数组可变共享、引用恒定，依赖 turns 引用会永不重算。
+  const emptyChildTurnIdx = useMemo(() => emptyChildTurnIndex(turns), [turns, turnsVersion]);
 
   // ADR-0030（#195）§5.3：最新一条用户消息可编辑（supersede 只允许最新一条，D8）。
   // 传给 TurnView 的 seq 用于动作行的启用/禁用判定。
   const latestEditableSeq = useMemo(
     () => latestEditableTurn(turns)?.user_message_seq ?? null,
-    [turns],
+    [turns, turnsVersion],
   );
 
   /* #1429 打磨点 1：分组开合状态收在 Conversation 层（票面：key = 首成员
@@ -261,10 +266,11 @@ export const Conversation = memo(function Conversation({ conversation, loadingHi
   /* #1429 打磨点 6：轮次导航 1..N + 压缩置灰（纯推断在 lib/turnNav）。 */
   const turnNavItems = useMemo(
     () => deriveTurnNav(turns, conversation?.compactions ?? []),
-    [turns, conversation],
+    // #1731：turns 写入次数键为 turnsVersion；compactions 仍是独立引用。
+    [turns, turnsVersion, conversation?.compactions],
   );
   // #1429 尾项：当前所在轮（V2 `.is-on`）——判定纯函数在 lib/turnNav，见 useCurrentTurn。
-  const activeTurnIndex = useCurrentTurn(turns, virtualizer, scrollRef, turnNavItems.length > 1);
+  const activeTurnIndex = useCurrentTurn(turns, turnsVersion, virtualizer, scrollRef, turnNavItems.length > 1);
   /* 轮次跳转：按 step_id 找虚拟化下标再 scrollToIndex——窗口外的行不在 DOM 里，
      不能靠 querySelector 定位。 */
   const jumpToTurn = useCallback(
@@ -272,15 +278,16 @@ export const Conversation = memo(function Conversation({ conversation, loadingHi
       const idx = turns.findIndex((t) => t.step_id === stepId);
       if (idx >= 0) virtualizer.scrollToIndex(idx, { align: 'start' });
     },
-    [turns, virtualizer],
+    [turns, turnsVersion, virtualizer],
   );
 
   // PRD §9.2 反向联动：Inspector Timeline 点行 → 中间滚动定位 + 短促 pulse。
   // 目标可能是工具行（data-stream-key）或轮次容器（data-step-key）。
   // 虚拟化后目标行可能不在已挂载窗口内：先定位归属 turn，scrollToIndex 渲染
   // 出来后再 pulse（requestAnimationFrame 等一帧 DOM 提交）。
-  // nonce 守卫：turns/virtualizer 在依赖里（窗口外兜底需要最新值），流式期间
-  // 每 delta 都会变——已处理的 jumpRequest 不得重复触发 pulse。
+  // nonce 守卫：turns/turnsVersion/virtualizer 在依赖里（窗口外兜底需要最新值；
+  // #1731 起 turns 引用恒定，变更信号是 turnsVersion），流式期间每 delta 都会变——
+  // 已处理的 jumpRequest 不得重复触发 pulse。
   const processedJumpNonce = useRef<number | null>(null);
   useEffect(() => {
     if (!jumpRequest || processedJumpNonce.current === jumpRequest.nonce) return;
@@ -319,7 +326,7 @@ export const Conversation = memo(function Conversation({ conversation, loadingHi
         root.querySelector<HTMLElement>(`[data-step-key="${jumpRequest.key}"]`);
       if (el2) pulse(el2);
     });
-  }, [jumpRequest, turns, virtualizer]);
+  }, [jumpRequest, turns, turnsVersion, virtualizer]);
 
   // 跟随态复位——两个「内容基线换了」的时刻必须回到贴底跟随：
   //  - 换会话（sessionId 变）：新会话的 follow 从底部起算（`.conversation-scroll`
@@ -1393,7 +1400,8 @@ function LiveGroupDuration({ startedAt }: { startedAt: string }) {
  *  IntersectionObserver 是连续的）。这里挂一个 passive `scroll` 监听 + rAF 合帧：
  *  滚动本身**不引起任何重渲染**，只有当前轮号真的变了才 setState（每跨一轮一次）。
  *
- *  `turns` 在依赖里：投影每次提交都换引用，effect 重挂一次监听并重算一次——
+ *  `turns` / `turnsVersion` 在依赖里：投影每次提交 turns 写入都会 +1 版本号
+ *  （#1731 / ADR-0059：数组引用恒定），effect 重挂一次监听并重算一次——
  *  代价是两次 DOM 调用，换来「新轮到达 / 压缩 / 视图起点变化」时高亮必然同步。
  */
 /** 判定当前轮只需要虚拟器的这两项（真 `Virtualizer` 与测试替身都满足）。 */
@@ -1404,6 +1412,7 @@ type TurnVirtualizer = {
 
 function useCurrentTurn(
   turns: readonly Turn[],
+  turnsVersion: number,
   virtualizer: TurnVirtualizer,
   scrollRef: { current: HTMLElement | null },
   enabled: boolean,
@@ -1444,7 +1453,7 @@ function useCurrentTurn(
       el.removeEventListener('scroll', onScroll);
       if (frame !== 0) cancelAnimationFrame(frame);
     };
-  }, [turns, virtualizer, scrollRef, enabled]);
+  }, [turns, turnsVersion, virtualizer, scrollRef, enabled]);
   // 导航只有一颗药丸时不需要高亮；退出时不要把旧会话的轮号带回来。
   return enabled ? activeTurn : null;
 }
