@@ -21,8 +21,9 @@ https://playwright.dev/docs/test-cli （2026-11-18 联网核对原文）。
 3. **热区漏配要红，但只对产品面**（复审第 1 轮 P2-1 裁决）：`web/src/**` 下**未映射的非测试
    代码文件** ⇒ 退出码 2 并点名（`unmapped_product`）。其余未映射的 `web/**`（`*.test.ts(x)`、
    文档与 `LICENSE`/`NOTICE` 类文本、`public/`、`e2e-live/` 等）只记 warning（`unmapped_other`）、
-   跑常驻 14、退出码 0。理由：实测 `git ls-files web/` 498 个跟踪文件里 396 个未映射
-   （243 个非产品面 + 153 个产品面），若一律 fail-closed，改一个 vitest 用例或 `web/README.md`
+   跑常驻 14、退出码 0。理由：实测 `git ls-files web/` 502 个跟踪文件里 246 个是
+   warning 面（另有 107 个有映射行、149 个未映射产品面；见 `docs/agents/e2e_scope_map.tsv`
+   表头），若一律 fail-closed，改一个 vitest 用例或 `web/README.md`
    都会让 `e2e-smoke` 常态变红 —— routine 的红会把真漏选的红一起淹掉。产品面
    （`web/src/**` 非测试、非文档）才代表「用户能看到的行为变了却没跑对应 spec」。
 

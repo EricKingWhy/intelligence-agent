@@ -15,7 +15,7 @@ describe('initConversation', () => {
   it('初始状态为空对话', () => {
     const s = initConversation('abc');
     expect(s).toEqual({
-      session_id: 'abc', turns: [], active_step_id: null, run_status: 'idle', run_cancelled: false,
+      session_id: 'abc', turns: [], turnIndexByStep: new Map(), active_step_id: null, run_status: 'idle', run_cancelled: false,
       compactions: [], reconcile_queue: [], pending_approvals: [], approval_decisions: [],
       // #1197 项 5A：压缩进行中 flag 的初值——投影的必填字段，形状断言跟着长。
       compaction_in_progress: false,

@@ -786,6 +786,19 @@ export interface PendingPlanApprovalRequest {
 export interface ConversationState {
   session_id: string;
   turns: Turn[];
+  /** #1732：`turns` 的 `step_id` → 下标侧索引（投影派生物，不是第二事实源；
+   *  与 `projectHistory` / 增量 `applyEvent` 重建结果一致）。共享 append-only
+   *  纪律（同 `seenSeqs` / `events`）：跨快照共享引用、绝不整体替换；已有条目
+   *  **绝不改写**（无例外）。`withTurnAt` 护栏把对本快照**越界或 step 失配**的旧
+   *  条目按「未登记」处理并在本快照建新轮，但**不写回**共享 Map（该条目对更长
+   *  派生链可能仍有效）；仅 `!has(step)` 时首写登记。正常登记**首写保留首个下标**
+   *  （重复 step_id 的退化输入对齐 `findIndex` 首匹配；末轮重复仍先命中
+   *  `withTurnAt` 既有尾部快路，不静默改语义）。新轮登记在投影分支成功后才写入
+   *  （抛错不登记，保 at-least-once 重投契约）。
+   *  `turns` 只追加、不删除、不重排（supersede 只改 `superseded` 标记，
+   *  `finalizeRun` 只换元素引用）⇒ 有效条目的下标永不变。只存投影层：**不进**
+   *  SessionEvent / 持久化 / JSONL。 */
+  turnIndexByStep: Map<number, number>;
   /** The turn currently receiving events, if streaming. */
   active_step_id: number | null;
   /** `paused`（`#312`）= 逻辑 run 在预算到顶处**非终态**收口，等客户端抬高绝对
