@@ -57,14 +57,17 @@ function applySupersedeShadow(state: ConversationState): void {
   const ranges = supersedeRanges(supersededSeqs, userSeqs, lastSeq);
   if (ranges.length === 0) return;
   // #1731 / ADR-0059：本函数仍是整体 reassign（票面前置判定不纳入拷贝点清零，非每事件
-  // 路径），但**确有 turn 被改写**时才 +1 turnsVersion（无真实变更不递增，同 D2 纪律）。
-  let changed = false;
+  // 路径），但**确有 turn 被改写**时才 reassign 并 +1 turnsVersion；无 turn 需要改写时
+  // 不重赋值（数组引用保持恒定，与「可变共享数组」契约一致，同 D2 纪律）。
+  const needsRewrite = state.turns.some(
+    (turn) => !turn.superseded && isShadowed(turn.user_message_seq, ranges),
+  );
+  if (!needsRewrite) return;
   state.turns = state.turns.map((turn) => {
     if (!isShadowed(turn.user_message_seq, ranges) || turn.superseded) return turn;
-    changed = true;
     return { ...turn, superseded: true };
   });
-  if (changed) state.turnsVersion += 1;
+  state.turnsVersion += 1;
 }
 
 /** 未投递输入的逐事件折叠（ADR-0030 §5.2：事件流是唯一事实）。
@@ -255,11 +258,13 @@ function cloneTurn(t: Turn): Turn {
   return turn;
 }
 
-/** Copy-on-write turn access: locate (or create) the turn a step belongs to,
- *  clone ONLY that turn, and hand the clone to `fn` for mutation.
+/** Copy-on-write on the target turn; shared mutable turns array (#1731 / ADR-0059):
+ * locate (or create) the turn a step belongs to, clone ONLY that turn, and hand the
+ * clone to `fn` for mutation (write back in place / append to the shared array).
  *
  * 未触及的 turn 保持引用稳定——这是渲染层 React.memo(TurnView) 的前提：
- * 流式期间每个 delta 只应重渲染活跃轮次，而不是整条会话。
+ * 流式期间每个 delta 只应重渲染活跃轮次，而不是整条会话。`turns` 数组本身跨 state
+ * 共享（引用恒定），消费端以 `turnsVersion` 为变更信号。
  *
  * 三段路径：尾快路（`last.step_id === step`）→ 侧索引命中（`turnIndexByStep`）→
  * 未登记（或索引条目对本快照失效）建新轮。索引契约与重复 step_id 口径见
@@ -316,7 +321,8 @@ function withTurnAt(state: ConversationState, step: number, fn: (turn: Turn) => 
 /** 把克隆后的 turn 原地写回共享可变 turns 数组（#1731 / ADR-0059）。
  *  数组引用跨 state 恒定、其它元素引用不变；**写入即 +1 turnsVersion**。
  *  withTurnAt 在 fn 成功后才调用本函数（抛错不污染共享数组）；
- *  projectMemoryRecalled / projectRunStarted / ARTIFACT_CREATED 直接调用。 */
+ *  projectMemoryRecalled / projectRunStarted 直接调用，ARTIFACT_CREATED /
+ *  ARTIFACT_EXTERNALIZED 经 attachArtifactToTool 调用。 */
 function replaceTurnAt(state: ConversationState, idx: number, turn: Turn): void {
   state.turns[idx] = turn;
   state.turnsVersion += 1;

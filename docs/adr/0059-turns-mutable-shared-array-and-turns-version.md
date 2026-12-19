@@ -2,6 +2,7 @@
 
 - **Status**: Proposed（待用户批准）
 - **Date**: 2026-12-19
+- **Amends**: ADR-0037 D2（`turns` 的「有自己的引用变化」结论由本 ADR 的 `turnsVersion` 取代；`eventsVersion` 仍不度量 turns）
 - **Related**: ADR-0037（`events` + `eventsVersion` 先例：D1/D2/D3/D5.5）；ADR-0016 §2（COW 纪律例外的来源）；#1540（调查终报 §5/§8 草稿 1）；#1731（本决策的实施票）；#1732（`turnIndexByStep` 侧索引共享契约）
 - **Scope**: 仅渲染层投影（`web/src/lib/projection.ts`、`web/src/types.ts` 与消费端 memo/effect 键）；不改 `Turn` 形状、不改事件词汇、不改持久化/JSONL。
 
@@ -46,15 +47,16 @@ ADR-0037 已把 `events` 改成 append-only 共享数组 + `eventsVersion`（初
 **确切语义（写死，后续不得扩大解释）**：
 
 - 初值 `0`——`initConversation` 与 `projectHistory` 产物都是 `0`；
-- 每次**真实改变 `turns` 内容**的写入 +1：
-  - `replaceTurnAt` 原地替换一次 → +1（`withTurnAt` 原地替换路径，以及直接调用它的 `projectMemoryRecalled` / `projectRunStarted` / `ARTIFACT_CREATED`）；
+- 每次**改写共享 `turns` 数组**的写入 +1（按「是否真的执行写入」判定，与 ADR-0037 D2 同纪律）：
+  - `replaceTurnAt` 原地替换一次 → +1（`withTurnAt` 原地替换路径，以及直接调用它的 `projectMemoryRecalled` / `projectRunStarted`，与经 `attachArtifactToTool` 的 `ARTIFACT_CREATED` / `ARTIFACT_EXTERNALIZED`）；
   - `withTurnAt` 新轮 `push` 一次 → +1；
-  - `applySupersedeShadow` 整体 reassign：**确有** turn 从非 superseded 变 superseded → +1；无真实变更不递增；
+  - `applySupersedeShadow` 整体 reassign：**确有** turn 从非 superseded 变 superseded → +1；无 turn 需要改写时**不重赋值、不递增**（数组引用保持恒定）；
   - `finalizeRun` 整体 reassign：**确有** turn 被 settle（`changed`）→ +1；无变化不递增；
-- **非真实变更不递增**：重复 seq 去重短路（`return state`）、不触及 turns 的事件（如 `run/started`、`session/resumed`）、quarantine 分支（只动 `events` / `unknown_events`，对应 `eventsVersion` +1 而 `turnsVersion` 不变）；
-- 它**只**度量 turns 的变更次数；**不是**通用脏标记；不度量 `events` / `tools` / `compactions`（`events` 归 `eventsVersion`）；不替代 `step_id` / `seq` / `turnIndexByStep`；
+- **不改写共享 `turns` 数组的路径不递增**：重复 seq 去重短路（`return state`）、不经 `withTurnAt` / `replaceTurnAt` 的事件（如 `session/resumed`、不带 `run_id`/`turn_index` 的 `run/started`）、quarantine 分支（只动 `events` / `unknown_events`，对应 `eventsVersion` +1 而 `turnsVersion` 不变）；
+- **回调内提前 return 仍计一次 +1**：`withTurnAt` 三条路径在 `fn(turn)` 返回后无条件写回/追加（`projectToolResult` / `projectToolOutputDelta` 的 `toolIdx === -1`、`projectToolCall` 去重分支、delegation 去重分支等回调 no-op 仍触发一次 `replaceTurnAt`/`push` ⇒ +1）。`turnsVersion` 是「turns 写入次数」的精确信号，不是「turn 内容是否逐字段变化」的深度比较——消费者只需在它变化时重算（多算一次无害，少算一次才是陈旧渲染）；
+- 它**只**度量 turns 的写入次数；**不是**通用脏标记；不度量 `events` / `tools` / `compactions`（`events` 归 `eventsVersion`）；不替代 `step_id` / `seq` / `turnIndexByStep`；
 - 纯渲染层投影实现细节：**不进** SessionEvent、**不进** JSONL、不参与 resume / replay / fork 的对账；
-- 与 `eventsVersion` 独立：同一个事件可能只递增其中一个（如 `run/started` 只 +eventsVersion，`memory/recalled` 只 +turnsVersion），也可能两者都递增或都不递增。
+- 与 `eventsVersion` 独立：每个合法非去重事件都 +1 `eventsVersion`（ADR-0037 D2），而 `turnsVersion` 只随 turns 写入 +1——例如 `memory/recalled` 同时 +eventsVersion 与 +turnsVersion（经 `replaceTurnAt`）；`session/resumed` 只 +eventsVersion；带 `run_id`/`turn_index` 的 `run/started` 也同时 +eventsVersion 与 +turnsVersion（经 `replaceTurnAt`）；两者也可能都不递增（去重短路 `return state`）。
 
 ### D3. 消费端契约：需要「turns 变更后重算」的 memo/effect 依赖 `turnsVersion`，不依赖 `turns` 引用
 
@@ -67,7 +69,7 @@ ADR-0037 已把 `events` 改成 append-only 共享数组 + `eventsVersion`（初
 这两处不是每事件路径，按 #1731 票面前置判定不纳入拷贝点清零：
 
 - 保持 `state.turns = ...` 整体 reassign 原实现，不改成原地写；
-- 它们**确有变更**时同样 +1 `turnsVersion`（消费者按版本号重算），无变化时不递增；
+- 它们**确有变更**时同样 +1 `turnsVersion`（消费者按版本号重算）；无变化时（`finalizeRun` 的 `changed === false`、`applySupersedeShadow` 无 turn 需要改写）**不重赋值、不递增**——数组引用保持恒定；
 - 边界：整体 reassign 后新 state 与旧快照的 `turns` 数组**分叉**——旧快照看不到这两类改写（与其他路径的写穿不同）。这是刻意保留的原语义，#1731 不扩大范围改动它们。
 
 ### D5. 与 #1732 `turnIndexByStep` 的组合语义
@@ -90,7 +92,7 @@ ADR-0037 已把 `events` 改成 append-only 共享数组 + `eventsVersion`（初
 ## Consequences
 
 - `ConversationState` 新增必填字段 `turnsVersion`；所有构造 `ConversationState` 字面量的地方（`initConversation`、测试夹具）需要带上它；
-- 消费端以 `turnsVersion` 为键的 memo/effect 在每次 turns 真实变更时重算，行为与旧「turns 引用变化」等价；未触及 turns 的事件不再让以 `turns` 为键的派生重算（比旧实现更省）；
+- 消费端以 `turnsVersion` 为键的 memo/effect 在每次 turns 写入时重算（含回调内 no-op 的一次 +1，属无害多算），行为与旧「turns 引用变化」等价；不经 `withTurnAt`/`replaceTurnAt` 的事件不再让以 `turns` 为键的派生重算（比旧实现更省）；
 - 旧快照的 `turns` 内容会被后续事件写穿（同 `events`），任何缓存旧 state 并期望其 turns 冻结的代码需要先拷贝（审计清单入 #1731 PR）；
 - `applySupersedeShadow` / `finalizeRun` 仍整体 reassign，与写穿路径存在边界差异（D4）；
 - `events` 与 `turns` 两套版本号独立：#1731 后 `eventsVersion` 的语义保持 ADR-0037 D2 不变，仅补充「turns 有独立 `turnsVersion`」。

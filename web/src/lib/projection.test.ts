@@ -1037,19 +1037,52 @@ describe('turnsVersion — turns 内容变更的精确信号（ADR-0059）', () 
     expect(next.turnsVersion).toBe(oldVersion + 1);
   });
 
-  it('applySupersedeShadow 仅在确有 turn 被置 superseded 时 +1；重复 supersede 不再递增', () => {
+  it('applySupersedeShadow 仅在确有 turn 被置 superseded 时 +1；重复 supersede 不重赋值、不递增', () => {
     let s = initConversation('v');
     s = applyEvent(s, ev({ type: EventType.USER_MESSAGE, seq: 1, run_id: 'r', step_id: 1, data: { content: 'q1', step: 1 } }));
     s = applyEvent(s, ev({ type: EventType.MODEL_COMPLETED, seq: 2, run_id: 'r', step_id: 1, data: { content: 'a1', step: 1 } }));
     s = applyEvent(s, ev({ type: EventType.USER_MESSAGE, seq: 3, run_id: 'r', step_id: 2, data: { content: 'q2', step: 2 } }));
     const before = s.turnsVersion;
+    const beforeArr = s.turns;
     s = applyEvent(s, ev({ type: EventType.MESSAGE_SUPERSEDED, seq: 4, run_id: 'r', data: { superseded_seq: 1 } }));
     expect(s.turns[0].superseded).toBe(true);
     expect(s.turnsVersion).toBe(before + 1);
-    // 同区间再次 supersede：无 turn 状态变化 ⇒ 不再递增（非恒 +1）
+    // 同区间再次 supersede：无 turn 需要改写 ⇒ 不重赋值（数组引用保持恒定）、不递增
     const after = applyEvent(s, ev({ type: EventType.MESSAGE_SUPERSEDED, seq: 5, run_id: 'r', data: { superseded_seq: 1 } }));
     expect(after.turns[0].superseded).toBe(true);
+    expect(after.turns).toBe(s.turns);
     expect(after.turnsVersion).toBe(s.turnsVersion);
+    // 区间非空但无 turn 被命中（turn 无 user_message_seq）：同样不重赋值、不递增
+    let t = applyEvent(initConversation('v'), ev({ type: EventType.MODEL_STARTED, seq: 1, run_id: 'r', step_id: 1, data: { step: 1 } }));
+    const tArr = t.turns;
+    const tVer = t.turnsVersion;
+    t = applyEvent(t, ev({ type: EventType.MESSAGE_SUPERSEDED, seq: 2, run_id: 'r', data: { superseded_seq: 1 } }));
+    expect(t.turns).toBe(tArr);
+    expect(t.turnsVersion).toBe(tVer);
+    expect(s.turns).not.toBe(beforeArr); // 首轮 supersede 仍整体 reassign（D4 边界）
+    expect(beforeArr[0].superseded).toBeUndefined(); // 旧快照数组不被写穿
+  });
+
+  it('withTurnAt 回调内提前 return（no-op）仍计一次 +1（turns 写入次数信号，非深度比较）', () => {
+    let s = applyEvent(initConversation('v'), ev({ type: EventType.MODEL_STARTED, seq: 1, run_id: 'r', step_id: 1, data: { step: 1 } }));
+    const before = s.turnsVersion;
+    const beforeTurn = s.turns[0];
+    // TOOL_RESULT 找不到宿主 tool_call ⇒ 回调 `if (toolIdx === -1) return;`，但 withTurnAt
+    // 仍克隆并原地 replaceTurnAt（turns 写入一次 ⇒ +1）。
+    s = applyEvent(s, ev({ type: EventType.TOOL_RESULT, seq: 2, run_id: 'r', step_id: 1, data: { tool_call_id: 'missing', content: '{}' } }));
+    expect(s.turnsVersion).toBe(before + 1);
+    expect(s.turns[0]).not.toBe(beforeTurn);
+  });
+
+  it('带 run_id / turn_index 的 run/started 经 replaceTurnAt +1；不带则只 +eventsVersion', () => {
+    let s = applyEvent(initConversation('v'), ev({ type: EventType.USER_MESSAGE, seq: 1, run_id: 'r', step_id: 1, data: { content: 'q', step: 1 } }));
+    const before = s.turnsVersion;
+    const bare = applyEvent(s, ev({ type: EventType.RUN_STARTED, seq: 2, data: {} }));
+    expect(bare.turnsVersion).toBe(before); // 无 run_id/turn_index：不回填、不写 turns
+    expect(bare.eventsVersion).toBe(s.eventsVersion + 1);
+    const withRun = applyEvent(s, ev({ type: EventType.RUN_STARTED, seq: 3, run_id: 'r', data: { turn_index: 1 } }));
+    expect(withRun.turnsVersion).toBe(before + 1); // 回填 turn_index/run_id 走 replaceTurnAt
+    expect(withRun.eventsVersion).toBe(s.eventsVersion + 1);
   });
 
   it('finalizeRun 确有 turn 被 settle 时 +1（整体 reassign 边界：旧快照数组不再写穿）', () => {
@@ -1562,12 +1595,16 @@ describe('applyEvent — 引用稳定性（流式渲染 memo 契约）', () => {
 
   it('不触及 turn 的事件（run/started）保持全部 turn 引用与 turns 数组引用', () => {
     const prev = twoDoneTurns();
+    // #1731：共享可变 turns 数组下，事件后 prev.turns[i] 可能已被写穿——必须在事件前
+    // 捕获旧元素引用，事件后再对比（不能两边读同一数组的同一下标）。
+    const prevT0 = prev.turns[0];
+    const prevT1 = prev.turns[1];
     const next = applyEvent(prev, ev({ type: EventType.RUN_STARTED }));
-    // #1731：turns 数组引用跨 state 恒定已是常态，不再作为「turns 未变」的信号；
+    // turns 数组引用跨 state 恒定已是常态，不再作为「turns 未变」的信号；
     // 「未触及」改由元素引用 + turnsVersion 不变共同钉住。
     expect(next.turns).toBe(prev.turns);
-    expect(next.turns[0]).toBe(prev.turns[0]);
-    expect(next.turns[1]).toBe(prev.turns[1]);
+    expect(next.turns[0]).toBe(prevT0);
+    expect(next.turns[1]).toBe(prevT1);
     expect(next.turnsVersion).toBe(prev.turnsVersion);
     expect(next.run_status).toBe('running');
   });

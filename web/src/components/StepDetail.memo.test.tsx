@@ -303,21 +303,31 @@ describe('F2 — AC6 键盘导航（列表变化后目标更新 / 回调指向�
 // ── #1731 陈旧渲染回归（turns 可变共享数组 + turnsVersion 键）──
 
 describe('#1731 — 陈旧渲染回归（turnsVersion 键）', () => {
-  it('原地补齐首轮 user_message（turns 引用不变）后头部标题必须更新', () => {
-    // 起点：MODEL_STARTED 建了 step 1 的空轮（user_message=''）→ runTitle 为空 → 显示回退文案。
-    const first = fold(initConversation('f2'), [
+  /** 起点：MODEL_STARTED 建了 step 1 的空轮（user_message=''）→ runTitle 为空 → 显示回退文案。 */
+  const firstTurn = (): ConversationState =>
+    fold(initConversation('f2'), [
       { type: EventType.RUN_STARTED, data: { agent_profile: 'main' }, seq: 1, run_id: 'r1', session_id: 'f2' },
       { type: EventType.MODEL_STARTED, data: { step: 1 }, seq: 2, run_id: 'r1', step_id: 1, session_id: 'f2' },
     ]);
+  /** 同一轮原地补齐 user_message（replaceTurnAt 原地替换元素；turns 数组引用不变）。 */
+  const withUserMessage = (first: ConversationState): ConversationState =>
+    fold(first, [
+      { type: EventType.USER_MESSAGE, data: { content: '真实标题', step: 1 }, seq: 3, run_id: 'r1', step_id: 1, session_id: 'f2' },
+    ]);
+
+  it('契约：原地补齐 user_message 时 turns 数组引用不变且 turnsVersion +1', () => {
+    const first = firstTurn();
+    const second = withUserMessage(first);
+    expect(second.turns).toBe(first.turns);
+    expect(second.turnsVersion).toBe(first.turnsVersion + 1);
+  });
+
+  it('陈旧渲染：原地补齐 user_message（turns 引用不变）后头部标题必须更新', () => {
+    const first = firstTurn();
     render(<InspectorHost conversation={first} tick={0} />);
     expect(container!.querySelector('.ih-title-text')?.textContent).toBe('运行详情');
 
-    // 同一轮原地补齐 user_message（replaceTurnAt 原地替换元素；turns 数组引用不变）。
-    const second = fold(first, [
-      { type: EventType.USER_MESSAGE, data: { content: '真实标题', step: 1 }, seq: 3, run_id: 'r1', step_id: 1, session_id: 'f2' },
-    ]);
-    expect(second.turns).toBe(first.turns);
-    expect(second.turnsVersion).toBe(first.turnsVersion + 1);
+    const second = withUserMessage(first);
     render(<InspectorHost conversation={second} tick={1} />);
     // 旧实现若只以 conversation?.turns 引用为 useMemo 键：数组引用恒定 ⇒ runTitle 不重算 ⇒ 仍是回退文案。
     expect(container!.querySelector('.ih-title-text')?.textContent).toBe('真实标题');

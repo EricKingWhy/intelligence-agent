@@ -795,7 +795,7 @@ export interface ConversationState {
    *  需要「turns 变更后重算」的消费端依赖 `turnsVersion`（见下）。
    *  例外边界：`applySupersedeShadow` 与 `finalizeRun` 仍整体 reassign 新数组（非每事件
    *  路径，本票不纳入拷贝点清零）——这两条路径后新 state 与旧快照的 turns 数组分叉
-   *  （旧快照看不到这两类改写），但同样 +1 `turnsVersion`。 */
+   *  （旧快照看不到这两类改写），但同样 +1 `turnsVersion`；无变化时不重赋值、不递增。 */
   turns: Turn[];
   /** `turns` 数组**内容变更次数**——「turns 又改了」的精确信号（#1731 / ADR-0059，
    *  体例照 ADR-0037 D2 `eventsVersion`）。
@@ -806,13 +806,18 @@ export interface ConversationState {
    *  `turns.length` **不是**替代品：原地替换（delta、工具结果、artifact 附着等）不改
    *  长度；长度不变而内容变——用长度当版本号是用巧合代替契约。
    *
-   *  语义边界（不得扩大解释）：初值 `0`；**每一次真实改变 turns 内容的写入 +1**：
+   *  语义边界（不得扩大解释）：初值 `0`；**每一次改写共享 turns 数组的写入 +1**：
    *  `replaceTurnAt` 原地替换一次 +1；`withTurnAt` 新轮 `push` 一次 +1；
    *  `applySupersedeShadow` 确有 turn 从非 superseded 变 superseded 时整体 reassign +1
-   *  （无真实变更不递增）；`finalizeRun` 确有 turn 被 settle 时整体 reassign +1
-   *  （无变化不递增）。去重短路（`return state`）与不触及 turns 的事件不递增；
-   *  quarantine 分支只动 events/unknown_events，不递增 `turnsVersion`。
-   *  它**只**度量 turns 的变更次数——**不是**通用脏标记，不度量 events/tools/compactions
+   *  （无 turn 需要改写时不重赋值、不递增）；`finalizeRun` 确有 turn 被 settle 时整体
+   *  reassign +1（无变化不递增）。不改写共享数组的路径不递增：去重短路（`return state`）、
+   *  不经 `withTurnAt`/`replaceTurnAt` 的事件（如 `session/resumed`、不带 `run_id`/`turn_index`
+   *  的 `run/started`）、quarantine 分支（只动 events/unknown_events）。
+   *  **回调内提前 return 仍计一次 +1**：`withTurnAt` 在 `fn(turn)` 返回后无条件写回/追加
+   *  （`projectToolResult`/`projectToolOutputDelta` 的 `toolIdx === -1`、`projectToolCall`
+   *  去重、delegation 去重等 no-op 回调仍 +1）——它是 turns 写入次数信号，不是逐字段深度
+   *  比较；多算一次无害，少算一次才是陈旧渲染。
+   *  它**只**度量 turns 的写入次数——**不是**通用脏标记，不度量 events/tools/compactions
    *  （各归其字段或 eventsVersion），不替代 `step_id` / `seq` / `turnIndexByStep`。
    *  纯渲染层投影实现细节：**不进** SessionEvent、**不进** JSONL、不参与 resume / replay /
    *  fork 的任何对账。 */
