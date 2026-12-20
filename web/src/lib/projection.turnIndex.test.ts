@@ -258,9 +258,13 @@ describe('#1732 withTurnAt side-index', () => {
 
   it('护栏：旧快照共享已增长 Map，引用新轮 step 的 delta 不抛且建本快照新轮', () => {
     // s 停在 1 轮（step 1）；派生链 g 继续长到 4 轮（step 1..4），共享 Map 已有 4→3。
+    // #1731：turns 改为可变共享数组后，单靠追加会让 s.turns 与 g.turns 是同一个数组
+    //（s 看到 4 轮，无「本快照越界」可测）；这里先让 g 从一次 `RUN_COMPLETED` 派生——
+    // finalizeRun 整体 reassign turns 数组（票面排除的路径，数组在此分叉），而索引 Map
+    // 仍共享——于是 s 保持自己的 1 轮数组 + 共享已增长 Map，正是本护栏要钉的组合。
     let s = initConversation('s');
     s = applyEvent(s, userMsg(1, 1));
-    let g = s;
+    let g = applyEvent(s, ev({ type: EventType.RUN_COMPLETED, seq: 2, data: {} }));
     g = applyEvent(g, userMsg(2, 3));
     g = applyEvent(g, userMsg(3, 5));
     g = applyEvent(g, userMsg(4, 7));
@@ -288,9 +292,10 @@ describe('#1732 withTurnAt side-index', () => {
 
   it('护栏：旧快照不写回共享 Map，长链后续非尾回指 step 4 仍原地更新不造重复轮', () => {
     // s 停在 1 轮（step 1）；派生链 g 长到 4 轮（step 1..4），共享 Map 有 4→3。
+    // #1731：同上一例——用一次 `RUN_COMPLETED` 让 turns 数组在 g 处分叉、Map 仍共享。
     let s = initConversation('s');
     s = applyEvent(s, userMsg(1, 1));
-    let g = s;
+    let g = applyEvent(s, ev({ type: EventType.RUN_COMPLETED, seq: 2, data: {} }));
     g = applyEvent(g, userMsg(2, 3));
     g = applyEvent(g, userMsg(3, 5));
     g = applyEvent(g, userMsg(4, 7));
@@ -326,6 +331,46 @@ describe('#1732 withTurnAt side-index', () => {
     expect(next.turns[1]).toBe(prevT2);
     // 失配条目同样不写回（append-only 无例外）：Map 保持原值 0。
     expect(next.turnIndexByStep.get(2)).toBe(0);
+  });
+
+  it('#1731 组合语义：共享已增长 Map + 共享可变 turns 数组 ⇒ 旧快照的 turns 写穿（看到新轮与尾部原地更新）', () => {
+    let s = initConversation('s');
+    s = applyEvent(s, userMsg(1, 1));
+    let g = s;
+    g = applyEvent(g, userMsg(2, 3));
+    g = applyEvent(g, userMsg(3, 5));
+    g = applyEvent(g, userMsg(4, 7));
+    // 两侧同一数组、同一 Map：旧快照 s 看到 4 轮与已登记索引（写穿，ADR-0059）。
+    expect(s.turns).toBe(g.turns);
+    expect(s.turns).toHaveLength(4);
+    expect(s.turnIndexByStep.get(4)).toBe(3);
+    // 旧快照上引用尾轮 step 4：尾快路命中写穿数组里的该元素（不新增轮、不改 Map）。
+    const prevT4 = s.turns[3];
+    const next = applyEvent(s, delta(4, 'Z'));
+    expect(next.turns).toBe(g.turns);
+    expect(next.turns).toHaveLength(4);
+    expect(next.turns[3].step_id).toBe(4);
+    expect(next.turns[3].model.text).toBe('Z');
+    expect(next.turns[3]).not.toBe(prevT4);
+    expect(next.turnIndexByStep.get(4)).toBe(3);
+    // 版本号按快照链递增（旧快照 s 的版本号不写穿）：next 只比 s 的旧读数多 1。
+    expect(next.turnsVersion).toBe(s.turnsVersion + 1);
+  });
+
+  it('#1731 组合语义：非尾回指经共享 Map 命中并原地替换共享 turns 数组中的元素', () => {
+    let s = initConversation('s');
+    s = applyEvent(s, userMsg(1, 1));
+    let g = s;
+    g = applyEvent(g, userMsg(2, 3));
+    g = applyEvent(g, userMsg(3, 5));
+    const prevT1 = g.turns[0];
+    const next = applyEvent(s, delta(1, 'W'));
+    expect(next.turns).toBe(g.turns);
+    expect(next.turns).toHaveLength(3);
+    expect(next.turns[0].step_id).toBe(1);
+    expect(next.turns[0].model.text).toBe('W');
+    expect(next.turns[0]).not.toBe(prevT1);
+    expect(next.turnIndexByStep.get(1)).toBe(0);
   });
 
   it('真实登记路径（不手写 Map）：缺条目的 step 经 applyEvent 建新轮即登记，之后非尾回指命中索引不再造轮', () => {

@@ -178,6 +178,28 @@ def test_projection_and_types_map_to_the_18_frame_injecting_specs() -> None:
         assert not ((FRAMELESS_4 - RESIDENT_14) & names)
 
 
+def test_conversation_and_stepdetail_map_to_the_19_turn_version_specs() -> None:
+    """#1731 补 `web/src/components/Conversation.tsx|web/src/components/StepDetail.tsx` 行。
+
+    两文件各以 `turnsVersion` 为依赖键（Conversation 6 处 / StepDetail 3 处）：选测集 =
+    常驻 14 支 ∪ 真注入事件帧的 5 支 = 19 支 = `projection.ts|types.ts` 行的 18 支 ∪ 常驻
+    `u-project-task`（多出的正是 `u-project-task`，因它属常驻 14 恒在集内；两行共有
+    `memory-management`/`i-keyboard`/`composer-session-target`/`recovery-w13`/`z-artifact-content`）。
+    钉死**集合相等**与选测数 **19**；全表去重后仍 22。
+    """
+    expected = RESIDENT_14 | {
+        "memory-management.spec.ts", "i-keyboard.spec.ts", "composer-session-target.spec.ts",
+        "recovery-w13.spec.ts", "z-artifact-content.spec.ts",
+    }
+    for path in ("web/src/components/Conversation.tsx", "web/src/components/StepDetail.tsx"):
+        payload = _json(path)
+        assert payload["unmapped_product"] == [], path
+        names = {Path(s).name for s in payload["selected"]}
+        assert names == expected, (path, names ^ expected)
+    # 全表去重数不因新增两行扩大（两行只引表内既有 spec）。
+    assert len(_json("web/e2e/kanban.spec.ts")["selected"]) == 22
+
+
 def test_duplicate_specs_are_deduped_and_resident_never_dropped() -> None:
     """多个改动命中同一支 spec、且命中常驻集时，集合去重且常驻不丢。
 

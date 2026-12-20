@@ -123,7 +123,7 @@ describe('bench: 10k 逻辑节点（#102，PRD §15.3）', () => {
     expectAbsoluteBudget('projectHistory 15k nodes ms', ms, 400, 'ms', { budgetNote: 'ms < 400ms' });
   });
 
-  it('applyEvent 尾部追加 @15k 节点 < 10µs/事件（热路径后实测 ≈5µs；剩余为 turns 数组 COW 拷贝的 O(turns) 结构性下界——O(N²) 回潮由比例探测器守）', () => {
+  it('applyEvent 尾部追加 @15k 节点 < 10µs/事件（热路径后实测 ≈5µs；#1731 后 turns 可变共享数组、无每事件 COW 拷贝——O(N²) 回潮由比例探测器守）', () => {
     const events = buildFixture(5000);
     const s = projectHistory('b', events);
     const t0 = performance.now();
