@@ -145,10 +145,10 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
 > 探针 `1500-probe.log` + `1500-probe.spec.ts`（Probe A/B 各 6 次）、
 > 截图 `probe-smem-z.png`。正文提到的路径都指这个目录。
 
-### 7.1 `web/e2e/design-tokens.spec.ts:127`（焦点环宽度量到 3px）
+### 7.1 `web/e2e/design-tokens.spec.ts:68`（焦点环宽度量到 3px）
 
 - **F1 名称 / 签名 / 触发命令 / 树**
-  - 名称：`design-tokens.spec.ts` → `#1364 截图：会话列表 + 顶栏（dark/light）` 的焦点环断言（`:127`）。
+  - 名称：`design-tokens.spec.ts` → `#1364 截图：accent 链接 + focus ring（dark/light）`（`:68`）的焦点环断言（修复前 `:127`，修复后 `:134`）。
   - 签名：`expect(ring.width).toBe('2px')` 实得 `"3px"`，同一次失败里 `outline-color` 与
     `--focus-ring` 都正确（`[dark] focus ring = 3px solid rgb(154, 139, 255)`）；**非确定性**。
   - 触发命令（`web/`）：`node node_modules/@playwright/test/cli.js test design-tokens.spec.ts --workers=2`
@@ -180,9 +180,22 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
   `tests/tooling/test_e2e_scope.py`。与 `web/e2e/design-tokens.spec.ts` 及
   `web/src/index.css` **交集为空**。其后的收据提交只加 `docs/gate/*.json`，不改变零交集结论。
 - **F4 基线对照**：**同签名红**（旧树 3/3、当前树 2/7）⇒ 这是**既有红**，不是本分支引入。
-- **F5 处置（待协调员）**：未开票（执行器无开票授权）；该 spec 未进 PR 车道，故不阻塞任何 PR。
+- **F5 处置（历史记录，已由 #1740 关闭）**：开票时未开票（执行器无开票授权）；该 spec 未进 PR 车道，故不阻塞任何 PR。
   建议：修 spec 的采样时机（等 `transitionend` / `expect.poll` 到 2px），**不要**改断言值、
   也不要动 `prefers-reduced-motion` 块（那是无障碍必需项）。
+- **2026-12-21 关闭（#1740）**
+  - **修法**：`web/e2e/design-tokens.spec.ts` 在焦点环 `getComputedStyle` 采样前加
+    `expect.poll(() => target.evaluate(el => getComputedStyle(el).outlineWidth)).toBe('2px')`
+    （dark/light 同循环覆盖）；原 `ring.line` / `ring.width` / `tokenRing` / `ring.color` 四断言
+    全部保留、未放宽，未动 `prefers-reduced-motion` 块与产品 CSS，未加 retries。
+  - **读数**：两视口（chromium-1280 + chromium-1920、`--workers=2`）连续 **6 轮全绿**
+    （每轮 6 passed，6/6 轮 RC=0；树 `bd58b637a` / tree `943bf0658`）；
+    日志 `~/workspace/ticket-1740/e2e-tip-6rounds.log`。
+  - **确定性变异红证**：产品 `:focus-visible` outline 临时改 `3px`（1 项变异）后，poll 版
+    两视口该用例均红（2 failed / 4 passed），红断言为 poll 的
+    `dark 焦点环宽度应收敛到 2px`（`Expected: "2px" / Received: "3px"`，tip `:119`），
+    其余用例与断言保持；日志 `~/workspace/ticket-1740/mutation-3px.log`，变异已还原。
+  - 证据汇总：`~/workspace/ticket-1740/evidence-runs.md`、`~/workspace/ticket-1740/executor-report-phase1.md`。
 
 ### 7.2 `web/e2e/s-memories.spec.ts:309`（关掉命令面板后 `.palette-input` 仍在）
 
