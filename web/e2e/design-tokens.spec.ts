@@ -110,6 +110,13 @@ test('#1364 截图：accent 链接 + focus ring（dark/light）', async ({ page 
     await expect(target).toBeFocused();
     // 焦点环的真断言（门禁 3）：computed `outline-color` 必须等于 `--focus-ring` 的解析值，
     // 且该解析值逐主题钉死（暗 #9a8bff / 亮 #533afd）——否则「环消失」或「环换色」都能全绿。
+    // reduced-motion 下 outline-* 走 0.01ms 过渡（`transition-property: all`），首帧会读到
+    // 过渡起点 3px（#1740 / flake-ledger §7.1）：先用 web-first 的 expect.poll 等收敛到 2px。
+    await expect
+      .poll(() => target.evaluate((el) => getComputedStyle(el).outlineWidth), {
+        message: `${theme} 焦点环宽度应收敛到 2px`,
+      })
+      .toBe('2px');
     const ring = await target.evaluate((el) => {
       const style = getComputedStyle(el);
       return { color: style.outlineColor, width: style.outlineWidth, line: style.outlineStyle };
