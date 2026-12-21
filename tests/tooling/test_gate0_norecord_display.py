@@ -40,7 +40,10 @@ gate0 = _load_gate0()
 
 
 def _env() -> dict:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # CI 一并剥离：GitHub Actions 恒设 CI=true，而 main() 的 record_here 看 CI；
+    # 否则本文件在 CI 上会走局部/不落盘路径（#1744 两轴审查 Spec P3-1）。
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_") and k != "CI"}
     env.update({
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_SYSTEM": os.devnull,
@@ -103,8 +106,7 @@ def _stub_lanes(names: tuple[str, ...]):
             for n in names]
 
 
-def _patch_main(monkeypatch, repo: _Repo, base: str, *, outcomes: dict[str, tuple[int, str]],
-                clean_worktree: bool = True) -> None:
+def _patch_main(monkeypatch, repo: _Repo, base: str, *, outcomes: dict[str, tuple[int, str]]) -> None:
     """把 main() 的 I/O 面收束到 tmp 仓库：车道桩 + 真 git（tmp 仓库）+ 真 receipt_present_check。"""
     def fake_git(*args):
         return subprocess.run(["git", *args], cwd=repo.root, env=_env(),
@@ -122,10 +124,9 @@ def _patch_main(monkeypatch, repo: _Repo, base: str, *, outcomes: dict[str, tupl
     monkeypatch.setattr(gate0, "surface_report", lambda since: "改动面：0 文件（工作树（未提交））")
     monkeypatch.setattr(gate0, "_utf8_stdio", lambda: None)
     monkeypatch.setattr(gate0, "receipt_bootstrap_sha", lambda repo_root=None: base)
-    if clean_worktree:
-        monkeypatch.setattr(gate0, "worktree_divergence", lambda: {
-            "tracked": [], "hidden": [], "untracked": [], "risky": [],
-        })
+    monkeypatch.setattr(gate0, "worktree_divergence", lambda: {
+        "tracked": [], "hidden": [], "untracked": [], "risky": [],
+    })
 
 
 def _coverage_output(base: str) -> str:
@@ -133,7 +134,7 @@ def _coverage_output(base: str) -> str:
 
 
 def _run_main(monkeypatch, argv: list[str], times: list[float]):
-    """固定墙钟（footer 墙钟读数稳定），返回 (rc, stdout)。"""
+    """固定墙钟（footer 墙钟读数稳定）；返回 rc（stdout 由 capsys 读取）。"""
     it = iter(times)
     monkeypatch.setattr(gate0.time, "time", lambda: next(it))
     with _clean_env():
@@ -155,7 +156,7 @@ def _footer_lines(out: str) -> list[str]:
 
 
 def test_norecord_fold_prints_correction_line_after_progress_rows(tmp_path, monkeypatch, capsys):
-    repo, base, _head = _missing_receipt_branch(tmp_path)
+    repo, base, _ = _missing_receipt_branch(tmp_path)
     _patch_main(monkeypatch, repo, base, outcomes={})
     rc = _run_main(monkeypatch, ["--no-record"], [100.0, 101.0])
     out = capsys.readouterr().out
@@ -206,7 +207,7 @@ def test_bare_full_run_self_cover_attested_no_correction_line(tmp_path, monkeypa
 
 
 def test_guards_real_red_is_not_masked_or_double_counted(tmp_path, monkeypatch, capsys):
-    repo, base, _head = _missing_receipt_branch(tmp_path)
+    repo, base, _ = _missing_receipt_branch(tmp_path)
     _patch_main(monkeypatch, repo, base, outcomes={"guards": (1, "assert real red\n")})
 
     def _must_not_run(**_kwargs):
@@ -228,7 +229,7 @@ def test_guards_real_red_is_not_masked_or_double_counted(tmp_path, monkeypatch, 
 
 
 def test_guards_real_red_fold_is_not_duplicated(tmp_path, monkeypatch):
-    repo, base, _head = _missing_receipt_branch(tmp_path)
+    repo, base, _ = _missing_receipt_branch(tmp_path)
     _patch_main(monkeypatch, repo, base, outcomes={})
     names = gate0.GATE0_LANE_IDS
     results = [(gate0.Lane(n, "", [], str(repo.root)), 1 if n == "guards" else 0, 0.1,
@@ -247,7 +248,7 @@ def test_guards_real_red_fold_is_not_duplicated(tmp_path, monkeypatch):
 def test_norecord_footer_and_rc_unchanged_only_correction_line_added(
     tmp_path, monkeypatch, capsys,
 ):
-    repo, base, _head = _missing_receipt_branch(tmp_path)
+    repo, base, _ = _missing_receipt_branch(tmp_path)
     _patch_main(monkeypatch, repo, base, outcomes={})
     original = gate0._apply_receipt_check
 
@@ -316,3 +317,27 @@ def test_bare_receipt_json_unchanged_except_time_fields(
     assert [(l["name"], l["status"], l["rc"]) for l in post["lanes"]] == [
         (l["name"], l["status"], l["rc"]) for l in pre["lanes"]
     ]
+
+
+# ── 折叠原因解析（_receipt_fold_cause 各分支直接钉住）──
+
+
+def test_receipt_fold_cause_branches():
+    header = ("receipt-present（#1338 改动 3 / #1553 形状④）：base=9353e1d2112f "
+              "bootstrap=d97b00f26a43 范围 3 笔 / 被查 3 笔 / 违规 {n} 笔")
+
+    def cause(detail: str, status: str = "violations") -> str:
+        check = gate0.ReceiptCheckResult(False, detail, False, status)
+        return gate0._receipt_fold_cause(check)
+
+    assert cause(header.format(n=2) + "\nmissing receipt for aaa x\nmissing receipt for bbb y") == (
+        "2 笔 missing receipt"
+    )
+    assert cause(header.format(n=3) + "\nmissing receipt for aaa x\n"
+                  "stale ledger fingerprint for bbb y\n"
+                  "receipt changed after first landing for ccc z") == (
+        "3 笔违规（其中 missing receipt 1 笔）"
+    )
+    assert cause(header.format(n=2) + "\nstale ledger fingerprint for bbb y\n"
+                  "receipt changed after first landing for ccc z") == "2 笔违规"
+    assert cause("cannot list commits: boom", "error") == "收据检查未通过"
