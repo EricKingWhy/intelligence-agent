@@ -2561,3 +2561,394 @@ def test_donor_depth_cap_fails_closed_instead_of_raising_recursion_error(tmp_pat
         check = _bootstrapping_check(repo, base)
         assert check.ok is False, check.detail
         assert check.status == "violations", check.detail
+
+
+# ── #1742 扩面：交付线（第一父链）sync adoption 与同口径跳过步 ──
+
+
+def _branch_with_a_delivery_sync_merge_adopting_main_bytes(
+    tmp_path,
+) -> tuple[Repo, str, str, str, str, str, str]:
+    """合法形状：分支落 c1 收据（A）→ 台账行 → 无收据 code 2；main 重跑把同一收据改写成 B；
+    分支在交付线（第一父链）`git merge --no-ff --no-commit -X theirs origin/main` 逐字收下 B；
+    再进无收据 code 4。机械三件：第一父 DMR 命中是 merge、blob ∈ main 第一父线出版集合、
+    donor 成立（第二父持同一 blob）。"""
+    repo = Repo(tmp_path / "r")
+    base = _base_with_origin(repo)
+    repo.git("checkout", "-q", "-b", "branch")
+    c1 = repo.commit({"src/a.py": "a = 1\n"}, "code 1")
+    receipt = f"docs/gate/{c1}.json"
+    original = next(iter(repo.receipt(c1).values()))
+    repo.commit({receipt: original}, "docs(gate): land the receipt on branch")
+    repo.commit(_LEDGER_ROW, "docs(ledger): append a review-ledger row")
+    repo.commit({"src/b.py": "b = 2\n"}, "code 2 without a receipt")
+    repo.git("checkout", "-q", "main")
+    rewritten = json.loads(original)
+    rewritten["wall_seconds"] = 61.0
+    rewritten_body = json.dumps(rewritten)
+    repo.commit({receipt: rewritten_body},
+                "docs(gate): origin/main re-ran gate0 on the same tree")
+    repo.commit({"src/m.py": "m = 1\n"}, "main: unrelated code")
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
+    repo.git("checkout", "-q", "branch")
+    repo.git("merge", "--no-ff", "--no-commit", "-X", "theirs", "origin/main")
+    sync = repo.commit({receipt: rewritten_body},
+                       "branch: sync merge adopting main's rewritten bytes verbatim")
+    repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
+    return repo, base, c1, receipt, original, rewritten_body, sync
+
+
+def test_second_receipt_bootstrap_survives_a_delivery_sync_merge_adopting_main_bytes(
+    tmp_path,
+):
+    """#1742 AC1（先红后绿）：交付线 sync merge 逐字收下 main 改写过的收据字节 ⇒ `attested`。
+
+    修复前：路径项（第一父命中是 merge、无跳过步）与内容项（首次落地 A != HEAD B）同时判红
+    ⇒ `violations` / 真折叠 guards 红（死锁）；停线证据 `logs/stopline_baseline.log`。
+    修复后：路径项与内容项共用同一口径双条件（main 第一父线出版集合 + donor 身份）⇒ 两项
+    皆翻绿、真折叠 guards 车道不红。
+    """
+    repo, base, c1, receipt, _original, _body, sync = (
+        _branch_with_a_delivery_sync_merge_adopting_main_bytes(tmp_path)
+    )
+    head = repo.git("rev-parse", "HEAD")
+    with _clean_env():
+        mb = gate0._git_at(str(repo.root), "merge-base", "origin/main", "HEAD").stdout.strip()
+        hits = gate0._git_at(str(repo.root), "log", "--first-parent", "--no-renames",
+                             "--diff-filter=DMR", "--format=%H", f"{mb}..{head}",
+                             "--", receipt).stdout.split()
+        assert hits == [sync], "fixture must hit the delivery sync merge on the first-parent line"
+        parents = gate0._git_at(str(repo.root), "rev-list", "--parents", "-n", "1",
+                                sync).stdout.split()[1:]
+        assert len(parents) >= 2, "the delivery hit must be a merge"
+        blob = gate0._git_at(str(repo.root), "rev-parse", f"{sync}:{receipt}").stdout.strip()
+        second = gate0._git_at(str(repo.root), "rev-parse",
+                               f"{parents[1]}:{receipt}").stdout.strip()
+        assert blob == second, "donor: the merge's second parent must hold the same blob"
+        # 两项（路径项 + 内容项）皆翻绿；#1742 修复前两者皆 False/True 红。
+        assert gate0._receipt_path_was_touched(str(repo.root), mb, head, c1) is False
+        assert gate0._receipt_matches_first_landing(str(repo.root), c1, include_merges=True)
+        candidates, _current = gate0._receipt_main_published(str(repo.root), receipt)
+        assert blob in candidates, "the adopted blob must be in main's first-parent publication set"
+
+    check = _bootstrapping_check(repo, base)
+    assert check.warn_only is False, check.detail
+    assert "stale ledger fingerprint" in check.detail, check.detail
+    assert check.ok is True, check.detail
+    assert check.status == "attested", check.detail
+
+    with mock.patch.object(gate0, "REPO_ROOT", str(repo.root)), \
+            mock.patch.object(gate0, "receipt_bootstrap_sha", lambda repo_root=None: base), \
+            _clean_env():
+        results = _full_lane_results(repo, base)
+        gate0._apply_receipt_check(results, will_record_receipt=True)
+    assert [lane.name for lane, rc, _s, _o in results if rc != 0] == [], (
+        "attested 下真折叠 guards 不得红"
+    )
+
+
+def test_second_receipt_bootstrap_survives_a_delivery_sync_merge_whose_first_landing_is_main_bytes(
+    tmp_path,
+):
+    """#1742 AC1 变体（B）：分支此前无收据；main 先出版 A 再改写 B；交付线首次 sync 收 B ⇒
+    内容项（第一父落地 blob = B = HEAD）与路径项（B 是 main adoption）皆成立 ⇒ `attested`。"""
+    repo = Repo(tmp_path / "r")
+    base = _base_with_origin(repo)
+    repo.git("checkout", "-q", "-b", "branch")
+    c1 = repo.commit({"src/a.py": "a = 1\n"}, "code 1")
+    receipt = f"docs/gate/{c1}.json"
+    first = next(iter(repo.receipt(c1).values()))
+    rewritten = json.loads(first)
+    rewritten["wall_seconds"] = 61.0
+    rewritten_body = json.dumps(rewritten)
+    repo.commit(_LEDGER_ROW, "docs(ledger): append a review-ledger row")
+    repo.commit({"src/b.py": "b = 2\n"}, "code 2 without a receipt")
+    repo.git("checkout", "-q", "main")
+    repo.commit({receipt: first}, "main: publish receipt bytes A")
+    repo.commit({receipt: rewritten_body}, "main: rewrite the receipt bytes B")
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
+    repo.git("checkout", "-q", "branch")
+    repo.git("merge", "--no-ff", "--no-commit", "-X", "theirs", "origin/main")
+    repo.commit({receipt: rewritten_body}, "branch: sync merge adopts main's bytes B")
+    repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
+
+    with _clean_env():
+        assert gate0._receipt_matches_first_landing(str(repo.root), c1, include_merges=True)
+        assert gate0._receipt_path_was_touched(
+            str(repo.root), base, repo.git("rev-parse", "HEAD"), c1,
+        ) is False
+    check = _bootstrapping_check(repo, base)
+    assert check.warn_only is False, check.detail
+    assert check.ok is True, check.detail
+    assert check.status == "attested", check.detail
+
+
+def test_second_receipt_bootstrap_stays_red_when_a_delivery_plain_commit_writes_replaced_main_bad_bytes(
+    tmp_path,
+):
+    """#1742 AC2 ①（内容项/路径项洗白格）：交付线普通提交（single-parent、父不持该 blob、
+    无 donor）自己写出 main 曾出版、现已替换的 **FAIL** 坏字节，再写回原字节 ⇒ `violations`。
+
+    与侧路既有钉 `..._stays_red_when_a_side_plain_commit_restores_replaced_fail_bytes` 同形，
+    只是改写发生在**交付线（第一父链）**上。交付树回到首次落地字节 ⇒ 内容项按落地比对成立，
+    只有路径项跳过步的 donor 条件能挡住它（放宽 donor ⇒ 洗白格转绿 ⇒ 本钉红）。
+    """
+    repo = Repo(tmp_path / "r")
+    base = _base_with_origin(repo)
+    repo.git("checkout", "-q", "-b", "branch")
+    c1 = repo.commit({"src/a.py": "a = 1\n"}, "code 1")
+    receipt = f"docs/gate/{c1}.json"
+    original = next(iter(repo.receipt(c1).values()))
+    repo.commit({receipt: original}, "docs(gate): land the receipt on branch")
+    repo.commit(_LEDGER_ROW, "docs(ledger): append a review-ledger row")
+    repo.commit({"src/b.py": "b = 2\n"}, "code 2 without a receipt")
+
+    bad = json.loads(original)
+    bad["passed"] = bad["total"] - 1
+    bad["result"] = "FAIL"
+    bad_body = json.dumps(bad)
+    current = json.loads(original)
+    current["wall_seconds"] = 61.0
+    current_body = json.dumps(current)
+
+    repo.git("checkout", "-q", "main")
+    repo.commit({receipt: bad_body}, "main: publish FAIL bytes that will be replaced")
+    repo.commit({receipt: current_body}, "main: rewrite to current PASS bytes")
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
+    repo.git("checkout", "-q", "branch")
+    plain = repo.commit({receipt: bad_body},
+                        "branch: delivery plain commit writes main's replaced FAIL bytes")
+    repo.commit({receipt: original},
+                "branch: restore the original receipt bytes")
+    repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
+    head = repo.git("rev-parse", "HEAD")
+
+    with _clean_env():
+        parents = gate0._git_at(str(repo.root), "rev-list", "--parents", "-n", "1",
+                                plain).stdout.split()[1:]
+        assert len(parents) == 1, "the rewriting commit must be a plain (non-merge) commit"
+        blob = gate0._git_at(str(repo.root), "rev-parse", f"{plain}:{receipt}").stdout.strip()
+        helper = getattr(gate0, "_receipt_main_published", None)
+        if helper is not None:
+            candidates, current = helper(str(repo.root), receipt)
+            assert blob in candidates and blob != current, (
+                "the written bytes must be main-published but replaced, not current"
+            )
+        mb = gate0._git_at(str(repo.root), "merge-base", "origin/main", "HEAD").stdout.strip()
+        assert gate0._receipt_path_was_touched(str(repo.root), mb, head, c1) is True
+        assert gate0._receipt_matches_first_landing(
+            str(repo.root), c1, include_merges=True,
+        )
+
+    check = _bootstrapping_check(repo, base)
+    assert check.warn_only is False, check.detail
+    assert "stale ledger fingerprint" in check.detail, check.detail
+    assert check.ok is False, check.detail
+    assert check.status == "violations", check.detail
+
+
+def test_second_receipt_bootstrap_stays_red_when_a_delivery_merge_adopts_a_sibling_branchs_bytes(
+    tmp_path,
+):
+    """#1742 AC2 ②（交付线洗白格）：兄弟分支转手的坏字节被交付线 merge 逐字收下 ⇒ `violations`。
+
+    对齐侧路既有钉 `..._stays_red_when_a_side_merge_adopts_a_sibling_branchs_bytes`；命中是
+    交付线 merge 且 blob == 第二父 blob（donor 形式成立），但该字节**从未**由 main 第一父线
+    出版 ⇒ 集合条件拒绝。放宽 donor 或只问第二父 ⇒ 放行。
+    """
+    repo = Repo(tmp_path / "r")
+    base = _base_with_origin(repo)
+    repo.git("checkout", "-q", "-b", "branch")
+    c1 = repo.commit({"src/a.py": "a = 1\n"}, "code 1")
+    receipt = f"docs/gate/{c1}.json"
+    original = next(iter(repo.receipt(c1).values()))
+    repo.commit({receipt: original}, "docs(gate): land the receipt on branch")
+    repo.commit(_LEDGER_ROW, "docs(ledger): append a review-ledger row")
+    repo.commit({"src/b.py": "b = 2\n"}, "code 2 without a receipt")
+
+    bad = json.loads(original)
+    bad["passed"] = bad["total"] - 1
+    bad["result"] = "FAIL"
+    bad_body = json.dumps(bad)
+
+    repo.git("checkout", "-q", "-b", "rogue", base)
+    repo.commit({receipt: bad_body}, "rogue: land the edited receipt bytes for code 1")
+    repo.git("checkout", "-q", "-b", "side", "branch")
+    repo.git("merge", "--no-ff", "--no-commit", "-X", "theirs", "rogue")
+    repo.commit({receipt: bad_body}, "side: adopt rogue's bytes")
+    repo.git("checkout", "-q", "branch")
+    repo.commit({"src/c.py": "c = 3\n"}, "branch: more code")
+    repo.git("merge", "--no-ff", "--no-commit", "-X", "theirs", "side")
+    sync = repo.commit({receipt: bad_body},
+                       "branch: delivery merge adopts side's bad bytes")
+    repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
+    head = repo.git("rev-parse", "HEAD")
+
+    with _clean_env():
+        parents = gate0._git_at(str(repo.root), "rev-list", "--parents", "-n", "1",
+                                sync).stdout.split()[1:]
+        assert len(parents) >= 2
+        blob = gate0._git_at(str(repo.root), "rev-parse", f"{sync}:{receipt}").stdout.strip()
+        second = gate0._git_at(str(repo.root), "rev-parse",
+                               f"{parents[1]}:{receipt}").stdout.strip()
+        assert blob == second, "delivery merge adopts its second parent's bytes verbatim"
+        helper = getattr(gate0, "_receipt_main_published", None)
+        if helper is not None:
+            candidates, _current = helper(str(repo.root), receipt)
+            assert blob not in candidates, "the sibling bytes must not be published by main"
+        mb = gate0._git_at(str(repo.root), "merge-base", "origin/main", "HEAD").stdout.strip()
+        assert gate0._receipt_path_was_touched(str(repo.root), mb, head, c1) is True
+        assert gate0._receipt_matches_first_landing(
+            str(repo.root), c1, include_merges=True,
+        ) is False
+
+    check = _bootstrapping_check(repo, base)
+    assert check.warn_only is False, check.detail
+    assert check.ok is False, check.detail
+    assert check.status == "violations", check.detail
+
+
+def test_second_receipt_bootstrap_stays_red_when_delivery_merge_adopts_a_discarded_topics_fail_bytes(
+    tmp_path,
+):
+    """#1742 AC2 ③（交付线洗白格）：main merge 后整段丢弃的 topic 字节被交付线收下 ⇒ `violations`。
+
+    对齐侧路 k1/k4 钉（`..._stays_red_when_main_discards_a_topics_fail_bytes` /
+    `..._stays_red_when_main_resolves_conflict_against_a_topics_fail_bytes`）：topic 是 main
+    祖先但 blob 从未进 main 第一父线 ⇒ 集合条件拒绝；交付线 merge 的 donor 形式成立也不放行。
+    """
+    repo = Repo(tmp_path / "r")
+    base = _base_with_origin(repo)
+    repo.git("checkout", "-q", "-b", "branch")
+    c1 = repo.commit({"src/a.py": "a = 1\n"}, "code 1")
+    receipt = f"docs/gate/{c1}.json"
+    original = next(iter(repo.receipt(c1).values()))
+    repo.commit({receipt: original}, "docs(gate): land the receipt on branch")
+    repo.commit(_LEDGER_ROW, "docs(ledger): append a review-ledger row")
+    repo.commit({"src/b.py": "b = 2\n"}, "code 2 without a receipt")
+
+    bad = json.loads(original)
+    bad["passed"] = bad["total"] - 1
+    bad["result"] = "FAIL"
+    bad_body = json.dumps(bad)
+
+    repo.git("checkout", "-q", "main")
+    fork = repo.git("rev-parse", "main")
+    repo.git("checkout", "-q", "-b", "topic", fork)
+    topic = repo.commit({receipt: bad_body}, "topic: write FAIL bytes")
+    repo.git("checkout", "-q", "main")
+    repo.commit({"src/m.py": "m = 1\n"}, "main: unrelated code")
+    repo.git("merge", "--no-ff", "--no-commit", "-s", "ours", "topic")
+    repo.commit({}, "main: merge topic with -s ours (discard its tree)")
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    repo.git("checkout", "-q", "branch")
+    repo.commit({"src/c.py": "c = 3\n"}, "branch: more code")
+    repo.git("merge", "--no-ff", "--no-commit", "-X", "theirs", "topic")
+    sync = repo.commit({receipt: bad_body},
+                       "branch: delivery merge adopts topic's discarded FAIL bytes")
+    repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
+    head = repo.git("rev-parse", "HEAD")
+
+    with _clean_env():
+        blob = gate0._git_at(str(repo.root), "rev-parse", f"{sync}:{receipt}").stdout.strip()
+        helper = getattr(gate0, "_receipt_main_published", None)
+        if helper is not None:
+            candidates, _current = helper(str(repo.root), receipt)
+            assert blob not in candidates, "discarded topic bytes are not main first-parent published"
+        assert gate0._git_at(str(repo.root), "merge-base", "--is-ancestor",
+                             topic, "origin/main").returncode == 0, (
+            "the topic commit must be an ancestor of origin/main"
+        )
+        mb = gate0._git_at(str(repo.root), "merge-base", "origin/main", "HEAD").stdout.strip()
+        assert gate0._receipt_path_was_touched(str(repo.root), mb, head, c1) is True
+        assert gate0._receipt_matches_first_landing(
+            str(repo.root), c1, include_merges=True,
+        ) is False
+
+    check = _bootstrapping_check(repo, base)
+    assert check.warn_only is False, check.detail
+    assert check.ok is False, check.detail
+    assert check.status == "violations", check.detail
+
+
+def test_second_receipt_bootstrap_stays_red_when_a_delivery_plain_commit_rewrites_to_main_bytes(
+    tmp_path,
+):
+    """#1742 AC2 ④（交付线洗白格）：分支先落旧字节、后由普通提交改写为 main 字节（无 merge
+    donor）⇒ `violations`。对齐侧路 `..._side_plain_commit_rewrites_to_replaced_main_bytes`；
+    普通提交无持有该 blob 的父 ⇒ donor 不成立，集合条件单问必放行。"""
+    repo = Repo(tmp_path / "r")
+    base = _base_with_origin(repo)
+    repo.git("checkout", "-q", "-b", "branch")
+    c1 = repo.commit({"src/a.py": "a = 1\n"}, "code 1")
+    receipt = f"docs/gate/{c1}.json"
+    original = next(iter(repo.receipt(c1).values()))
+    repo.commit({receipt: original}, "docs(gate): land old bytes on branch")
+    repo.commit(_LEDGER_ROW, "docs(ledger): append a review-ledger row")
+    repo.commit({"src/b.py": "b = 2\n"}, "code 2 without a receipt")
+
+    rewritten = json.loads(original)
+    rewritten["wall_seconds"] = 61.0
+    body = json.dumps(rewritten)
+    repo.git("checkout", "-q", "main")
+    repo.commit({receipt: body}, "main: rewrite the receipt bytes")
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
+    repo.git("checkout", "-q", "branch")
+    plain = repo.commit({receipt: body},
+                        "branch: plain commit rewrites the receipt to main's bytes")
+    repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
+    head = repo.git("rev-parse", "HEAD")
+
+    with _clean_env():
+        parents = gate0._git_at(str(repo.root), "rev-list", "--parents", "-n", "1",
+                                plain).stdout.split()[1:]
+        assert len(parents) == 1, "the rewriting commit must be a plain (non-merge) commit"
+        blob = gate0._git_at(str(repo.root), "rev-parse", f"{plain}:{receipt}").stdout.strip()
+        helper = getattr(gate0, "_receipt_main_published", None)
+        if helper is not None:
+            candidates, current = helper(str(repo.root), receipt)
+            assert blob in candidates and blob == current, (
+                "the written bytes must be main's published (and current) bytes"
+            )
+        mb = gate0._git_at(str(repo.root), "merge-base", "origin/main", "HEAD").stdout.strip()
+        assert gate0._receipt_path_was_touched(str(repo.root), mb, head, c1) is True
+        assert gate0._receipt_matches_first_landing(
+            str(repo.root), c1, include_merges=True,
+        ) is False
+
+    check = _bootstrapping_check(repo, base)
+    assert check.warn_only is False, check.detail
+    assert check.ok is False, check.detail
+    assert check.status == "violations", check.detail
+
+
+def test_second_receipt_bootstrap_stays_red_when_the_delivery_content_term_read_fails(
+    tmp_path,
+):
+    """#1742 fail-closed：内容项 adoption 查询（第一父链 D/M 日志）读失败 ⇒ 不得自举。
+
+    现场用合法交付 adoption 形状（本应 `attested`），把内容项的 `-m` 落地日志打成 rc=128 或
+    第一父变更日志打成 rc=128 ⇒ 必须 `violations`。"""
+    repo, base, c1, _receipt, _original, _body, _sync = (
+        _branch_with_a_delivery_sync_merge_adopting_main_bytes(tmp_path)
+    )
+    real = gate0._git_at
+
+    def failing(repo_root, *args, **kwargs):
+        revision = any(str(a) == "HEAD" or str(a).endswith("..HEAD") for a in args)
+        if args[:1] == ("log",) and "--first-parent" in args and "--diff-filter=DMR" in args \
+                and revision and any(str(a).startswith("docs/gate/") for a in args):
+            return subprocess.CompletedProcess(args, 128, "", "fatal: simulated log failure")
+        return real(repo_root, *args, **kwargs)
+
+    with mock.patch.object(gate0, "_git_at", failing), _clean_env():
+        assert gate0._receipt_matches_first_landing(
+            str(repo.root), c1, include_merges=True,
+        ) is False
+        check = gate0.receipt_present_check(
+            str(repo.root), bootstrap_sha=base, _allow_current_full_run_receipt=True,
+        )
+    assert check.warn_only is False, check.detail
+    assert check.ok is False, check.detail
+    assert check.status == "violations", check.detail
