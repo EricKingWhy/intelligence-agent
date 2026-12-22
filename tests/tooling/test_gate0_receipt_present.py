@@ -3006,14 +3006,15 @@ def test_second_receipt_bootstrap_stays_red_when_the_delivery_content_term_read_
 
     # 逐笔 rev-parse 读失败两形状（P3-R1）：谓词收窄为不带 `--verify` 的
     # f"{commit}:{path}"，不命中函数更早的 original/current `--verify` 查询。
-    landing_commit = gate0._git_at(
-        str(repo.root), "log", "--first-parent", "--no-renames", "--diff-filter=A",
-        "--format=%H", "HEAD", "--", receipt,
-    ).stdout.split()[-1]
-    changed_commits = gate0._git_at(
-        str(repo.root), "log", "--first-parent", "--no-renames", "--diff-filter=DMR",
-        "--format=%H", f"{landing_commit}..HEAD", "--", receipt,
-    ).stdout.split()
+    with _clean_env():
+        landing_commit = gate0._git_at(
+            str(repo.root), "log", "--first-parent", "--no-renames", "--diff-filter=A",
+            "--format=%H", "HEAD", "--", receipt,
+        ).stdout.split()[-1]
+        changed_commits = gate0._git_at(
+            str(repo.root), "log", "--first-parent", "--no-renames", "--diff-filter=DMR",
+            "--format=%H", f"{landing_commit}..HEAD", "--", receipt,
+        ).stdout.split()
     assert changed_commits, "fixture must have first-parent D/M commits after landing"
 
     def _revparse_failing(target_commit):
