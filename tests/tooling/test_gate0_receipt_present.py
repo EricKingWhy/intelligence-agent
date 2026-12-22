@@ -2783,8 +2783,9 @@ def test_second_receipt_bootstrap_stays_red_when_a_delivery_merge_adopts_a_sibli
     """#1742 AC2 ②（交付线洗白格）：兄弟分支转手的坏字节被交付线 merge 逐字收下 ⇒ `violations`。
 
     对齐侧路既有钉 `..._stays_red_when_a_side_merge_adopts_a_sibling_branchs_bytes`；命中是
-    交付线 merge 且 blob == 第二父 blob（donor 形式成立），但该字节**从未**由 main 第一父线
-    出版 ⇒ 集合条件拒绝。放宽 donor 或只问第二父 ⇒ 放行。
+    交付线 merge 且 blob == 第二父 blob（转手链根在未持收据的 base，donor 亦不成立），且该
+    字节**从未**由 main 第一父线出版 ⇒ 集合格拒绝。blob == 第二父 blob 只是形状，不等于
+    donor 身份成立；放宽集合格（仅判 donor）本格仍红，只放宽 donor 亦仍红。
     """
     repo = Repo(tmp_path / "r")
     base = _base_with_origin(repo)
@@ -2955,16 +2956,20 @@ def test_second_receipt_bootstrap_stays_red_when_the_delivery_content_term_read_
 ):
     """#1742 fail-closed：内容项 adoption 判定各查询读失败 ⇒ 不得自举（逐形状实打）。
 
-    在合法交付 adoption 形状（本应 `attested`）上分别把下列查询打成 rc=128，每种都断言
+    在合法交付 adoption 形状（本应 `attested`）上分别把下列查询打成 rc=128（函数
+    `_receipt_matches_first_landing`；行号按当前树）：每种都断言
     `_receipt_matches_first_landing(..., include_merges=True)` 为 False 且整体 `violations`：
-      (a) `git log -m --diff-filter=A ... HEAD -- docs/gate/`（首次落点查询，gate0.py:1341 起）；
+      (a) `git log -m --diff-filter=A ... HEAD -- docs/gate/`（首次落点 `additions` 查询，
+          gate0.py:1344）；
       (b) `git log --first-parent --no-renames --diff-filter=A ... HEAD -- docs/gate/`
-          （第一父 `landings` 查询，gate0.py:1367 起）；
+          （第一父 `landings` 查询，gate0.py:1370-1371）；
       (c) `git log --first-parent --no-renames --diff-filter=DMR <landing>..HEAD -- docs/gate/`
-          （第一父变更 `changes` 查询，gate0.py:1381 起）。
-    另单独打逐笔 `rev-parse <commit>:docs/gate/...` 读失败 ⇒ False（gate0.py:1375/:1393）。
+          （第一父变更 `changes` 查询，gate0.py:1384-1386）。
+    另单独打两处逐笔 `rev-parse <commit>:docs/gate/...` 读失败（非 `--verify` 的
+    original/current 查询）：(d) `landing_commit:path`（gate0.py:1378）与
+    (e) `changed` 循环内 `commit:path`（gate0.py:1396）两形状，各断言 False + violations。
     """
-    repo, base, c1, _receipt, _original, _body, _sync = (
+    repo, base, c1, receipt, _original, _body, _sync = (
         _branch_with_a_delivery_sync_merge_adopting_main_bytes(tmp_path)
     )
     real = gate0._git_at
@@ -2979,7 +2984,7 @@ def test_second_receipt_bootstrap_stays_red_when_the_delivery_content_term_read_
 
     log_cases = [
         ("-m --diff-filter=A 首次落点查询",
-         lambda a: "-m" in a and "--diff-filter=A" in a),
+         lambda a: "-m" in a and "--diff-filter=A" in a and "--name-only" not in a),
         ("--first-parent --diff-filter=A landings 查询",
          lambda a: "--first-parent" in a and "--diff-filter=A" in a
                    and not ("-m" in a and a.count("HEAD") == 1)),
@@ -2999,18 +3004,40 @@ def test_second_receipt_bootstrap_stays_red_when_the_delivery_content_term_read_
         assert check.ok is False, (label, check.detail)
         assert check.status == "violations", (label, check.detail)
 
-    def revparse_failing(repo_root, *args, **kwargs):
-        if args[:1] == ("rev-parse",) and ":docs/gate/" in str(args[-1]):
-            return subprocess.CompletedProcess(args, 128, "", "fatal: simulated rev-parse failure")
-        return real(repo_root, *args, **kwargs)
+    # 逐笔 rev-parse 读失败两形状（P3-R1）：谓词收窄为不带 `--verify` 的
+    # f"{commit}:{path}"，不命中函数更早的 original/current `--verify` 查询。
+    landing_commit = gate0._git_at(
+        str(repo.root), "log", "--first-parent", "--no-renames", "--diff-filter=A",
+        "--format=%H", "HEAD", "--", receipt,
+    ).stdout.split()[-1]
+    changed_commits = gate0._git_at(
+        str(repo.root), "log", "--first-parent", "--no-renames", "--diff-filter=DMR",
+        "--format=%H", f"{landing_commit}..HEAD", "--", receipt,
+    ).stdout.split()
+    assert changed_commits, "fixture must have first-parent D/M commits after landing"
 
-    with mock.patch.object(gate0, "_git_at", revparse_failing), _clean_env():
-        assert gate0._receipt_matches_first_landing(
-            str(repo.root), c1, include_merges=True,
-        ) is False
-        check = gate0.receipt_present_check(
-            str(repo.root), bootstrap_sha=base, _allow_current_full_run_receipt=True,
-        )
-    assert check.warn_only is False, check.detail
-    assert check.ok is False, check.detail
-    assert check.status == "violations", check.detail
+    def _revparse_failing(target_commit):
+        def failing(repo_root, *args, **kwargs):
+            if args[:1] == ("rev-parse",) and "--verify" not in args \
+                    and str(args[-1]) == f"{target_commit}:{receipt}":
+                return subprocess.CompletedProcess(
+                    args, 128, "", "fatal: simulated rev-parse failure",
+                )
+            return real(repo_root, *args, **kwargs)
+        return failing
+
+    revparse_targets = [
+        ("landing_commit:path 逐笔 rev-parse", landing_commit),
+        ("changed 循环 commit:path 逐笔 rev-parse", changed_commits[0]),
+    ]
+    for label, target in revparse_targets:
+        with mock.patch.object(gate0, "_git_at", _revparse_failing(target)), _clean_env():
+            assert gate0._receipt_matches_first_landing(
+                str(repo.root), c1, include_merges=True,
+            ) is False, label
+            check = gate0.receipt_present_check(
+                str(repo.root), bootstrap_sha=base, _allow_current_full_run_receipt=True,
+            )
+        assert check.warn_only is False, (label, check.detail)
+        assert check.ok is False, (label, check.detail)
+        assert check.status == "violations", (label, check.detail)

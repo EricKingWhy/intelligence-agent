@@ -1333,8 +1333,8 @@ def _receipt_matches_first_landing(
     满足同口径双条件（blob ∈ main 第一父线出版集合 + donor 身份成立，与路径项跳过步共用
     `_receipt_main_published` / `_receipt_handed_over_by_main`）且 HEAD blob 是其中最新一笔的
     blob。普通提交没有持有该 blob 的父 ⇒ donor 不成立 ⇒ 不放行改写后的字节（洗白格 ④
-    ⇒ False；洗白格 ① 的 HEAD 回到首次落地字节，本函数在 `landing_blob == current_blob`
-    处返回 True，① 由路径项集合格拒绝）。读失败一律 False（fail-closed）。
+    ⇒ False；洗白格 ① 的 HEAD 回到首次落地字节 ⇒ `original_blob == current_blob` 提前
+    返回 True，① 由路径项集合格拒绝）。读失败一律 False（fail-closed）。
     """
     path = f"docs/gate/{tested_sha}.json"
     args = ["log"]
@@ -1364,8 +1364,8 @@ def _receipt_matches_first_landing(
     # （blob ∈ main 第一父线出版集合 + donor 身份成立，与路径项跳过步共用
     # `_receipt_main_published` / `_receipt_handed_over_by_main`），且最新一笔的 blob ==
     # HEAD blob。普通提交没有持有该 blob 的父 ⇒ donor 不成立 ⇒ 不放行改写后的字节
-    # （洗白格 ④ ⇒ False；洗白格 ① 的 HEAD 回到首次落地字节，本函数在 `landing_blob ==
-    # current_blob` 处返回 True，① 由路径项集合格拒绝）。只问「main 曾出版」也会被普通
+    # （洗白格 ④ ⇒ False；洗白格 ① 的 HEAD 回到首次落地字节 ⇒ `original_blob ==
+    # current_blob` 提前返回 True，① 由路径项集合格拒绝）。只问「main 曾出版」也会被普通
     # 提交绕过。读失败一律 False（fail-closed）。
     landings = _git_at(repo_root, "log", "--first-parent", "--no-renames",
                        "--diff-filter=A", "--format=%H", "HEAD", "--", path)
