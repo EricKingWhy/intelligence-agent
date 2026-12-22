@@ -2391,15 +2391,32 @@ def receipt_self_cover(record: bool, partial: bool, ci_env: str | None) -> bool:
     return record and not partial and not ci_env
 
 
+def _receipt_fold_cause(check: ReceiptCheckResult) -> str:
+    """折叠时更正行括号里的原因（#1744）：只读 `check.detail`，不改判定。"""
+    lines = check.detail.splitlines()
+    missing = sum(1 for line in lines if line.startswith("missing receipt for "))
+    m = re.search(r"违规 (\d+) 笔", lines[0] if lines else "")
+    total = int(m.group(1)) if m else None
+    if total is not None and missing == total:
+        return f"{total} 笔 missing receipt"
+    if total is not None and missing:
+        return f"{total} 笔违规（其中 missing receipt {missing} 笔）"
+    if total is not None:
+        return f"{total} 笔违规"
+    return "收据检查未通过"
+
+
 def _apply_receipt_check(results: list[tuple[Lane, int, float, str]],
-                         *, will_record_receipt: bool = False) -> None:
+                         *, will_record_receipt: bool = False) -> str | None:
     """receipt-present（#1338 改动 3）：折进 guards 车道判定，**不新增车道**（仍是 7 条）。
 
     只在 guards 本身全绿时跑；收据缺失且不在首周 warn-only 内 ⇒ 把该车道改写成失败。
     一次完整、全绿且确实会落盘（`will_record_receipt`）的运行可自举当前 HEAD 的收据（首张或
     台账漂移后的刷新）；落盘本身发生在 `main()`，脏工作树会被拒 ⇒ 横幅只描述判据，不宣称收据
     已落地（#1663 R2 P4）。
-    就地改写 `results`（与原来 main() 里的内联逻辑逐行等价）。
+    就地改写 `results`（与原来 main() 里的内联逻辑逐行等价）。**折叠发生时返回一行更正文本**
+    （`[idx/N] guards PASS → FAIL（receipt-present 折叠：…）`，#1744），由 `main()` 紧接进度行
+    块打印——进度行保留车道自身结论，页脚按折叠后结果，两侧不再静默翻转；未折叠时返回 None。
 
     例外（#1602/#1555）：`will_record_receipt=True` 且本次为全绿全量跑时，走
     `receipt_present_check(_allow_current_full_run_receipt=True)` 的 attested 路径——
@@ -2433,6 +2450,8 @@ def _apply_receipt_check(results: list[tuple[Lane, int, float, str]],
                         print(check.detail)
                     else:
                         results[i] = (lane, 1, secs, out + "\n" + check.detail)
+                        return (f"[{i + 1}/{len(results)}] guards PASS → FAIL（receipt-present 折叠："
+                                f"{_receipt_fold_cause(check)}）")
                 elif full_pass and check.status == "attested":
                     print("self-cover receipt-present (#1602 attested, #1555 bound): 本次本地全量跑"
                           "落盘的 PASS 收据（键=HEAD，绑定该树与台账指纹）覆盖以上全部违规"
@@ -2573,7 +2592,11 @@ def main(argv: list[str]) -> int:
         record and not only and not affected_rev and not since
         and not os.environ.get("CI")
     )
-    _apply_receipt_check(results, will_record_receipt=record_here)
+    fold_note = _apply_receipt_check(results, will_record_receipt=record_here)
+    if fold_note is not None:
+        # #1744：进度行保留车道自身结论（上块已打 PASS），折叠发生时紧接进度行块补更正行，
+        # 否则同一份输出里 guards 先 PASS 后 FAIL 静默翻转；页脚仍按折叠后 results。
+        print(fold_note)
 
     wall = time.time() - started
     for lane, rc, _secs, out in results:
