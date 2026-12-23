@@ -16,6 +16,7 @@ bootstrap 一律显式传 base、且把 base 的提交时间固定在 2026-10-01
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib.util
 import json
@@ -66,21 +67,22 @@ class Repo:
         self.git("config", "user.name", "t")
         self.git("config", "commit.gpgsign", "false")
 
-    def git(self, *args: str) -> str:
+    def git(self, *args: str, date: str | None = None) -> str:
         env = _env()
-        env.update({"GIT_AUTHOR_DATE": _OLD_DATE, "GIT_COMMITTER_DATE": _OLD_DATE})
+        stamp = date or _OLD_DATE
+        env.update({"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
         proc = subprocess.run(["git", *args], cwd=self.root, env=env,
                               capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"git {args} rc={proc.returncode}: {proc.stderr}"
         return proc.stdout.strip()
 
-    def commit(self, files: dict[str, str], msg: str) -> str:
+    def commit(self, files: dict[str, str], msg: str, *, date: str | None = None) -> str:
         for rel, content in files.items():
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8")
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", msg)
+        self.git("commit", "-q", "-m", msg, date=date)
         return self.git("rev-parse", "HEAD")
 
     def empty_commit(self, msg: str) -> str:
@@ -2008,7 +2010,8 @@ def _assert_historical_bytes_rewrite_stays_red(repo, base, c1, receipt, side):
             if got.returncode == 0:
                 published.add(got.stdout.strip())
         assert blob in published, "the rewritten bytes must have been published by main"
-        # ③ 它不是 main **当前**字节 ⇒ 那个显式例外覆盖不到它。
+        # ③ 它不是 main **当前**字节 ⇒ 它不属于 main 当前 blob 形状（#1743 已删该例外，
+        # 普通提交无论写回被替换字节还是当前字节都判红）。
         upstream = gate0._git_at(str(repo.root), "rev-parse",
                                  f"origin/main:{receipt}").stdout.strip()
         assert blob != upstream, "the rewritten bytes must be a replaced, not current, blob"
@@ -2049,13 +2052,19 @@ def test_second_receipt_bootstrap_stays_red_when_a_side_plain_commit_restores_re
     _assert_historical_bytes_rewrite_stays_red(repo, base, c1, receipt, side)
 
 
-def test_second_receipt_bootstrap_survives_a_side_branch_plain_commit_copying_origin_mains_receipt(
+def test_second_receipt_bootstrap_stays_red_when_a_side_branch_plain_commit_copies_origin_mains_receipt(
     tmp_path,
 ):
-    """侧分支用**普通提交**拷走 `origin/main` **当前**字节、交付线保留本侧字节 ⇒ `attested`。
+    """#1743 单调判红回归钉：侧分支用**普通提交**拷走 `origin/main` **当前**字节、交付线保留本侧
+    字节 ⇒ `violations`（**不是**合法对照）。
 
-    Standards r8 P2-1 / r9 P4-2 指出的形状：没有第二父，只能靠「main 当前 blob」这条身份例外放行
-    （donor 判定对它为 False —— 它的父不持有该字节）。r8 起没有钉覆盖；本钉把它机械钉住。
+    该形状原靠 r6 起的 `current_main_blob` 例外放行（r8 P2-1 / r9 P4-2 钉为 `attested`）；#1743
+    （2026-12-23 裁决选项 A：删例外，单调判红）删除了该例外：普通提交没有持有该字节的父
+    （donor 判定为 False），不得跳过；合法替代路径是 merge/donor 交接（同一形状改用 merge 收下
+    ⇒ `attested`，见 `..._stays_attested_as_origin_main_prunes_the_adopted_bytes`）。
+    断言口径变更（裁决授权）：旧断言 `ok is True` / `status == "attested"` ⇒ 新断言
+    `ok is False` / `status == "violations"`；前提自证（blob == origin/main 当前 blob、
+    plain 提交单父、内容项 True）保留不变。
     """
     repo = Repo(tmp_path / "r")
     base = _base_with_origin(repo)
@@ -2096,8 +2105,8 @@ def test_second_receipt_bootstrap_survives_a_side_branch_plain_commit_copying_or
 
     check = _bootstrapping_check(repo, base)
     assert check.warn_only is False, check.detail
-    assert check.ok is True, check.detail
-    assert check.status == "attested", check.detail
+    assert check.ok is False, check.detail
+    assert check.status == "violations", check.detail
 
 
 def test_second_receipt_bootstrap_stays_attested_as_origin_main_prunes_the_adopted_bytes(
@@ -2419,21 +2428,22 @@ def test_second_receipt_bootstrap_stays_red_when_main_resolves_conflict_against_
     _assert_discarded_topic_blob_stays_red(repo, base, c1, receipt, bad_body, topic)
 
 
-def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_turns_red_after_origin_main_advances_known_boundary_5(
+def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_stays_red_after_origin_main_advances(
     tmp_path,
 ):
-    """已知边界⑤（**不是**回归钉）：侧分支普通提交拷走 `origin/main` 当前字节，main 原地改写同一张
-    收据后，同一 HEAD 由 `attested` 翻 `violations`。
+    """#1743 单调判红回归钉：侧分支普通提交拷走 `origin/main` 当前字节，main 原地改写同一张
+    收据后，同一 HEAD 在 stage1/stage2 **皆 `violations`**（HEAD 不动）。
 
-    这条钉把**已知的不单调**机械钉住（r10 P2/S-1，处置取 (a)）：`current_main_blob` 例外判的是
-    「main **当前** 的 blob」，main 一动它就失效；而普通提交没有持有该字节的父 ⇒ donor 判定恒为
-    False ⇒ 没有任何东西再接住这条路径。对照：同一形状改用 **merge** 收下（donor=True）则
-    `attested → attested`，不受影响（r9 的 `..._stays_attested_as_origin_main_prunes_the_adopted_bytes`
-    覆盖的正是那条）。
+    #1743（2026-12-23 裁决选项 A：删例外，单调判红）删除了 r6 起的 `current_main_blob` 例外：
+    普通提交没有持有该字节的父 ⇒ donor 判定恒为 False ⇒ 不得跳过；合法替代路径是 merge/donor
+    交接（同一形状改用 merge 收下则 `attested → attested`，见
+    `..._stays_attested_as_origin_main_prunes_the_adopted_bytes`）。
 
-    现状为 r6/r7 同病、r8 单调（集合无身份约束）、r9 起恢复翻转。**真修复需要时间维判定**（拷贝
-    时刻该字节是否仍是 main 当前 blob），超出 #1692 的最小改动范围 ⇒ 另开票。本钉只保证「它是
-    已知的」可判定，不声称现状正确。
+    修复前红证基线（施工前树 00e4fa2b）：本形状 stage1 `attested` → stage2 `violations`
+    （r10 P2 / Standards S-1，四树实测：r6 翻、r7 翻、r8 不翻、r9 起翻）。旧钉是边界⑤现状钉；
+    本钉改写为回归钉：断言口径变更（裁决授权）——stage1 旧断言 `ok is True` /
+    `status == "attested"` ⇒ 新断言 `ok is False` / `status == "violations"`；stage2 断言不变
+    （`ok is False` / `status == "violations"`）。HEAD 未动断言保留。
     """
     repo = Repo(tmp_path / "r")
     base = _base_with_origin(repo)
@@ -2478,8 +2488,8 @@ def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_turns_red_aft
 
     stage1 = _bootstrapping_check(repo, base)
     assert stage1.warn_only is False, stage1.detail
-    assert stage1.ok is True, stage1.detail
-    assert stage1.status == "attested", stage1.detail
+    assert stage1.ok is False, stage1.detail
+    assert stage1.status == "violations", stage1.detail
 
     # main 原地重写同一张收据（B → C）；HEAD **不动**。
     repo.git("checkout", "-q", "main")
@@ -2494,10 +2504,127 @@ def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_turns_red_aft
     assert stage2.status == "violations", stage2.detail
 
 
+def test_second_receipt_bootstrap_verdict_ignores_forged_commit_timestamps(tmp_path):
+    """#1743 无时间维：伪造提交者/作者时间字段不改变判定（边界⑤ 形状恒 `violations`）。
+
+    同一提交图/字节，分别把 main 出版、侧分支拷贝、main 改写三笔提交的作者/提交者时间
+    伪造成远未来（2031）与远过去（2000）——判定结果与默认 `_OLD_DATE` 组逐项相同
+    （`violations` / `ok=False`）。判定只读提交图与 blob 身份，不读任何时间字段。
+    """
+    future = "2031-05-01T12:00:00+00:00"
+    past = "2000-01-01T00:00:00+00:00"
+    statuses = {}
+    for label, dates in (
+        ("default", {}),
+        ("forged_future", {"main_b_date": future, "side_copy_date": future,
+                           "main_c_date": future}),
+        ("forged_past", {"main_b_date": past, "side_copy_date": past,
+                         "main_c_date": past}),
+    ):
+        repo, base, _receipt, _head, copy_commit = (
+            _build_side_plain_copy_of_current_main_bytes(tmp_path / label, **dates)
+        )
+        with _clean_env():
+            # 前提自证：伪造时间字段确实写进了提交对象。
+            copy_stamp = gate0._git_at(str(repo.root), "log", "-1", "--format=%cI",
+                                       copy_commit).stdout.strip()
+            main_stamp = gate0._git_at(str(repo.root), "log", "-1", "--format=%cI",
+                                       "origin/main").stdout.strip()
+            assert copy_stamp == dates.get("side_copy_date", _OLD_DATE), copy_stamp
+            assert main_stamp == dates.get("main_c_date", _OLD_DATE), main_stamp
+        check = _bootstrapping_check(repo, base)
+        assert check.warn_only is False, check.detail
+        assert check.ok is False, check.detail
+        assert check.status == "violations", check.detail
+        statuses[label] = (check.ok, check.status)
+    assert len(set(statuses.values())) == 1, statuses
+
+
+def test_receipt_present_verdict_does_not_read_commit_time_fields():
+    """#1743 机械证据：判定函数源码不读提交时间字段/时间 API。
+
+    逐个提取 gate0.py 的判定函数源码，断言不含 `%aI/%ai/%at/%ct/%ci/%cI/--date/
+    GIT_AUTHOR_DATE/GIT_COMMITTER_DATE/datetime/time.`；`receipt_present_check` 只允许
+    首周 warn-only 块使用 `%cI`/`datetime`（不是判定口径）。
+    """
+    src = GATE0_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    funcs = {
+        node.name: "\n".join(src.splitlines()[node.lineno - 1:node.end_lineno])
+        for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    tokens = ("%aI", "%ai", "%at", "%ct", "%ci", "%cI", "--date",
+              "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "datetime", "time.")
+    for name in (
+        "_receipt_main_published", "_receipt_handed_over_by_main",
+        "_receipt_is_main_adoption", "_receipt_matches_first_landing",
+        "_receipt_path_was_touched",
+    ):
+        found = [t for t in tokens if t in funcs[name]]
+        assert not found, f"{name} reads commit time fields/time API: {found}"
+    rpc = funcs["receipt_present_check"]
+    start = rpc.index("    # 首周 warn-only")
+    end = rpc.index("    detail = [", start)
+    rest = rpc[:start] + rpc[end:]
+    found = [t for t in tokens if t in rest]
+    assert not found, f"receipt_present_check verdict code reads time fields: {found}"
+    assert rpc[start:end].count("%cI") == 1, "warn-only block must be the sole %cI read"
+
+
+def _build_side_plain_copy_of_current_main_bytes(
+    tmp_path: Path,
+    *,
+    main_b_date: str = _OLD_DATE,
+    side_copy_date: str = _OLD_DATE,
+    main_c_date: str = _OLD_DATE,
+) -> tuple[Repo, str, str, str, str]:
+    """#1743 边界⑤ 形状：侧分支普通提交拷走 `origin/main` 当前字节，交付线保留本侧字节。
+
+    返回 `(repo, base, receipt, head, copy_commit)`。`*_date` 允许伪造提交者/作者时间字段
+    （供伪造时间钉使用）。
+    """
+    repo = Repo(tmp_path / "r")
+    base = _base_with_origin(repo)
+    repo.git("checkout", "-q", "-b", "branch")
+    c1 = repo.commit({"src/a.py": "a = 1\n"}, "code 1")
+    receipt = f"docs/gate/{c1}.json"
+    original = next(iter(repo.receipt(c1).values()))
+    repo.commit({receipt: original}, "docs(gate): land the receipt on branch")
+    repo.commit(_LEDGER_ROW, "docs(ledger): append a review-ledger row")
+    repo.commit({"src/b.py": "b = 2\n"}, "code 2 without a receipt")
+
+    b = json.loads(original)
+    b["wall_seconds"] = 61.0
+    b_body = json.dumps(b)
+    c = json.loads(original)
+    c["wall_seconds"] = 99.0
+    c_body = json.dumps(c)
+
+    repo.git("checkout", "-q", "main")
+    repo.commit({receipt: b_body}, "main: re-ran gate0 (bytes B)", date=main_b_date)
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
+    repo.git("checkout", "-q", "-b", "side", "branch")
+    copy_commit = repo.commit({receipt: b_body},
+                              "side: copy main's current bytes with a plain commit",
+                              date=side_copy_date)
+    repo.git("checkout", "-q", "branch")
+    repo.commit({"src/c.py": "c = 3\n"}, "branch: more code")
+    repo.git("merge", "--no-ff", "--no-commit", "-s", "ours", "side")
+    repo.commit({}, "merge side, keeping our own bytes")
+    repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
+    head = repo.git("rev-parse", "HEAD")
+    repo.git("checkout", "-q", "main")
+    repo.commit({receipt: c_body}, "main: rewrite the same receipt (B -> C)",
+                date=main_c_date)
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
+    repo.git("checkout", "-q", head)
+    return repo, base, receipt, head, copy_commit
+
+
 def test_donor_depth_cap_fails_closed_instead_of_raising_recursion_error(tmp_path):
     """r10 必修 4：donor 转手链超过 `_DONOR_MAX_DEPTH` 跳 ⇒ **判动过**，不抛 `RecursionError`。
 
-    形状：main 第一父线出版 B（后原地改成 C ⇒ `current_main_blob != B`，短路例外兜不住）、
+    形状：main 第一父线出版 B（后原地改成 C ⇒ `origin/main` 当前 blob 已是 C）、
     侧支一串 adoption merge 每跳都持 B、链根接在 main 侧持 B 的提交上 ⇒ donor 必须递归到
     链底才能回答 True。链长 > 上限时报「不成立」（False）⇒ 调用方不跳过 ⇒ 顶层判 `violations`。
 
@@ -2628,7 +2755,7 @@ def test_second_receipt_bootstrap_survives_a_delivery_sync_merge_adopting_main_b
         # 两项（路径项 + 内容项）皆翻绿；#1742 修复前两者皆 False/True 红。
         assert gate0._receipt_path_was_touched(str(repo.root), mb, head, c1) is False
         assert gate0._receipt_matches_first_landing(str(repo.root), c1, include_merges=True)
-        candidates, _current = gate0._receipt_main_published(str(repo.root), receipt)
+        candidates = gate0._receipt_main_published(str(repo.root), receipt)
         assert blob in candidates, "the adopted blob must be in main's first-parent publication set"
 
     check = _bootstrapping_check(repo, base)
@@ -2690,7 +2817,7 @@ def test_second_receipt_bootstrap_survives_a_delivery_sync_merge_whose_first_lan
                                f"{parents[1]}:{receipt}").stdout.strip()
         assert blob == second, "donor: the merge's second parent must hold the same blob"
         assert hasattr(gate0, "_receipt_main_published"), "#1742 目标树必须暴露该助手"
-        candidates, _current = gate0._receipt_main_published(str(repo.root), receipt)
+        candidates = gate0._receipt_main_published(str(repo.root), receipt)
         assert blob in candidates, "the landing blob must be in main's publication set"
         landings = gate0._git_at(str(repo.root), "log", "--first-parent", "--no-renames",
                                  "--diff-filter=A", "--format=%H", "HEAD", "--", receipt,
@@ -2760,7 +2887,9 @@ def test_second_receipt_bootstrap_stays_red_when_a_delivery_plain_commit_writes_
         assert len(parents) == 1, "the rewriting commit must be a plain (non-merge) commit"
         blob = gate0._git_at(str(repo.root), "rev-parse", f"{plain}:{receipt}").stdout.strip()
         assert hasattr(gate0, "_receipt_main_published"), "#1742 目标树必须暴露该助手"
-        candidates, current = gate0._receipt_main_published(str(repo.root), receipt)
+        candidates = gate0._receipt_main_published(str(repo.root), receipt)
+        current = gate0._git_at(str(repo.root), "rev-parse",
+                                f"origin/main:{receipt}").stdout.strip()
         assert blob in candidates and blob != current, (
             "the written bytes must be main-published but replaced, not current"
         )
@@ -2824,7 +2953,7 @@ def test_second_receipt_bootstrap_stays_red_when_a_delivery_merge_adopts_a_sibli
                                f"{parents[1]}:{receipt}").stdout.strip()
         assert blob == second, "delivery merge adopts its second parent's bytes verbatim"
         assert hasattr(gate0, "_receipt_main_published"), "#1742 目标树必须暴露该助手"
-        candidates, _current = gate0._receipt_main_published(str(repo.root), receipt)
+        candidates = gate0._receipt_main_published(str(repo.root), receipt)
         assert blob not in candidates, "the sibling bytes must not be published by main"
         mb = gate0._git_at(str(repo.root), "merge-base", "origin/main", "HEAD").stdout.strip()
         assert gate0._receipt_path_was_touched(str(repo.root), mb, head, c1) is True
@@ -2883,7 +3012,7 @@ def test_second_receipt_bootstrap_stays_red_when_delivery_merge_adopts_a_discard
     with _clean_env():
         blob = gate0._git_at(str(repo.root), "rev-parse", f"{sync}:{receipt}").stdout.strip()
         assert hasattr(gate0, "_receipt_main_published"), "#1742 目标树必须暴露该助手"
-        candidates, _current = gate0._receipt_main_published(str(repo.root), receipt)
+        candidates = gate0._receipt_main_published(str(repo.root), receipt)
         assert blob not in candidates, "discarded topic bytes are not main first-parent published"
         assert gate0._git_at(str(repo.root), "merge-base", "--is-ancestor",
                              topic, "origin/main").returncode == 0, (
@@ -2935,7 +3064,9 @@ def test_second_receipt_bootstrap_stays_red_when_a_delivery_plain_commit_rewrite
         assert len(parents) == 1, "the rewriting commit must be a plain (non-merge) commit"
         blob = gate0._git_at(str(repo.root), "rev-parse", f"{plain}:{receipt}").stdout.strip()
         assert hasattr(gate0, "_receipt_main_published"), "#1742 目标树必须暴露该助手"
-        candidates, current = gate0._receipt_main_published(str(repo.root), receipt)
+        candidates = gate0._receipt_main_published(str(repo.root), receipt)
+        current = gate0._git_at(str(repo.root), "rev-parse",
+                                f"origin/main:{receipt}").stdout.strip()
         assert blob in candidates and blob == current, (
             "the written bytes must be main's published (and current) bytes"
         )
