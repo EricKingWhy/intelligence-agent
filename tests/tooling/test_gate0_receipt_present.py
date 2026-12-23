@@ -2504,6 +2504,12 @@ def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_stays_red_aft
     assert stage2.status == "violations", stage2.detail
 
 
+def _date_epoch(stamp: str) -> int:
+    """把 `_OLD_DATE` 形态的 ISO-8601 时间串换算成 epoch 秒（供伪造时间钉比对 `%ct`）。"""
+    from datetime import datetime
+    return int(datetime.fromisoformat(stamp).timestamp())
+
+
 def test_second_receipt_bootstrap_verdict_ignores_forged_commit_timestamps(tmp_path):
     """#1743 无时间维：伪造提交者/作者时间字段不改变判定（边界⑤ 形状恒 `violations`）。
 
@@ -2525,13 +2531,16 @@ def test_second_receipt_bootstrap_verdict_ignores_forged_commit_timestamps(tmp_p
             _build_side_plain_copy_of_current_main_bytes(tmp_path / label, **dates)
         )
         with _clean_env():
-            # 前提自证：伪造时间字段确实写进了提交对象。
-            copy_stamp = gate0._git_at(str(repo.root), "log", "-1", "--format=%cI",
-                                       copy_commit).stdout.strip()
-            main_stamp = gate0._git_at(str(repo.root), "log", "-1", "--format=%cI",
-                                       "origin/main").stdout.strip()
-            assert copy_stamp == dates.get("side_copy_date", _OLD_DATE), copy_stamp
-            assert main_stamp == dates.get("main_c_date", _OLD_DATE), main_stamp
+            # 前提自证：伪造时间字段确实写进了提交对象（用 epoch 秒比对，git 版本间
+            # `%cI` 的 UTC 后缀形态有 `+00:00`/`Z` 差异，也不受显示时区影响）。
+            copy_ct = int(gate0._git_at(str(repo.root), "log", "-1", "--format=%ct",
+                                        copy_commit).stdout.strip())
+            main_ct = int(gate0._git_at(str(repo.root), "log", "-1", "--format=%ct",
+                                        "origin/main").stdout.strip())
+            side_date = dates.get("side_copy_date", _OLD_DATE)
+            main_date = dates.get("main_c_date", _OLD_DATE)
+            assert copy_commit and copy_ct == _date_epoch(side_date), (side_date, copy_ct)
+            assert main_ct == _date_epoch(main_date), (main_date, main_ct)
         check = _bootstrapping_check(repo, base)
         assert check.warn_only is False, check.detail
         assert check.ok is False, check.detail
