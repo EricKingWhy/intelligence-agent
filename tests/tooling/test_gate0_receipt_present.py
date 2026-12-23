@@ -2428,22 +2428,19 @@ def test_second_receipt_bootstrap_stays_red_when_main_resolves_conflict_against_
     _assert_discarded_topic_blob_stays_red(repo, base, c1, receipt, bad_body, topic)
 
 
-def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_stays_red_after_origin_main_advances(
-    tmp_path,
-):
-    """#1743 单调判红回归钉：侧分支普通提交拷走 `origin/main` 当前字节，main 原地改写同一张
-    收据后，同一 HEAD 在 stage1/stage2 **皆 `violations`**（HEAD 不动）。
+def _build_side_plain_copy_of_current_main_bytes(
+    tmp_path: Path,
+    *,
+    main_b_date: str = _OLD_DATE,
+    side_copy_date: str = _OLD_DATE,
+    main_c_date: str = _OLD_DATE,
+    rewrite_main: bool = True,
+) -> tuple[Repo, str, str, str, str]:
+    """#1743 边界⑤ 形状：侧分支普通提交拷走 `origin/main` 当前字节，交付线保留本侧字节。
 
-    #1743（2026-12-23 裁决选项 A：删例外，单调判红）删除了 r6 起的 `current_main_blob` 例外：
-    普通提交没有持有该字节的父 ⇒ donor 判定恒为 False ⇒ 不得跳过；合法替代路径是 merge/donor
-    交接（同一形状改用 merge 收下则 `attested → attested`，见
-    `..._stays_attested_as_origin_main_prunes_the_adopted_bytes`）。
-
-    修复前红证基线（施工前树 00e4fa2b）：本形状 stage1 `attested` → stage2 `violations`
-    （r10 P2 / Standards S-1，四树实测：r6 翻、r7 翻、r8 不翻、r9 起翻）。旧钉是边界⑤现状钉；
-    本钉改写为回归钉：断言口径变更（裁决授权）——stage1 旧断言 `ok is True` /
-    `status == "attested"` ⇒ 新断言 `ok is False` / `status == "violations"`；stage2 断言不变
-    （`ok is False` / `status == "violations"`）。HEAD 未动断言保留。
+    返回 `(repo, base, receipt, head, copy_commit)`。`*_date` 允许伪造提交者/作者时间字段
+    （供伪造时间钉使用）。`rewrite_main=False` 时停在 main 改写之前（stage1 现场），由调用方
+    自行做 main 原地改写（边界⑤单调钉的 stage1/stage2 两段）。
     """
     repo = Repo(tmp_path / "r")
     base = _base_with_origin(repo)
@@ -2463,19 +2460,49 @@ def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_stays_red_aft
     c_body = json.dumps(c)
 
     repo.git("checkout", "-q", "main")
-    repo.commit({receipt: b_body}, "main: re-ran gate0 (bytes B)")
+    repo.commit({receipt: b_body}, "main: re-ran gate0 (bytes B)", date=main_b_date)
     repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
-
     repo.git("checkout", "-q", "-b", "side", "branch")
     copy_commit = repo.commit({receipt: b_body},
-                              "side: copy main's current bytes with a plain commit")
+                              "side: copy main's current bytes with a plain commit",
+                              date=side_copy_date)
     repo.git("checkout", "-q", "branch")
     repo.commit({"src/c.py": "c = 3\n"}, "branch: more code")
     repo.git("merge", "--no-ff", "--no-commit", "-s", "ours", "side")
     repo.commit({}, "merge side, keeping our own bytes")
     repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
     head = repo.git("rev-parse", "HEAD")
+    if not rewrite_main:
+        return repo, base, receipt, head, copy_commit
+    repo.git("checkout", "-q", "main")
+    repo.commit({receipt: c_body}, "main: rewrite the same receipt (B -> C)",
+                date=main_c_date)
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
+    repo.git("checkout", "-q", head)
+    return repo, base, receipt, head, copy_commit
 
+
+def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_stays_red_after_origin_main_advances(
+    tmp_path,
+):
+    """#1743 单调判红回归钉：侧分支普通提交拷走 `origin/main` 当前字节，main 原地改写同一张
+    收据后，同一 HEAD 在 **stage1 与 stage2 皆断言 `violations`**（HEAD 不动）。
+
+    #1743（2026-12-23 裁决选项 A：删例外，单调判红）删除了 r6 起的 `current_main_blob` 例外：
+    普通提交没有持有该字节的父 ⇒ donor 判定恒为 False ⇒ 不得跳过；合法替代路径是 merge/donor
+    交接（同一形状改用 merge 收下则 `attested → attested`，见
+    `..._stays_attested_as_origin_main_prunes_the_adopted_bytes`）。
+
+    修复前红证基线（施工前树 00e4fa2b）：本形状 stage1 `attested` → stage2 `violations`
+    （r10 P2 / Standards S-1，四树实测：r6 翻、r7 翻、r8 不翻、r9 起翻）。旧钉是边界⑤现状钉；
+    本钉改写为回归钉：断言口径变更（裁决授权）——stage1 旧断言 `ok is True` /
+    `status == "attested"` ⇒ 新断言 `ok is False` / `status == "violations"`；stage2 断言不变
+    （`ok is False` / `status == "violations"`）。HEAD 未动断言保留。
+    """
+    repo, base, receipt, head, copy_commit = _build_side_plain_copy_of_current_main_bytes(
+        tmp_path, rewrite_main=False,
+    )
+    # 前置自证：拷贝提交是普通单父提交，且其 blob 是 origin/main 当前 blob。
     with _clean_env():
         parents = gate0._git_at(str(repo.root), "rev-list", "--parents", "-n", "1",
                                 copy_commit).stdout.split()[1:]
@@ -2492,6 +2519,8 @@ def test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_stays_red_aft
     assert stage1.status == "violations", stage1.detail
 
     # main 原地重写同一张收据（B → C）；HEAD **不动**。
+    original = repo.git("show", f"HEAD:{receipt}")
+    c_body = json.dumps({**json.loads(original), "wall_seconds": 99.0})
     repo.git("checkout", "-q", "main")
     repo.commit({receipt: c_body}, "main: rewrite the same receipt (B -> C)")
     repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
@@ -2552,82 +2581,121 @@ def test_second_receipt_bootstrap_verdict_ignores_forged_commit_timestamps(tmp_p
 def test_receipt_present_verdict_does_not_read_commit_time_fields():
     """#1743 机械证据：判定函数源码不读提交时间字段/时间 API。
 
-    逐个提取 gate0.py 的判定函数源码，断言不含 `%aI/%ai/%at/%ct/%ci/%cI/--date/
-    GIT_AUTHOR_DATE/GIT_COMMITTER_DATE/datetime/time.`；`receipt_present_check` 只允许
-    首周 warn-only 块使用 `%cI`/`datetime`（不是判定口径）。
+    覆盖面（Standards P3-2 / Spec P4-1）：从 `receipt_present_check` 与
+    `_apply_receipt_check` 出发按静态调用闭包收集 gate0.py 内**全部**可达函数（当前 33 个，
+    含 `_in_range_receipt_landings` / `_head_tree_receipts_scan` / `is_pure_docs_commit` /
+    `is_pure_receipt_landing` / `_receipt_*` 判定链），对每个函数做 AST 扫描：
+    · 字符串常量（剔除文档字符串）不得含日期格式占位符
+      `%aI/%ai/%at/%ct/%ci/%cI/%ad/%cd/%as/%cs/%aD/%cD/%ar/%cr`，不得含
+      `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE`，不得是 `--date/--since/--until/--date-order/
+      --after/--before`（含 `=` 赋值形态）；
+    · 不得引用时间 API 名（`datetime`/`time`/`mtime`/`fromisoformat`/`strftime`/
+      `timestamp`/`now`/`utcnow`/`time_ns`/`getmtime`）。
+    唯一白名单：`receipt_present_check` 里**首周 warn-only 块**（AST `Try` 节点 + 其前一条
+    `when = ...` 赋值语句，按语句定位，不靠字符串切片）恰用一次 `%cI` +
+    `datetime`/`fromisoformat`，且只把结果写进 `warn_only`（不参与任何违规/判定分支）
+    ——该块由 `#1338` 首周宽限口径保留，不是判定输入。
     """
     src = GATE0_PATH.read_text(encoding="utf-8")
     tree = ast.parse(src)
-    funcs = {
-        node.name: "\n".join(src.splitlines()[node.lineno - 1:node.end_lineno])
-        for node in tree.body if isinstance(node, ast.FunctionDef)
-    }
-    tokens = ("%aI", "%ai", "%at", "%ct", "%ci", "%cI", "--date",
-              "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "datetime", "time.")
-    for name in (
-        "_receipt_main_published", "_receipt_handed_over_by_main",
-        "_receipt_is_main_adoption", "_receipt_matches_first_landing",
-        "_receipt_path_was_touched",
-    ):
-        found = [t for t in tokens if t in funcs[name]]
+    funcs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+    def reachable(*roots: str) -> set[str]:
+        seen: set[str] = set()
+        stack = list(roots)
+        while stack:
+            name = stack.pop()
+            if name in seen or name not in funcs:
+                continue
+            seen.add(name)
+            for node in ast.walk(funcs[name]):
+                if isinstance(node, ast.Name) and node.id in funcs:
+                    stack.append(node.id)
+                elif isinstance(node, ast.Attribute) and node.attr in funcs:
+                    stack.append(node.attr)
+        return seen
+
+    verdict_funcs = reachable("receipt_present_check", "_apply_receipt_check")
+    assert {
+        "_in_range_receipt_landings", "_head_tree_receipts_scan", "is_pure_docs_commit",
+        "is_pure_receipt_landing", "_receipt_path_was_touched",
+        "_receipt_matches_first_landing", "_receipt_is_main_adoption",
+        "_receipt_handed_over_by_main", "_receipt_main_published",
+    } <= verdict_funcs, "static call closure must include all verdict helpers"
+
+    fmt_tokens = ("%aI", "%ai", "%at", "%ct", "%ci", "%cI", "%ad", "%cd", "%as", "%cs",
+                  "%aD", "%cD", "%ar", "%cr")
+    flag_tokens = {"--date", "--since", "--until", "--date-order", "--after", "--before"}
+    env_tokens = ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE")
+    api_names = {"datetime", "time", "mtime", "fromisoformat", "strftime", "timestamp",
+                 "now", "utcnow", "time_ns", "getmtime"}
+
+    def find_tokens(node: ast.AST) -> list[tuple[str, str]]:
+        doc_ids = set()
+        for sub in ast.walk(node):
+            if (isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.body
+                    and isinstance(sub.body[0], ast.Expr)
+                    and isinstance(sub.body[0].value, ast.Constant)
+                    and isinstance(sub.body[0].value.value, str)):
+                doc_ids.add(id(sub.body[0].value))
+        hits: list[tuple[str, str]] = []
+        for sub in ast.walk(node):
+            if id(sub) in doc_ids:
+                continue
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                v = sub.value
+                hits += [(tok, v[:60]) for tok in fmt_tokens if tok in v]
+                if v in flag_tokens or any(v.startswith(f + "=") for f in flag_tokens):
+                    hits.append((v, v))
+                hits += [(tok, v[:60]) for tok in env_tokens if tok in v]
+            elif isinstance(sub, ast.Name) and sub.id in api_names:
+                hits.append((sub.id, "name"))
+            elif isinstance(sub, ast.Attribute) and sub.attr in api_names:
+                hits.append((sub.attr, "attr"))
+        return hits
+
+    # warn-only 块：`receipt_present_check` 里给 `warn_only` 赋值的 Try 节点（AST 定位，
+    # 不靠字符串切片——注释/缩进变化不会让本钉抛 ValueError 或静默失配）。
+    def assigns_warn_only(stmt: ast.AST) -> bool:
+        return any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(tg, ast.Name) and tg.id == "warn_only" for tg in node.targets)
+            for node in ast.walk(stmt)
+        )
+
+    rpc_node = funcs["receipt_present_check"]
+    body = rpc_node.body
+    warn_idx = [
+        i for i, stmt in enumerate(body)
+        if isinstance(stmt, ast.Try) and assigns_warn_only(stmt)
+    ]
+    assert len(warn_idx) == 1, f"expected exactly one warn-only block, got {len(warn_idx)}"
+    i = warn_idx[0]
+    when_stmt = body[i - 1]
+    assert (isinstance(when_stmt, ast.Assign)
+            and any(isinstance(tg, ast.Name) and tg.id == "when" for tg in when_stmt.targets)), (
+        "warn-only block must be preceded by the `when = ... %cI ...` statement"
+    )
+    warn_region = ast.Module(body=[when_stmt, body[i]], type_ignores=[])
+    warn_ids = {id(node) for node in ast.walk(warn_region)}
+    warn_hits = find_tokens(warn_region)
+    assert sum(1 for a, _ in warn_hits if a == "%cI") == 1, (
+        f"warn-only block must be the sole %cI read: {warn_hits}"
+    )
+    assert any(a == "datetime" for a, _ in warn_hits), warn_hits
+
+    for name in sorted(verdict_funcs):
+        fn = funcs[name]
+        if name == "receipt_present_check":
+            # 排除 warn-only 块（when 语句 + Try）后再扫其余部分（含 if 条件与判定分支）。
+            rest = ast.Module(
+                body=[stmt for stmt in fn.body if id(stmt) not in warn_ids],
+                type_ignores=[],
+            )
+            found = find_tokens(rest)
+        else:
+            found = find_tokens(fn)
         assert not found, f"{name} reads commit time fields/time API: {found}"
-    rpc = funcs["receipt_present_check"]
-    start = rpc.index("    # 首周 warn-only")
-    end = rpc.index("    detail = [", start)
-    rest = rpc[:start] + rpc[end:]
-    found = [t for t in tokens if t in rest]
-    assert not found, f"receipt_present_check verdict code reads time fields: {found}"
-    assert rpc[start:end].count("%cI") == 1, "warn-only block must be the sole %cI read"
-
-
-def _build_side_plain_copy_of_current_main_bytes(
-    tmp_path: Path,
-    *,
-    main_b_date: str = _OLD_DATE,
-    side_copy_date: str = _OLD_DATE,
-    main_c_date: str = _OLD_DATE,
-) -> tuple[Repo, str, str, str, str]:
-    """#1743 边界⑤ 形状：侧分支普通提交拷走 `origin/main` 当前字节，交付线保留本侧字节。
-
-    返回 `(repo, base, receipt, head, copy_commit)`。`*_date` 允许伪造提交者/作者时间字段
-    （供伪造时间钉使用）。
-    """
-    repo = Repo(tmp_path / "r")
-    base = _base_with_origin(repo)
-    repo.git("checkout", "-q", "-b", "branch")
-    c1 = repo.commit({"src/a.py": "a = 1\n"}, "code 1")
-    receipt = f"docs/gate/{c1}.json"
-    original = next(iter(repo.receipt(c1).values()))
-    repo.commit({receipt: original}, "docs(gate): land the receipt on branch")
-    repo.commit(_LEDGER_ROW, "docs(ledger): append a review-ledger row")
-    repo.commit({"src/b.py": "b = 2\n"}, "code 2 without a receipt")
-
-    b = json.loads(original)
-    b["wall_seconds"] = 61.0
-    b_body = json.dumps(b)
-    c = json.loads(original)
-    c["wall_seconds"] = 99.0
-    c_body = json.dumps(c)
-
-    repo.git("checkout", "-q", "main")
-    repo.commit({receipt: b_body}, "main: re-ran gate0 (bytes B)", date=main_b_date)
-    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
-    repo.git("checkout", "-q", "-b", "side", "branch")
-    copy_commit = repo.commit({receipt: b_body},
-                              "side: copy main's current bytes with a plain commit",
-                              date=side_copy_date)
-    repo.git("checkout", "-q", "branch")
-    repo.commit({"src/c.py": "c = 3\n"}, "branch: more code")
-    repo.git("merge", "--no-ff", "--no-commit", "-s", "ours", "side")
-    repo.commit({}, "merge side, keeping our own bytes")
-    repo.commit({"src/d.py": "d = 4\n"}, "code 4 without a receipt")
-    head = repo.git("rev-parse", "HEAD")
-    repo.git("checkout", "-q", "main")
-    repo.commit({receipt: c_body}, "main: rewrite the same receipt (B -> C)",
-                date=main_c_date)
-    repo.git("update-ref", "refs/remotes/origin/main", "HEAD")
-    repo.git("checkout", "-q", head)
-    return repo, base, receipt, head, copy_commit
 
 
 def test_donor_depth_cap_fails_closed_instead_of_raising_recursion_error(tmp_path):

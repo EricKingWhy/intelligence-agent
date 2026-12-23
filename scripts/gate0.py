@@ -1474,10 +1474,13 @@ def _receipt_path_was_touched(repo_root, base: str, head: str, tested_sha: str) 
       一律判红，单调且无时间维、不新增信任根；机械钉见
       `test_second_receipt_bootstrap_plain_copy_of_main_current_bytes_stays_red_after_origin_main_advances`
       （stage1/stage2 皆 `violations`）。
-      本跳过步是承重的：删掉整步 ⇒ 两条 adopt 钉转红（兄弟分支钉本就期望判红，不受影响）；
-      把集合换回「第二父」⇒ 兄弟分支钉（与两级链钉）转红；删掉 donor 判定 ⇒ 两条 P1 钉转红；
-      候选集合枚举去掉 `--full-history` ⇒ **0 格**（M30 = 0）；去掉 `--first-parent` ⇒ k1/k4
-      两钉；两条 flag **都**去掉 ⇒ P2 单调性钉（M33 = 1）⇒ 该钉由两条 flag 的析取保护。
+      本跳过步是承重的（#1743 矩阵实测，本树 120 例）：删掉整步（M22）⇒ 5 钉转红（3 条 adopt
+      钉 + P2 单调性钉 + donor 深度上限钉）；把集合换回「该提交的第二父」（M27）⇒ 3 钉转红
+      （k1/k4 与交付线丢弃 topic 同类钉）；删掉 donor 判定（M29）⇒ 7 钉转红（2 条 P1 洗白格钉
+      + 2 条 #1743 回归钉 + 交付线普通提交改写 main 钉 + 伪造时间钉 + 深度上限钉）；候选集合
+      枚举去掉 `--full-history` ⇒ **0 格**（M30 = 0）；去掉 `--first-parent`（M32）⇒ 3 钉
+      （k1/k4 与交付线丢弃 topic 同类钉）；两条 flag **都**去掉（M33）⇒ 1 钉（P2 单调性钉）
+      ⇒ 该钉由两条 flag 的析取保护。
       **读失败 fail-closed**：`git log` / 逐笔 `rev-parse` / `merge-base --is-ancestor` 读不到
       ⇒ 该候选（或该 donor）不成立；集合为空 ⇒ 一律按「动过」处理。
       `--not origin/main` 排除「已被 main 收下的提交」；实测它不是本判据的承重点（起点本身就是
@@ -1704,9 +1707,10 @@ def receipt_present_check(repo_root=None, bootstrap_sha=None,
         `violations`）已落盘为基线，本仓提交历史可查。修复后单调：stage1/stage2 皆
         `violations`（HEAD 不动），无时间维、无新增信任根。机械钉：
         `..._plain_copy_of_main_current_bytes_stays_red_after_origin_main_advances`
-        （回归钉，stage1/stage2 皆 `violations`）；合法对照钉
-        `..._stays_red_when_a_side_branch_plain_commit_copies_origin_mains_receipt` 同口径
-        断言 `violations`。
+        （回归钉，stage1/stage2 皆 `violations`）；原 `survives_a_side_branch_plain_commit_copying_origin_mains_receipt`
+        钉已同口径改写为回归钉（期望判红，不再是合法对照）
+        `..._stays_red_when_a_side_branch_plain_commit_copies_origin_mains_receipt`，断言
+        `violations`。
     删掉 / 藏掉 / 改坏区间内收据的现场没有本地自举出口，包括「改坏或删掉之后再写回原字节」，
     也包括「把改坏 / 删除 / 恢复原字节放到侧分支上、甚至放进侧分支自己的 merge 提交里，再让
     交付线 merge 丢弃」——两路取并后都判红（`--diff-merges=first-parent` 让侧路的 merge 提交
@@ -1938,11 +1942,13 @@ def receipt_present_check(repo_root=None, bootstrap_sha=None,
         #        字节会被放行（r9 Spec P1 的两条洗白格）。r9 补 ②、r10 给 ① 加 `--first-parent`。
         #        r6 起的 `current_main_blob` 例外已由 #1743（2026-12-23 裁决选项 A）删除：侧路
         #        与第一父交付线同口径，普通提交拷走 main 当前字节也判动过（单调判红）。
-        #        删掉整步（M22）⇒ 期望 `attested` 的 adopt 钉与 P2 单调性钉转红（期望
-        #        `violations` 的钉不会因删整步而变红）。把集合换回「该提交的第二父」（M27）
-        #        ⇒ 只打掉侧路 P1 洗白钉（其余钉的字节从不由第二父携带）。删掉 donor 判定（M29）
-        #        ⇒ 恰好两条 P1 钉。候选集合枚举去掉 `--first-parent`（M32）⇒ k1/k4 两钉；
-        #        **同时**去掉两条 flag（M33）⇒ P2 单调性钉。单删 `--full-history`（M30）
+        #        删掉整步（M22，#1743 本树实测 5 钉）⇒ 3 条 adopt 钉 + P2 单调性钉 + 深度上限
+        #        钉转红。把集合换回「该提交的第二父」（M27，实测 3 钉）⇒ 打掉 k1/k4 与交付线
+        #        丢弃 topic 同类钉。删掉 donor 判定（M29，实测 7 钉）⇒ 2 条 P1 洗白格钉 + 2 条
+        #        #1743 回归钉 + 交付线普通提交改写 main 钉 + 伪造时间钉 + 深度上限钉。
+        #        候选集合枚举去掉 `--first-parent`
+        #        （M32，实测 3 钉）⇒ k1/k4 与交付线丢弃 topic 同类钉；
+        #        **同时**去掉两条 flag（M33，实测 1 钉）⇒ P2 单调性钉。单删 `--full-history`（M30）
         #        ⇒ **0 failed**（r10 实测，如实登记）。k1/k4 由 `--first-parent` 独承；P2
         #        单调性钉由两条 flag 的析取保护。两条读失败路径（`log` / 单笔 `rev-parse`）
         #        都 fail-closed。
