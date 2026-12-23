@@ -1,0 +1,1 @@
+2026-12-22	#1742 第三修复轮窄复审 P3-S1 机械归属（非内容审查主张）：1be7b4ee0 改 tests/tooling/test_gate0_receipt_present.py 仅读失败钉前置两笔 gate0._git_at（landing_commit/changed_commits）移入 _clean_env() 块，GIT_DIR 注入形状不再 IndexError；无判定逻辑改动。读数：读失败钉正常 1 passed（9.80s）与 GIT_DIR 注入 1 passed（9.29s）；全文件 72 passed（304.14s）。独立窄复审待派。	803f8c24393b5f4f6223dd29b90328198a5b0512..1be7b4ee0bd6c69cbfc33318a222b21de1a533c1

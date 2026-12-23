@@ -1233,6 +1233,92 @@ def transfer_diff_docs_only(repo_root, p: str, c: str) -> bool:
     return all(len(r) >= 2 and r[0] in ("A", "M") and _doc_pattern().match(r[1]) for r in rows)
 
 
+def _receipt_main_published(repo_root, path: str) -> tuple[set[str], str]:
+    """`origin/main` 第一父线上出版过的 blob 集合 + 当前 blob（路径项/内容项共用）。
+
+    枚举以 `--first-parent --full-history` 为界：被 main merge 进来又丢弃的侧支提交不算出版；
+    `--full-history` 防止默认路径简化把「main 真的出版过、后来被一笔 TREESAME merge 换掉」的
+    提交剪掉——但当前 git 实测在 `--first-parent` 之下它不改变集合（见 `_receipt_path_was_touched`
+    docstring 的 M30 = 0；保留它是跨 git 版本的 belt-and-braces 与 r9 语义连续性，**不是牙齿**）。
+    读失败（`log` rc≠0 / 单笔 `rev-parse` 失败）⇒ 缺项；调用方按集合为空、current 为空处理
+    （fail-closed，绝不因为读不到就放行）。
+    """
+    candidates: set[str] = set()
+    main_paths = _git_at(repo_root, "log", "--first-parent", "--full-history",
+                         "--format=%H", "origin/main", "--", path)
+    if main_paths.returncode == 0:
+        for main_commit in main_paths.stdout.split():
+            got = _git_at(repo_root, "rev-parse", f"{main_commit}:{path}")
+            if got.returncode == 0:
+                candidates.add(got.stdout.strip())
+    upstream_now = _git_at(repo_root, "rev-parse", f"origin/main:{path}")
+    current_main_blob = (
+        upstream_now.stdout.strip() if upstream_now.returncode == 0 else ""
+    )
+    return candidates, current_main_blob
+
+
+def _receipt_handed_over_by_main(
+    repo_root, path: str, commit: str, blob: str,
+    adopted: dict[tuple[str, str], bool], depth: int = 0,
+) -> bool:
+    """该提交的 blob 是否由「main 侧的父」逐字交给它（链式放宽，memo 防重）。
+
+    只认「父持同样字节、且父是 origin/main 的祖先或本身也是被 main 交来的」：
+    分支自己写出的字节（哪怕 main 曾出版过）没有这样的父，不成立（r9 Spec P1）。
+
+    键含 `blob`：同一 commit 用不同 blob 问会得到不同答案；当前 memo 是每次调用局部量，
+    键写全 `(commit, blob)` 后将来提到模块级也不会静默错。
+
+    深度上限 `_DONOR_MAX_DEPTH`：递归深度 = 侧转手链长度。**语义契约是 fail-closed**——
+    超限按「不成立」处理（返回 **False** ⇒ 调用方不跳过 ⇒ 判「动过」/内容项判红），
+    绝不让 `RecursionError` 裸穿 `receipt_present_check`（r10 Standards P4-1）。
+    """
+    if depth >= _DONOR_MAX_DEPTH:
+        # 保留 `file=sys.stderr`（r11 Standards P4-2 已评估）：诊断类信息走 stderr 更合适，
+        # donor 转手链超限在真实仓不可达；不进 `lanes[].output_tail`、不进收据 JSON。
+        print(f"donor 转手链超过 {_DONOR_MAX_DEPTH} 跳，按「动过」处理（fail-closed）",
+              file=sys.stderr)
+        return False
+    key = (commit, blob)
+    if key in adopted:
+        return adopted[key]
+    parents = _git_at(repo_root, "rev-list", "--parents", "-n", "1",
+                      commit).stdout.split()[1:]
+    answer = False
+    for parent in parents:
+        got = _git_at(repo_root, "rev-parse", f"{parent}:{path}")
+        if got.returncode != 0 or got.stdout.strip() != blob:
+            continue
+        if _git_at(repo_root, "merge-base", "--is-ancestor",
+                   parent, "origin/main").returncode == 0:
+            answer = True
+            break
+        if _receipt_handed_over_by_main(
+            repo_root, path, parent, blob, adopted, depth + 1,
+        ):
+            answer = True
+            break
+    adopted[key] = answer
+    return answer
+
+
+def _receipt_is_main_adoption(
+    repo_root, path: str, commit: str, blob: str,
+    candidates: set[str], adopted: dict[tuple[str, str], bool],
+) -> bool:
+    """交付线/内容项同口径跳过判据（#1742）：blob ∈ main 第一父线出版集合 **且** donor 成立。
+
+    两个条件缺一不可、复用同一出版集合枚举（`_receipt_main_published`）与同一 donor 判定
+    （`_receipt_handed_over_by_main`）：只问集合没有身份约束（普通提交写出 main 曾出版字节会被
+    放行），只问 donor 会把 main merge 后丢弃的 topic 字节放行（其提交是 main 祖先但 blob 从未
+    进第一父线）。读失败一律不成立（fail-closed）。
+    """
+    return blob in candidates and _receipt_handed_over_by_main(
+        repo_root, path, commit, blob, adopted,
+    )
+
+
 def _receipt_matches_first_landing(
     repo_root, tested_sha: str, *, include_merges: bool = False,
 ) -> bool:
@@ -1241,6 +1327,14 @@ def _receipt_matches_first_landing(
     `include_merges`（默认关，既有调用点行为不变）给 `git log` 加 `-m`：默认 git 不对 merge
     提交做 diff，收据首次落地在 merge 冲突解决里时看不到任何 A 提交 ⇒ 恒 False。gen-2 自举
     与 `_in_range_receipt_landings` 同口径，必须能看见 merge 落地。
+
+    #1742：`include_merges=True` 时，若 HEAD blob 与首次落地 blob 不同（交付线 sync merge 逐字
+    收下 main 改写过的收据字节），允许**仅当**首次落地后第一父链上对该路径的每一笔 D/M 都
+    满足同口径双条件（blob ∈ main 第一父线出版集合 + donor 身份成立，与路径项跳过步共用
+    `_receipt_main_published` / `_receipt_handed_over_by_main`）且 HEAD blob 是其中最新一笔的
+    blob。普通提交没有持有该 blob 的父 ⇒ donor 不成立 ⇒ 不放行改写后的字节（洗白格 ④
+    ⇒ False；洗白格 ① 的 HEAD 回到首次落地字节 ⇒ `original_blob == current_blob` 提前
+    返回 True，① 由路径项集合格拒绝）。读失败一律 False（fail-closed）。
     """
     path = f"docs/gate/{tested_sha}.json"
     args = ["log"]
@@ -1256,11 +1350,60 @@ def _receipt_matches_first_landing(
     # git log is newest-first; the oldest add keeps delete/re-add from replacing the evidence.
     original = _git_at(repo_root, "rev-parse", "--verify", f"{commits[-1]}:{path}")
     current = _git_at(repo_root, "rev-parse", "--verify", f"HEAD:{path}")
-    return (
-        original.returncode == 0
-        and current.returncode == 0
-        and original.stdout.strip() == current.stdout.strip()
-    )
+    if original.returncode != 0 or current.returncode != 0:
+        return False
+    original_blob = original.stdout.strip()
+    current_blob = current.stdout.strip()
+    if original_blob == current_blob:
+        return True
+    if not include_merges:
+        return False
+    # #1742 交付线 adoption：以**第一父链上的首次落地**为准。首次落地 blob 就等于 HEAD blob
+    # ⇒ 交付线从未动过它（含「分支此前无收据、main 先出版 A 再改写 B、交付线首次 sync merge
+    # 落 B」）；否则首次落地后交付线对该路径的**每一笔**改动都须满足同口径双条件
+    # （blob ∈ main 第一父线出版集合 + donor 身份成立，与路径项跳过步共用
+    # `_receipt_main_published` / `_receipt_handed_over_by_main`），且最新一笔的 blob ==
+    # HEAD blob。普通提交没有持有该 blob 的父 ⇒ donor 不成立 ⇒ 不放行改写后的字节
+    # （洗白格 ④ ⇒ False；洗白格 ① 的 HEAD 回到首次落地字节 ⇒ `original_blob ==
+    # current_blob` 提前返回 True，① 由路径项集合格拒绝）。只问「main 曾出版」也会被普通
+    # 提交绕过。读失败一律 False（fail-closed）。
+    landings = _git_at(repo_root, "log", "--first-parent", "--no-renames",
+                       "--diff-filter=A", "--format=%H", "HEAD", "--", path)
+    if landings.returncode != 0:
+        return False
+    landing_commits = [line for line in landings.stdout.splitlines() if line]
+    if not landing_commits:
+        return False
+    landing_commit = landing_commits[-1]  # newest-first ⇒ 最老的第一父落地
+    got = _git_at(repo_root, "rev-parse", f"{landing_commit}:{path}")
+    if got.returncode != 0:
+        return False
+    landing_blob = got.stdout.strip()
+    if landing_blob == current_blob:
+        return True
+    changes = _git_at(repo_root, "log", "--first-parent", "--no-renames",
+                      "--diff-filter=DMR", "--format=%H", f"{landing_commit}..HEAD",
+                      "--", path)
+    if changes.returncode != 0:
+        return False
+    changed = [line for line in changes.stdout.split() if line]
+    if not changed:
+        return False
+    candidates, _current_main_blob = _receipt_main_published(repo_root, path)
+    adopted: dict[tuple[str, str], bool] = {}
+    newest_blob = None
+    for commit in changed:  # git log is newest-first
+        got = _git_at(repo_root, "rev-parse", f"{commit}:{path}")
+        if got.returncode != 0:
+            return False
+        blob = got.stdout.strip()
+        if newest_blob is None:
+            newest_blob = blob
+        if not _receipt_is_main_adoption(
+            repo_root, path, commit, blob, candidates, adopted,
+        ):
+            return False
+    return newest_blob == current_blob
 
 
 def _receipt_path_was_touched(repo_root, base: str, head: str, tested_sha: str) -> bool:
@@ -1294,12 +1437,23 @@ def _receipt_path_was_touched(repo_root, base: str, head: str, tested_sha: str) 
       ⚠ `--full-history` 在**跳过步的候选集合枚举**上**已被 `--first-parent` 完全覆盖**
       （r10 实测 M30 = 0 failed：单删它一格不红）。保留它是跨 git 版本的 belt-and-braces
       与 r9 语义连续性，**不是牙齿**：见下。
-      命中提交还要过一道**收下 main 字节**的跳过步，两个条件缺一不可：
+      命中提交还要过一道**收下 main 字节**的跳过步（#1742 起两路口径**分列**，见
+      `_receipt_is_main_adoption` / `_receipt_path_was_touched` 实现）：
+        · **第一父交付线命中**（严格双条件，**无** `current_main_blob` 例外）：该提交在该
+          路径的 blob ∈ `origin/main` 第一父线出版过的字节（`git log --first-parent
+          --full-history --format=%H origin/main -- path` 逐笔 `rev-parse <c>:<path>`），
+          **且** donor 身份成立（该 blob 由「main 侧的父」逐字交给它，链式、memo，见
+          `_receipt_handed_over_by_main`）。普通提交（无持有该 blob 的父）写出 main 曾出版
+          字节或拷走 main 当前字节均不跳过（AC2 洗白格 ①/④）。
+        · **分支侧历史命中**（双条件，**或** main 当前 blob 例外）：blob ∈ 同一出版集合，
+          **且**（donor 身份成立 **或** 它就是 `origin/main` **当前**的 blob——r6 起的既存
+          显式例外，边界⑤ 形状保留）。
+      两个集合/身份条件的由来：
         ① 该提交在该路径的 blob ∈ `origin/main` **第一父线上**出版过的字节
            （`git log --first-parent --full-history --format=%H origin/main -- path`
            逐笔 `rev-parse <c>:<path>`；被 main merge 进来却又丢弃的侧支提交**不算**出版）；
         ② 该字节是**由一个「main 侧的父」逐字交给它的**（donor 身份，链式、memo；
-           见内层 `_handed_over_by_main`），或者它就是 `origin/main` **当前**的 blob。
+           见模块级 `_receipt_handed_over_by_main`）。侧路另加 `origin/main` 当前 blob 例外。
       用「main 历史线上的字节」而不是「main 现在的字节」：长生命周期分支先 sync 收下 main
       当时写的字节、之后 main 又原地改写同一张收据两次、分支再 sync 一次，只用当前 blob 比会
       把这笔历史的旧基准判掉、把合法形状误判成动过（r7 P2-1；同一 HEAD 会随 main 前进由
@@ -1339,8 +1493,9 @@ def _receipt_path_was_touched(repo_root, base: str, head: str, tested_sha: str) 
         repo_root, "log", "--first-parent", "--no-renames", "--diff-filter=DMR",
         "--format=%H", f"{base}..{head}", "--", path,
     )
-    if first_parent.returncode != 0 or first_parent.stdout.strip():
+    if first_parent.returncode != 0:
         return True
+    first_parent_hits = [c for c in first_parent.stdout.split() if c]
     side = _git_at(
         repo_root, "log", "--full-history", "--diff-merges=first-parent", "--no-patch",
         "--no-renames", "--diff-filter=DMR", "--format=%H", f"{base}..{head}",
@@ -1348,99 +1503,46 @@ def _receipt_path_was_touched(repo_root, base: str, head: str, tested_sha: str) 
     )
     if side.returncode != 0:
         return True
-    commits = [c for c in side.stdout.split() if c]
-    if not commits:
+    side_hits = [c for c in side.stdout.split() if c]
+    if not first_parent_hits and not side_hits:
         return False
-    # 收下 main 字节的候选集合 = `origin/main` **第一父线上**出版过的字节。
-    # `--first-parent` 必带（r10 Spec P1）：不带它时 `git log origin/main -- <path>` 会把
-    # 「main merge 过某分支、但那笔 merge 把内容丢弃（`-s ours` / 冲突解成 main 侧）」的侧支
-    # 提交也算成「main 出版」⇒ topic 写坏的字节被 main 丢弃后，侧分支收下它就能洗白
-    # （r10 Spec 的 k1/k4 两格；r6/r8 判红、r7/r9 放行）。第一父线是「main 真的交付过什么」
-    # 的唯一口径；被带入又丢弃的侧支提交的收据责任不在 main。
-    # `--full-history` 在本组合下已不改变集合（r10 M30 = 0）；P2 单调性钉由它与
-    # `--first-parent` 的**析取**保护（M32 只打掉 k1/k4、M33 才打掉 P2 钉），k1/k4 的
-    # 唯一承重点是 `--first-parent`。保留 `--full-history` 是跨 git 版本的 belt-and-braces
-    # 与 r9 语义连续性。默认路径简化会把「main 真的出版过、后来被一笔 TREESAME merge 换掉」
-    # 的提交剪掉，集合会随 main 前进而缩小 ⇒ 合法格误红且不单调（r9 Spec P2）——这是 r8/r9
-    # 时代的口径；`--first-parent` 关掉的正是「merge 对哪一父 TREESAME 就沿那一父化简」这条
-    # 重写规则，第一父线上的提交因此保持逐笔可见，M30 = 0 即此。
-    # 两者组合的语义 = 「第一父线上出现过、且没有被后续 TREESAME merge 吞掉的历史」。
-    # 读失败（`log` rc≠0 / 单笔 `rev-parse` 失败）⇒ 该候选不进集合；集合为空 ⇒ 一律判动过
-    # （fail-closed，绝不因为读不到就放行）。
-    candidates = set()
-    main_paths = _git_at(repo_root, "log", "--first-parent", "--full-history",
-                         "--format=%H", "origin/main", "--", path)
-    if main_paths.returncode == 0:
-        for main_commit in main_paths.stdout.split():
-            got = _git_at(repo_root, "rev-parse", f"{main_commit}:{path}")
-            if got.returncode == 0:
-                candidates.add(got.stdout.strip())
-    # `origin/main` 的当前 blob 单独放行：这是 r6 起的既存边界（「main 当前字节无条件收下」），
-    # 与 donor 判定并列而非被它吸收——侧分支用普通提交拷走 main **当前**字节的合法形状，其父
-    # 并不持有该字节（donor 判定为 False），实测去掉这一项该格由 `attested` 翻 `violations`
-    # （r9 探针 `p1:current`）。r8 文档里「集合天然包含 main 当前 blob，故该候选冗余」只对
-    # `--full-history` 下的集合成立，不代替这条身份例外。
-    upstream_now = _git_at(repo_root, "rev-parse", f"origin/main:{path}")
-    current_main_blob = (
-        upstream_now.stdout.strip() if upstream_now.returncode == 0 else ""
-    )
+    # 收下 main 字节的候选集合 = `origin/main` **第一父线上**出版过的字节（共用
+    # `_receipt_main_published`）。`--first-parent` 必带（r10 Spec P1）：被 main merge 过但
+    # 丢弃的 topic 字节不在集合内（r10 Spec 的 k1/k4 两格）。`--full-history` 在此组合下不改变
+    # 集合（r10 M30 = 0），保留是跨 git 版本的 belt-and-braces 与 r9 语义连续性；P2 单调性钉
+    # 由两条 flag 的析取保护（M32 只打掉 k1/k4、M33 才打掉 P2 钉），k1/k4 唯一承重点是
+    # `--first-parent`。读失败 ⇒ 缺项；集合为空 ⇒ 一律判动过（fail-closed）。
+    candidates, current_main_blob = _receipt_main_published(repo_root, path)
     adopted: dict[tuple[str, str], bool] = {}
-
-    def _handed_over_by_main(commit: str, blob: str, depth: int = 0) -> bool:
-        """该提交的 blob 是否由「main 侧的父」逐字交给它（链式放宽，memo 防重）。
-
-        只认「父持同样字节、且父是 origin/main 的祖先或本身也是被 main 交来的」：
-        分支自己写出的字节（哪怕 main 曾出版过）没有这样的父，不跳过（r9 Spec P1）。
-
-        键含 `blob`：函数签名是 `(commit, blob)`，语义上同一 commit 用不同 blob 问会得到不同
-        答案。今天按 commit 记忆也安全（`adopted` 是每次调用的局部量，`path` 由 `tested_sha`
-        唯一决定 ⇒ `rev-parse <commit>:<path>` 是 commit 的函数），但那是**隐式**不变量；
-        键写全 `(commit, blob)` 后，将来把 memo 提到模块级做跨调用缓存也不会静默错。
-
-        深度上限 `_DONOR_MAX_DEPTH`：递归深度 = 侧转手链长度。真实仓里 donor 判定一次都不会
-        被调用（侧路命中集合为空），但**语义契约是 fail-closed**——超限按「不成立」处理
-        （返回 **False** ⇒ 调用方不跳过 ⇒ 判「动过」），绝不让 `RecursionError` 裸穿
-        `receipt_present_check`（r10 Standards P4-1：实测 1000 层链直接抛 `RecursionError`）。
-        ⚠ 返回值的语义是「main 交来的 ⇒ 放行」，所以 fail-closed 对应 **False** 而不是 True
-        （r10 实现时一度写反：1000 跳探针实测 r9 抛 `RecursionError`、写反的 fix10 判
-        `attested`——两个都不是契约要的「判红」）。
-        """
-        if depth >= _DONOR_MAX_DEPTH:
-            # 保留 `file=sys.stderr`（r11 Standards P4-2 已评估）：诊断类信息走 stderr 更合适，
-            # donor 转手链超限在真实仓不可达；不进 `lanes[].output_tail`、不进收据 JSON。
-            print(f"donor 转手链超过 {_DONOR_MAX_DEPTH} 跳，按「动过」处理（fail-closed）",
-                  file=sys.stderr)
-            return False
-        key = (commit, blob)
-        if key in adopted:
-            return adopted[key]
-        parents = _git_at(repo_root, "rev-list", "--parents", "-n", "1",
-                          commit).stdout.split()[1:]
-        answer = False
-        for parent in parents:
-            got = _git_at(repo_root, "rev-parse", f"{parent}:{path}")
-            if got.returncode != 0 or got.stdout.strip() != blob:
-                continue
-            if _git_at(repo_root, "merge-base", "--is-ancestor",
-                       parent, "origin/main").returncode == 0:
-                answer = True
-                break
-            if _handed_over_by_main(parent, blob, depth + 1):
-                answer = True
-                break
-        adopted[key] = answer
-        return answer
-
-    for commit in commits:
+    # 第一父交付线命中（#1742）：补与侧路同口径的跳过步（main 出版集合 + donor 双条件，
+    # 共用上面同一枚举与同一 donor 判定）。合法 sync merge 逐字收下 main 改写过的字节即跳过；
+    # 普通提交没有持有该 blob 的父 ⇒ donor 不成立 ⇒ 判动过（洗白格 ①/④）。这里不加侧路的
+    # `current_main_blob` 例外：普通提交拷走 main 当前字节也不得被交付线放行（AC2）。
+    for commit in first_parent_hits:
         theirs = _git_at(repo_root, "rev-parse", f"{commit}:{path}")
         if theirs.returncode != 0:
             return True
         blob = theirs.stdout.strip()
-        # 两个条件缺一不可：字节 ∈ main 历史线上的字节（**不是**「任何分支写过的字节」），
-        # 且**由一个 main 侧的父逐字交给它**（donor 身份）。只问前半句会让「分支自己用普通
-        # 提交写出 main 曾出版、现已替换掉的字节」被当成 adoption 放行（r9 Spec P1 的洗白格）。
+        if _receipt_is_main_adoption(
+            repo_root, path, commit, blob, candidates, adopted,
+        ):
+            continue
+        return True
+    # 分支侧历史命中：跳过条件放过「收下 **main 交来的**字节」，两个条件缺一不可：① 命中
+    # 提交在该路径上的 blob ∈ main 第一父线出版集合；② 该字节由「main 侧的父」逐字交给它
+    # （donor 身份，链式）**或**它就是 `origin/main` 当前的 blob（r6 起的显式例外，与 donor
+    # 判定并列而非被它吸收；边界⑤ 形状保留，见 docstring）。读失败 ⇒ 该候选/donor 不成立。
+    for commit in side_hits:
+        if commit in first_parent_hits:
+            # 第一父命中已按交付线口径判过（通过才会走到这里）⇒ 不重复判。
+            continue
+        theirs = _git_at(repo_root, "rev-parse", f"{commit}:{path}")
+        if theirs.returncode != 0:
+            return True
+        blob = theirs.stdout.strip()
         if blob in candidates and (
-            blob == current_main_blob or _handed_over_by_main(commit, blob)
+            blob == current_main_blob
+            or _receipt_handed_over_by_main(repo_root, path, commit, blob, adopted)
         ):
             continue
         return True
@@ -1569,13 +1671,27 @@ def receipt_present_check(repo_root=None, bootstrap_sha=None,
         改好」的变体同样跳过）。按上面已登记的口径「main 侧提交的收据责任在 main」处理，不
         当作本分支的编辑。**注意范围**：这里的「出版」= 出现在 `origin/main` 的**第一父线**上；
         「main merge 过某分支但把内容丢弃」的侧支提交**不在**此列（r10 Spec P1 已把它判红）。
-        ② 该口径只落在侧路；交付线（第一父链）上直接 sync 收下 main 改写过的字节仍没有跳过步
-        ⇒ 合法形状误红 / 死锁（Standards r8 P3-1，r4 起既存，三单实测第一父 DMR 命中
-        `docs/gate/` 为 0/0/0；本轮**不修**，另开票）。
+        ② **#1742 已修复**：交付线（第一父链）命中补上与侧路**同口径**的跳过步（共用同一个
+        出版集合枚举 `_receipt_main_published` 与同一 donor 判定 `_receipt_handed_over_by_main`：
+        收下 blob ∈ main 第一父线出版集合 + donor 身份成立，fail-closed），gen-2 自举的**内容项**
+        （`_receipt_matches_first_landing(include_merges=True)`）对交付线 adoption 也按同一双条件
+        判定（首次落地后交付线对该路径的每一笔改动都须为 main adoption，且 HEAD blob 为最新一笔
+        的 blob）。合法 sync merge 逐字收下 main 改写过的收据字节 ⇒ 两项皆成立、整体 `attested`；
+        普通提交（无持有该 blob 的父 ⇒ donor 不成立）自己写出 main 曾出版字节仍判红（洗白格
+        ①/④）。交付线跳过步**不**带侧路的 `current_main_blob` 例外（普通提交拷走 main 当前字节
+        也不得借交付线放行；边界⑤ 形状只在侧路保持原状）。机械钉：
+        `..._survives_a_delivery_sync_merge_adopting_main_bytes` /
+        `..._survives_a_delivery_sync_merge_whose_first_landing_is_main_bytes`（合法形状），
+        `..._stays_red_when_a_delivery_plain_commit_writes_replaced_main_bad_bytes` /
+        `..._stays_red_when_a_delivery_merge_adopts_a_sibling_branchs_bytes` /
+        `..._stays_red_when_delivery_merge_adopts_a_discarded_topics_fail_bytes` /
+        `..._stays_red_when_a_delivery_plain_commit_rewrites_to_main_bytes`（洗白格 ①–④）与
+        `..._stays_red_when_the_delivery_content_term_read_fails`（内容项读失败 fail-closed）。
         ③ 被交付线逐字收下的「出生即 FAIL」收据不阻断 gen-2 自举（Standards r8 P4-1，r0 起
         既存，与跳过步无关：删掉整个跳过步也改不动它）。
-        ④ 第一父交付线的**命中**分支在现实现下被侧路完全覆盖（Standards r9 P4-1 实测
-        M28 = 0 failed）：保留它是语义上的第一道闸与侧路将来放宽时的后备，别当成死代码删。
+        ④ 第一父交付线的**命中**分支在 #1742 前被侧路完全覆盖（Standards r9 P4-1 实测
+        M28 = 0 failed）；#1742 给它补上同口径跳过步（②）后两路各自独立判定：第一父路不跳过
+        ⇒ 判动过，即使侧路会跳过也一样（交付线是语义上的第一道闸）。
         ⑤ **侧分支用普通提交拷走 `origin/main` 当前字节**的合法形状**不单调**：main 原地重写
         同一张收据后，同一 HEAD 由 `attested` 翻 `violations`（r10 P2 / Standards S-1，四树
         实测：r6 翻、r7 翻、r8 不翻、r9 起翻）。直接原因：`current_main_blob` 例外判的是 main
@@ -1784,7 +1900,9 @@ def receipt_present_check(repo_root=None, bootstrap_sha=None,
         #    另加两条合取项，都只验「落过的收据**没被动过**」、不验是否仍有效（stale 收据本就
         #    不是有效收据，拿 `in_range_receipts` 作包含域会让第二代现场自己判红 = 修复失效）：
         #      · 内容：每张落过的收据仍与**首次落盘时的内容**一致（`_receipt_matches_first_landing`，
-        #        带 `-m` 以看见 merge 落地）。`attested` 是整跑结论，一次放行覆盖本次**全部**
+        #        带 `-m` 以看见 merge 落地；#1742 起首次落地后交付线若经同口径双条件 = main
+        #        adoption 收到改写字节，允许 HEAD blob 与首次落地不同，见该函数 docstring）。
+        #        `attested` 是整跑结论，一次放行覆盖本次**全部**
         #        违规；没有这一条，另有一张在场收据制造 stale 时，删掉/藏掉自己落过的收据
         #        （乃至已提交的 FAIL 收据）就能把 6/7 洗成 7/7。它同时承担 key 检查：删除后
         #        `rev-parse HEAD:<path>` 失败即 False（原 `landed - set(receipts)` 子集判据因此
