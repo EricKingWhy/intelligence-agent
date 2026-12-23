@@ -1459,7 +1459,8 @@ def _receipt_path_was_touched(repo_root, base: str, head: str, tested_sha: str) 
       枚举**以 `--first-parent` 为界**（被 main merge 进来又丢弃的侧支提交**不算**出版），
       `--full-history` 在此之上**不再改变集合**（r10 实测：`pruned_legal` 场景下 `--first-parent`
       已命中 main 自己的两笔提交，`--full-history` 多出的只是一笔持同一 blob 的侧支提交）。
-      `--first-parent` 是 **k1/k4 的唯一承重点**：去掉它（M32）⇒ k1/k4 两钉。P2 单调性钉
+      `--first-parent` 是 **k1/k4 的唯一承重点**：去掉它（M32）⇒ 3 钉（k1/k4 与交付线
+      丢弃 topic 同类钉）。P2 单调性钉
       （`pruned_legal` 的 `flip` 形状）则由两条 flag 的**析取**保护——单删 `--full-history`
       （M30）⇒ **0 格**，单删 `--first-parent`（M32）⇒ **不含** P2 钉，**两条同时去掉**
       （M33）⇒ P2 钉。任一条在位即可，所以不能说「承重迁移到了 `--first-parent`」。
@@ -1514,7 +1515,8 @@ def _receipt_path_was_touched(repo_root, base: str, head: str, tested_sha: str) 
     # `_receipt_main_published`）。`--first-parent` 必带（r10 Spec P1）：被 main merge 过但
     # 丢弃的 topic 字节不在集合内（r10 Spec 的 k1/k4 两格）。`--full-history` 在此组合下不改变
     # 集合（r10 M30 = 0），保留是跨 git 版本的 belt-and-braces 与 r9 语义连续性；P2 单调性钉
-    # 由两条 flag 的析取保护（M32 只打掉 k1/k4、M33 才打掉 P2 钉），k1/k4 唯一承重点是
+    # 由两条 flag 的析取保护（M32 打掉 k1/k4 与交付线丢弃 topic 同类钉、不含 P2 钉，
+    # M33 才打掉 P2 钉），k1/k4 唯一承重点是
     # `--first-parent`。读失败 ⇒ 缺项；集合为空 ⇒ 一律判动过（fail-closed）。
     candidates = _receipt_main_published(repo_root, path)
     adopted: dict[tuple[str, str], bool] = {}
@@ -1664,7 +1666,8 @@ def receipt_present_check(repo_root=None, bootstrap_sha=None,
         的 tip 上，只用后者会把合法形状误判成动过（r7 P2-1）。枚举**以 `--first-parent` 为界**：
         默认路径简化会把「main 真的出版过、后来被一笔 TREESAME merge 换掉」的提交剪掉 ⇒ 合法
         分支收下的旧字节被判红，且集合随 main 前进而缩小 ⇒ 同一 HEAD 由 attested 翻 violations
-        （r9 Spec P2）。r10 起 `--first-parent` 是 k1/k4 的唯一承重点（M32 ⇒ k1/k4 两钉）；
+        （r9 Spec P2）。r10 起 `--first-parent` 是 k1/k4 的唯一承重点（M32 ⇒ 3 钉：k1/k4 与
+        交付线丢弃 topic 同类钉）；
         P2 单调性钉由两条 flag 的**析取**保护（M30 = 0、M32 不含它、M33 = 1 才是它）；
         `--full-history` 单删不改变集合。**也不能只问「字节是否曾被 main 出版」**：它没有身份约束，分支自己用
         普通提交写出 main 曾出版、现已替换掉的字节（含 FAIL 字节）会被放行（r9 Spec P1）。
