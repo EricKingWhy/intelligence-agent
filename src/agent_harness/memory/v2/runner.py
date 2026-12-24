@@ -104,13 +104,16 @@ from agent_harness.memory.v2.roles import MemoryModelRoles
 from agent_harness.model.config import ModelConfig
 from agent_harness.model.provider import create_chat_model
 from agent_harness.session import (
+    MEMORY_DEGRADED,
     MEMORY_HUMAN_BLOCKED,
     MEMORY_HUMAN_UPDATED,
+    TASK_PROTECTED_FACT,
     USER_MESSAGE,
     Session,
     SessionEvent,
 )
 from agent_harness.session.errors import SeqConflict
+from agent_harness.session.event import MEMORY_UPDATED
 from agent_harness.session.store import JsonlSessionStore
 
 logger = logging.getLogger(__name__)
@@ -285,6 +288,22 @@ class SessionEventSink:
         )
 
 
+#: 可能被后台/旁路写者插进 `user/message` 与 `run/started` 之间的**非投影**事件类型。
+#: 它们不参与本轮投影（`projection` 的允许清单只读四类对话事件），回退找本轮用户
+#: 发言时跳过。本表只登记已证实的生产注入点（后台记忆 sink 的 `memory/*` 观测写、
+#: recall 降级、运行时显式规则手势的 `task/protected_fact`）；**新增会话级写入者时
+#: 须评估是否纳入**——判据是它不在 projection 允许清单内、且可能落在
+#: `append_async(USER_MESSAGE)` 与 `begin_run` 之间。漏登的后果是本轮用户发言拿不到
+#: 别名（安静 `NO_MEMORY`），所以不要把它扩成"跳过任意非对话事件"。
+_INTERLEAVED_NON_PROJECTED_EVENT_TYPES: frozenset[str] = frozenset({
+    MEMORY_DEGRADED,
+    MEMORY_UPDATED,
+    MEMORY_HUMAN_UPDATED,
+    MEMORY_HUMAN_BLOCKED,
+    TASK_PROTECTED_FACT,
+})
+
+
 def run_slice_bounds(
     events: Sequence[SessionEvent], run_id: str,
 ) -> tuple[int, int] | None:
@@ -312,25 +331,54 @@ def run_slice_bounds(
     按定义都属于这一轮；而过滤器会把这一轮里其它 `run_id` 为 `None` 的事件重新丢掉——
     那正是本条修正要防的那个错误，写回过滤器就等于把 bug 换个地方重写一遍。
 
-    # 为什么只吞**一条**而不是"一路往前吞"（T8 两轴审查后收紧）
+    # 为什么"紧邻"不成立：后台观测事件可以插在中间（#1739 实测）
+
+    初版只回退**一步**且要求 `events[start - 1].type == USER_MESSAGE`。这个假设在两种
+    生产路径上不成立，二者都会让本轮 user 消息留在区间外（它 `run_id is None`）⇒ 投影
+    不发别名 ⇒ 模型结构上引不到本轮用户原话 ⇒ 该轮形成安静地 `NO_MEMORY`：
+
+    * 后台记忆 job 的观测写（`SessionEventSink.emit` / markdown 漂移通知/
+      `_register_protected_constraint_candidates`）落在 `append_async(USER_MESSAGE)`
+      返回到 `begin_run` 之间的 `await` 点里：`memory/updated`、`memory/human_updated`、
+      `memory/human_blocked`、`memory/degraded`（带的是**上一个 run** 的 `run_id`）或
+      `task/protected_fact`（`run_id is None`）。全量负载下这正是 AC6 偶发
+      "SQLite 只有 2 条"的机制（#1739 探针确定性复现）。
+    * 运行时自身的显式规则手势（`register_explicit_constraint`，`agent/runtime.py`）在
+      user/message 落盘后、`begin_run` 之前**同步**追加一条 `task/protected_fact`。
+
+    所以回退时跳过这些**不属于本轮投影输入**的观测事件，再认那条 `user/message`。
+
+    # 为什么仍只吞**一条** `user/message`（T8 两轴审查后收紧，S6）
 
     初版写成 `while ... == USER_MESSAGE`，理由是"上一轮的末尾是 `run/completed`，会挡住
     它"。那个论证只覆盖了"上一轮正常终结"这一种形态：`_drive` 在 `yield user_event` 与
     `begin_run` 之间被断连时，user 事件**已经落盘**，而 `run/started` 与终态都不会写
     （`_TerminalFinalizer` 对 `run_id is None` 直接 return）⇒ 日志里会出现**连续两条**
-    `user/message`，`while` 会把那条孤儿一并吞进本轮（它会进 `current_run`、拿到别名，
-    于是可以被当作本轮证据）。改成 `if` 之后，生产里两者在**合法输入上等价**
-    （`begin_run` 紧邻 user 消息，且 `checkpoint/saved` 明确不写会话事件、不会插进中间），
-    而孤儿形态下不再越界——错误方向变成"少吞"，那只会退化成初版那个"用户原话缺席"的
-    可观测降级，不会把别的轮次拉进来。**不**写"该事件必须不带 `run_id`"那个附加条件：
-    生产里它恒为真，是死分支，而且挡不住孤儿。
+    `user/message`。若回退只在跳过观测事件后继续越过 `user/message`，那条孤儿会被一并
+    吞进本轮（它会进 `current_run`、拿到别名，于是可以被当作本轮证据）。现在跳过集只含
+    观测事件类型，遇 `user/message` 即停并只吞它一条——不会越过第二个 `user/message`
+    去把更早的轮次拉进来（错误方向是"少吞"那个可观测降级）。**不**写"该事件必须不带
+    `run_id`"那个附加条件：本轮 user 消息恒为 `None`，且孤儿也是 `None`，判不出来。
+
+    # 已知边界：`[孤儿 user, 观测事件, run/started]`（本轮没有自己的 user 消息）
+
+    仅凭事件类型分不出 `[user, obs, run/started]` 里那条 `user/message` 是"本轮自己的"
+    还是"上一轮崩溃遗留的孤儿"（两者都 `run_id is None`、都紧邻 `run/started` 前的观测
+    链）。当前规则覆盖 #1739 的生产形状（本轮 user 消息必在观测事件之前落盘），代价是
+    若一轮**根本没有**自己的 user 消息（仅 `runtime.run(session, None)` 这类测试/直调
+    形态；服务层 `resume_and_launch` 的 `task=None` 走同 run 续跑、不新建 `run/started`）
+    且前面恰有孤儿 + 观测事件，会吞下那条孤儿。该形态无生产可达路径，见
+    `test_run_without_own_user_message_takes_the_last_user_event_before_observations`。
     """
     owned = [index for index, event in enumerate(events) if event.run_id == run_id]
     if not owned:
         return None
     start = owned[0]
-    if start > 0 and events[start - 1].type == USER_MESSAGE:
-        start -= 1
+    index = start - 1
+    while index >= 0 and events[index].type in _INTERLEAVED_NON_PROJECTED_EVENT_TYPES:
+        index -= 1
+    if index >= 0 and events[index].type == USER_MESSAGE:
+        start = index
     return start, owned[-1] + 1
 
 
@@ -588,6 +636,13 @@ class MemoryJobRunner:
                     await asyncio.gather(*list(self._running), return_exceptions=True)
                     continue
                 delay = await self._idle_delay()
+                if self._dirty:
+                    # #1739 探针 B：空闲扫描是 await（`list_recoverable` 走工作线程）。扫描
+                    # 发生在入队之前时它看到的是空库；而那期间 `_schedule` 看到泵还没退出，
+                    # 只置了脏标记。这里若不重新检查就返回，新 job 会永远留在 QUEUED，
+                    # `drain()` 也会把它当成已收干净。
+                    self._dirty = False
+                    continue
                 if delay is None:
                     return
                 self._arm_timer(delay)
