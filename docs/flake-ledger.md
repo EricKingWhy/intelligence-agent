@@ -322,6 +322,35 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
   - **该条不构成准入**：本节沿用 §7 开头的口径 —— 本节条目只把读数落盘、供协调员按 F1–F5 接手，
     **不得**读成「已登记 flake、可放上必需路径」。
 
+---
+
+### 7.4 `web/e2e/j-scroll.spec.ts:77`（流式中上滚真实滚轮断言单次采样 · #1741 观测）
+
+- **F1 名称 / 签名 / 触发命令 / 树**
+  - 名称：`j-scroll.spec.ts` → `流式中上滚（真实滚轮）：浮标出现、点浮标回底并恢复跟随`（`:77`，失败断言在 `:104`）。
+  - 签名（**仅 playwright e2e 车道**）：nightly `gate-nightly` run 44943848341（2026-11-21T19:59:32Z，head `43ae25fb1a4d10ef6d72e22185794c0cc59a0fc1`）的 `playwright e2e（Chromium）` job 中，`[chromium-1920] › e2e/j-scroll.spec.ts:77:1` 失败（3.5s）：`expect(afterWheel).toBeLessThan(bottomTop - 5)`（`:104`）`Expected: < 6150` / `Received: 6155`（采样位移 0）；同 run `[chromium-1280]` 同一用例通过（4.0s）。**非确定性；落盘观测累计 1 次**。同 run 另有 `design-tokens.spec.ts:68` 焦点环 2px/3px 红，见 §7.1（已由 #1740 关闭）。同期 pytest 车道（live_gate/AC6）红与本条无关。
+  - 触发命令（cwd `web/`）：隔离 `node node_modules/@playwright/test/cli.js test e2e/j-scroll.spec.ts --workers=2`；全量 `node node_modules/@playwright/test/cli.js test --workers=2`。
+  - 树 SHA：复现树 `660509671e7d5336fd27ef896fcd41684b871981`（tree `840442941297ade5ad50131deeec82845fb0966b`）；原观测树 `43ae25fb1a4d10ef6d72e22185794c0cc59a0fc1`（tree `5e7226c6ed0dc9e563401bcb35b9a78411581819`）。
+  - 读数落盘位置：`~/workspace/ticket-1741/logs/`——原观测 `nightly-44943848341-meta.json`、`nightly-44943848341-jscroll-excerpt.log`、`nightly-44943848341-full.log`；本轮隔离 `e2e-iso-6rounds.log`、全量 `e2e-full-2rounds.log`；运行脚本 `e2e-1741-run.sh`、`e2e-1741-all.sh`。
+- **F2 同树隔离重跑 ≥2 次全绿**
+  - 复现树 `660509671e`（tree `840442941297…`）：隔离 j-scroll 两视口（chromium-1280 + chromium-1920，`--workers=2`）连续 **6 轮全绿**，每轮 6 passed、RC=0（19.8s / 13.1s / 13.3s / 12.5s / 12.3s / 12.0s；`logs/e2e-iso-6rounds.log`）。
+  - 同树全量（952 用例两视口，`--workers=2`）**2 轮全绿**，每轮 952 passed、RC=0（22.7m / 22.4m；`logs/e2e-full-2rounds.log`）。
+  - 未复现原签名；**不改 spec、不做变异红证**（证据不足，不假装已修）。
+- **F3 零文件交集**
+  - `git diff --name-status d554cbf28 43ae25fb1`（#1706 改动面，15 个文件）：`docs/agents/e2e_scope_map.tsv`、`docs/flake-ledger.md`、`docs/gate/550c62da2….json`、`docs/gate/6bc9126fe….json`、`docs/gate/a7f8eecc8….json`、`docs/gate/be64776bc….json`、`docs/gate/e73fc853b….json`、`docs/review_ledger.d/t1706-ac1c3-hardening.tsv`、`docs/review_ledger.d/t1706-palette-zindex-two-axis.tsv`、`docs/review_ledger.d/t1706-rereview-p1-disposition.tsv`、`docs/review_ledger.d/t1706-residual-and-layer2-control.tsv`、`tests/tooling/test_e2e_scope.py`、`web/e2e/s-memories.spec.ts`、`web/src/components/CommandPalette.tsx`、`web/src/styles/app.css`。
+  - 与 `web/e2e/j-scroll.spec.ts` / `web/src/lib/followLatest.ts` / `web/src/components/Conversation.tsx` 的**交集为空**（`git diff --name-only d554cbf28 43ae25fb1 -- web/e2e/j-scroll.spec.ts web/src/lib/followLatest.ts web/src/components/Conversation.tsx` 无输出）。
+  - blob 核对：`web/e2e/j-scroll.spec.ts` 在 `43ae25fb1` 与 `660509671e` 均为 `7a0ca2bbf6d7c62435717b9249adcf24ff4e3fda`，`web/src/lib/followLatest.ts` 均为 `ccecd569e6a7cc784003d8481e0ee0ef67ff68fd`。
+  - **定性口径**：与 #1706 改动面无交集、定性待复现。
+- **F4 基线对照**
+  - 当前基线树 `660509671e`（同复现树）：**同签名红？否**（6 轮隔离 + 2 轮全量均全绿；见 F2 读数）。
+  - 原观测树 `43ae25fb1` 本轮未复跑；原观测仅 nightly 全量 1 次。
+- **F5 处置**
+  - 首次观测日期：2026-11-21（nightly run 44943848341）。
+  - 累计同签名次数：**1**。
+  - 是否已移出必需路径：**否**（`j-scroll.spec.ts` 不在 `docs/agents/e2e_scope_map.tsv` 的 PR 车道映射中，nightly 全量照跑；本条不豁免任何门禁）。
+  - 指派 owner / 跟踪票：#1741（本观测条，由协调员接手）。
+  - 与 #1740 的区别：#1740 已定性并在同票直接修（§7.1 已关闭）；本条**未达准入，只能观测、不豁免**，spec 未改。
+- **状态**：**观测中未达准入、累计 1 次**（§7 条目不构成准入；不改 spec、不假装已修；待后续同签名同树复现或协调员裁决）。
 
 ---
 
