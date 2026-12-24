@@ -288,9 +288,14 @@ class SessionEventSink:
         )
 
 
-#: 可能被后台/旁路写者插进 `user/message` 与 `run/started` 之间的观测事件类型。
-#: 它们不参与本轮投影（允许清单只读对话事件），回退找本轮用户发言时跳过。
-_INTERLEAVED_OBSERVATION_EVENT_TYPES: frozenset[str] = frozenset({
+#: 可能被后台/旁路写者插进 `user/message` 与 `run/started` 之间的**非投影**事件类型。
+#: 它们不参与本轮投影（`projection` 的允许清单只读四类对话事件），回退找本轮用户
+#: 发言时跳过。本表只登记已证实的生产注入点（后台记忆 sink 的 `memory/*` 观测写、
+#: recall 降级、运行时显式规则手势的 `task/protected_fact`）；**新增会话级写入者时
+#: 须评估是否纳入**——判据是它不在 projection 允许清单内、且可能落在
+#: `append_async(USER_MESSAGE)` 与 `begin_run` 之间。漏登的后果是本轮用户发言拿不到
+#: 别名（安静 `NO_MEMORY`），所以不要把它扩成"跳过任意非对话事件"。
+_INTERLEAVED_NON_PROJECTED_EVENT_TYPES: frozenset[str] = frozenset({
     MEMORY_DEGRADED,
     MEMORY_UPDATED,
     MEMORY_HUMAN_UPDATED,
@@ -351,16 +356,26 @@ def run_slice_bounds(
     （`_TerminalFinalizer` 对 `run_id is None` 直接 return）⇒ 日志里会出现**连续两条**
     `user/message`。若回退只在跳过观测事件后继续越过 `user/message`，那条孤儿会被一并
     吞进本轮（它会进 `current_run`、拿到别名，于是可以被当作本轮证据）。现在跳过集只含
-    观测事件类型，遇 `user/message` 即停并只吞它一条，孤儿形态下不再越界——错误方向
-    仍是"少吞"那个可观测降级，不会把别的轮次拉进来。**不**写"该事件必须不带
+    观测事件类型，遇 `user/message` 即停并只吞它一条——不会越过第二个 `user/message`
+    去把更早的轮次拉进来（错误方向是"少吞"那个可观测降级）。**不**写"该事件必须不带
     `run_id`"那个附加条件：本轮 user 消息恒为 `None`，且孤儿也是 `None`，判不出来。
+
+    # 已知边界：`[孤儿 user, 观测事件, run/started]`（本轮没有自己的 user 消息）
+
+    仅凭事件类型分不出 `[user, obs, run/started]` 里那条 `user/message` 是"本轮自己的"
+    还是"上一轮崩溃遗留的孤儿"（两者都 `run_id is None`、都紧邻 `run/started` 前的观测
+    链）。当前规则覆盖 #1739 的生产形状（本轮 user 消息必在观测事件之前落盘），代价是
+    若一轮**根本没有**自己的 user 消息（仅 `runtime.run(session, None)` 这类测试/直调
+    形态；服务层 `resume_and_launch` 的 `task=None` 走同 run 续跑、不新建 `run/started`）
+    且前面恰有孤儿 + 观测事件，会吞下那条孤儿。该形态无生产可达路径，见
+    `test_run_without_own_user_message_takes_the_last_user_event_before_observations`。
     """
     owned = [index for index, event in enumerate(events) if event.run_id == run_id]
     if not owned:
         return None
     start = owned[0]
     index = start - 1
-    while index >= 0 and events[index].type in _INTERLEAVED_OBSERVATION_EVENT_TYPES:
+    while index >= 0 and events[index].type in _INTERLEAVED_NON_PROJECTED_EVENT_TYPES:
         index -= 1
     if index >= 0 and events[index].type == USER_MESSAGE:
         start = index

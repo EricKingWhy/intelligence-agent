@@ -79,6 +79,8 @@ from agent_harness.session.derive import (
 )
 from agent_harness.session.errors import SessionNotFound
 from agent_harness.session.event import (
+    MEMORY_DEGRADED,
+    MEMORY_HUMAN_BLOCKED,
     MEMORY_HUMAN_UPDATED,
     MEMORY_UPDATED,
     TASK_PROTECTED_FACT,
@@ -1063,7 +1065,9 @@ async def test_the_visible_answer_does_not_wait_for_formation(env: Env) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_job_enqueued_while_the_pump_scans_idle_is_not_lost(env: Env) -> None:
+async def test_a_job_enqueued_while_the_pump_scans_idle_is_not_lost(
+    env: Env, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """泵在 `_idle_delay` 的 `await` 窗口里入队，job 不得被留在 QUEUED（#1739 探针 B）。
 
     `_idle_delay` 的扫描走 `asyncio.to_thread`，是一段真实让出事件循环的 `await`。扫描
@@ -1083,20 +1087,24 @@ async def test_a_job_enqueued_while_the_pump_scans_idle_is_not_lost(env: Env) ->
         await release.wait()
         return delay
 
-    runner._idle_delay = slow_idle
-    runner._schedule()
-    await asyncio.wait_for(scanned.wait(), timeout=2.0)
-    job = await _notify(runner, env)
-    assert job is not None
-    release.set()
-    await asyncio.wait_for(runner.drain(), timeout=5.0)
+    monkeypatch.setattr(runner, "_idle_delay", slow_idle)
+    try:
+        runner._schedule()
+        await asyncio.wait_for(scanned.wait(), timeout=2.0)
+        job = await _notify(runner, env)
+        assert job is not None
+        release.set()
+        await asyncio.wait_for(runner.drain(), timeout=5.0)
 
-    latest = await env.jobs.get(job.job_id)
-    assert latest.stage == MemoryJobStage.COMPLETED, (
-        "泵在空闲扫描期间被叫醒却丢了这次唤醒：job 还停在 " + latest.stage.value
-    )
-    assert latest.outcome == MemoryJobOutcome.COMMITTED
-    assert len(_memory_rows(env)) == 1
+        latest = await env.jobs.get(job.job_id)
+        assert latest.stage == MemoryJobStage.COMPLETED, (
+            "泵在空闲扫描期间被叫醒却丢了这次唤醒：job 还停在 " + latest.stage.value
+        )
+        assert latest.outcome == MemoryJobOutcome.COMMITTED
+        assert len(_memory_rows(env)) == 1
+    finally:
+        release.set()
+        await asyncio.wait_for(runner.aclose(timeout_seconds=0.5), timeout=5.0)
 
 
 # --------------------------------------------------------------------------------------
@@ -1552,6 +1560,23 @@ async def test_history_is_not_merged_back_into_the_run_events(env: Env) -> None:
             {"count": 1, "memory_ids": ["m-1"], "fingerprints": ["f"], "job_id": "job-prev"},
             "run-prev",
         ),
+        (
+            MEMORY_HUMAN_BLOCKED,
+            {"count": 1, "blocked_ids": ["b-1"], "job_id": "job-prev"},
+            "run-prev",
+        ),
+        (
+            MEMORY_DEGRADED,
+            {
+                "operation": "formation",
+                "stage": "forming",
+                "reason_code": "provider_error",
+                "job_id": "job-prev",
+                "attempts": 1,
+                "fallback_used": False,
+            },
+            "run-prev",
+        ),
         (TASK_PROTECTED_FACT, None, None),
     ],
 )
@@ -1589,6 +1614,69 @@ def test_the_users_own_message_lands_in_the_run_slice_when_a_background_event_in
 
     assert user_event.event_id in set(formation.refs.values())
     assert [message.role for message in formation.current_run] == ["user", "assistant"]
+
+
+def test_the_users_own_message_lands_in_the_slice_when_two_observations_interleave(
+    env: Env,
+) -> None:
+    """生产 trace 的真实形状是**连续两条**观测事件（#1739 探针 C：`memory/updated` +
+    `memory/human_updated` 紧跟 `user/message`，再才是 `run/started`）。
+
+    单条参数化抓不住"只跳过一步"的退化：把 `while` 改成单步 `if` 后单事件用例仍全绿。
+    """
+    session = _open_session(env, SESSION)
+    user_event = session.append(USER_MESSAGE, {"content": "请以后都用 pnpm 装依赖"})
+    session.append(
+        MEMORY_UPDATED, {"count": 1, "memory_ids": ["m-1"], "job_id": "job-prev"},
+        run_id="run-prev",
+    )
+    session.append(
+        MEMORY_HUMAN_UPDATED,
+        {"count": 1, "memory_ids": ["m-1"], "fingerprints": ["f"], "job_id": "job-prev"},
+        run_id="run-prev",
+    )
+    session.append(RUN_STARTED, {"turn_index": 1}, run_id=RUN)
+    session.append(MODEL_COMPLETED, {"content": "好的"}, run_id=RUN)
+
+    events = env.sessions.read_events(SESSION)
+    user_index = next(i for i, event in enumerate(events) if event.event_id == user_event.event_id)
+    assert [event.type for event in events[user_index + 1:user_index + 3]] == [
+        MEMORY_UPDATED, MEMORY_HUMAN_UPDATED,
+    ], "正控：两条观测事件确实连续落在 user/message 与 run/started 之间"
+
+    bounds = run_slice_bounds(events, RUN)
+    assert bounds is not None
+    start, stop = bounds
+    formation = build_formation_input(events[start:stop], history=events[:start])
+
+    assert user_event.event_id in set(formation.refs.values())
+    assert [message.role for message in formation.current_run] == ["user", "assistant"]
+
+
+def test_run_without_own_user_message_takes_the_last_user_event_before_observations(
+    env: Env,
+) -> None:
+    """已知边界的显式钉：`[孤儿 user, 观测事件, run/started]`（本轮没有自己的 user 消息）。
+
+    仅凭事件类型分不出那条 `user/message` 是本轮自己的还是上一轮崩溃遗留的孤儿；当前规则
+    覆盖 #1739 生产形状（本轮 user 消息必先落盘），代价是无本轮 user 消息时会吞下那条
+    孤儿。生产服务层的新 run 恒带 `user/message`，故该形态无生产可达路径；钉住它是为了
+    让边界可审计，别当成本轮证据。
+    """
+    session = _open_session(env, SESSION)
+    orphan = session.append(USER_MESSAGE, {"content": "上一轮的孤儿发言"})
+    session.append(
+        MEMORY_UPDATED, {"count": 1, "memory_ids": ["m-1"], "job_id": "job-prev"},
+        run_id="run-prev",
+    )
+    session.append(RUN_STARTED, {"turn_index": 1}, run_id=RUN)
+    session.append(MODEL_COMPLETED, {"content": "好的"}, run_id=RUN)
+
+    events = env.sessions.read_events(SESSION)
+    bounds = run_slice_bounds(events, RUN)
+    assert bounds is not None
+    start, _stop = bounds
+    assert events[start].event_id == orphan.event_id
 
 
 def test_the_orphan_user_message_before_this_runs_user_message_is_not_swallowed(
