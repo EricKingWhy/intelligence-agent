@@ -1,0 +1,1 @@
+2026-12-24	#1739 首轮双轴审查修回机械归属（非内容审查主张）：8ba2df5af 改 runner.py（常量改名 _INTERLEAVED_NON_PROJECTED_EVENT_TYPES、docstring 写纳入判据与孤儿边界登记）与 test_v2_runner.py（参数化补 memory/degraded 与 memory/human_blocked；连续两条观测事件用例；无本轮 user 消息边界钉；泵测试改 monkeypatch+try/finally）。焦点测试 69 passed，ruff 0。	374330fdc2c2a0697016a8e24c60d6309f963bc0..8ba2df5af329df4e8961d190c16b0f5d30167cea
