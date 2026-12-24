@@ -78,7 +78,11 @@ from agent_harness.session.derive import (
     derive_protected_facts,
 )
 from agent_harness.session.errors import SessionNotFound
-from agent_harness.session.event import MEMORY_UPDATED, TASK_PROTECTED_FACT
+from agent_harness.session.event import (
+    MEMORY_HUMAN_UPDATED,
+    MEMORY_UPDATED,
+    TASK_PROTECTED_FACT,
+)
 from agent_harness.session.store import JsonlSessionStore
 
 SESSION = "session-1"
@@ -1058,6 +1062,43 @@ async def test_the_visible_answer_does_not_wait_for_formation(env: Env) -> None:
     await asyncio.wait_for(runner.aclose(timeout_seconds=0.5), timeout=5.0)
 
 
+@pytest.mark.asyncio
+async def test_a_job_enqueued_while_the_pump_scans_idle_is_not_lost(env: Env) -> None:
+    """泵在 `_idle_delay` 的 `await` 窗口里入队，job 不得被留在 QUEUED（#1739 探针 B）。
+
+    `_idle_delay` 的扫描走 `asyncio.to_thread`，是一段真实让出事件循环的 `await`。扫描
+    期间 `_schedule` 看到泵还没退出、只置 `_dirty`；若 `_pump` 在 `delay is None` 时直接
+    `return` 而不再看一眼脏标记，新入队的 job 就没人认领，而 `drain()` 也会把它当成已收干净。
+    """
+    _seed_run(env)
+    runner = _runner(env, FakeInvoker(
+        formation=[_formation_candidate()], adjudication=[_add_verdict()]))
+    original_idle = runner._idle_delay
+    scanned = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_idle():
+        delay = await original_idle()
+        scanned.set()
+        await release.wait()
+        return delay
+
+    runner._idle_delay = slow_idle
+    runner._schedule()
+    await asyncio.wait_for(scanned.wait(), timeout=2.0)
+    job = await _notify(runner, env)
+    assert job is not None
+    release.set()
+    await asyncio.wait_for(runner.drain(), timeout=5.0)
+
+    latest = await env.jobs.get(job.job_id)
+    assert latest.stage == MemoryJobStage.COMPLETED, (
+        "泵在空闲扫描期间被叫醒却丢了这次唤醒：job 还停在 " + latest.stage.value
+    )
+    assert latest.outcome == MemoryJobOutcome.COMMITTED
+    assert len(_memory_rows(env)) == 1
+
+
 # --------------------------------------------------------------------------------------
 # 3. 恢复（AC6 的入队窗口 / 迁移前旧行）
 # --------------------------------------------------------------------------------------
@@ -1500,6 +1541,86 @@ async def test_history_is_not_merged_back_into_the_run_events(env: Env) -> None:
         "第 1 轮整轮都必须算历史（它是上下文，不是本轮输入）"
     assert set(build_formation_input(run_events, history=history).refs.values()) \
         .isdisjoint(first_run), "别名只发给本轮——发到历史上就是把可引证范围放宽到整段会话"
+
+
+@pytest.mark.parametrize(
+    ("event_type", "data", "run_id"),
+    [
+        (MEMORY_UPDATED, {"count": 1, "memory_ids": ["m-1"], "job_id": "job-prev"}, "run-prev"),
+        (
+            MEMORY_HUMAN_UPDATED,
+            {"count": 1, "memory_ids": ["m-1"], "fingerprints": ["f"], "job_id": "job-prev"},
+            "run-prev",
+        ),
+        (TASK_PROTECTED_FACT, None, None),
+    ],
+)
+def test_the_users_own_message_lands_in_the_run_slice_when_a_background_event_interleaves(
+    env: Env, event_type: str, data: dict | None, run_id: str | None,
+) -> None:
+    """`user/message` 与 `run/started` 之间插进后台观测事件时，本轮用户发言仍须在切片里。
+
+    #1739：后台记忆 job 的 `SessionEventSink.emit` 会在这段 `await` 窗口里写
+    `memory/updated` / `memory/human_updated`（带上一轮的 `run_id`），运行时自己的
+    显式规则手势会写 `task/protected_fact`（`run_id is None`）。切片若只回退一步且只认
+    紧邻 `USER_MESSAGE`，本轮用户发言就留在了切片外、拿不到别名 ⇒ 形成安静地
+    `NO_MEMORY`（全量负载下 AC6 偶发 "SQLite 只有 2 条" 的机制）。
+    """
+    session = _open_session(env, SESSION)
+    user_text = "请以后都用 pnpm 装依赖"
+    user_event = session.append(USER_MESSAGE, {"content": user_text})
+    if event_type == TASK_PROTECTED_FACT:
+        session.register_protected_fact(
+            fact_type="constraint", value=user_text, source_event_id=user_event.event_id,
+        )
+    else:
+        session.append(event_type, data, run_id=run_id)
+    session.append(RUN_STARTED, {"turn_index": 1}, run_id=RUN)
+    session.append(MODEL_COMPLETED, {"content": "好的"}, run_id=RUN)
+
+    events = env.sessions.read_events(SESSION)
+    user_index = next(i for i, event in enumerate(events) if event.event_id == user_event.event_id)
+    assert events[user_index + 1].type == event_type, "正控：观测事件确实落在 user/message 之后"
+
+    bounds = run_slice_bounds(events, RUN)
+    assert bounds is not None
+    start, stop = bounds
+    formation = build_formation_input(events[start:stop], history=events[:start])
+
+    assert user_event.event_id in set(formation.refs.values())
+    assert [message.role for message in formation.current_run] == ["user", "assistant"]
+
+
+def test_the_orphan_user_message_before_this_runs_user_message_is_not_swallowed(
+    env: Env,
+) -> None:
+    """孤儿 `user/message` 与观测事件相邻时仍不得被吞进本轮（T8 S6 的边界不变）。
+
+    `while` 式跳过若把"跳过观测事件"和"跳过 user/message"混在同一个循环里，遇到
+    `[孤儿 user, memory/updated, 本轮 user, run/started]` 会把孤儿也吞进来。跳过集只含
+    观测事件、遇 `user/message` 即停，所以只吞紧邻的那一条。
+    """
+    session = _open_session(env, SESSION)
+    orphan = session.append(USER_MESSAGE, {"content": "上一轮的孤儿发言"})
+    session.append(
+        MEMORY_UPDATED,
+        {"count": 1, "memory_ids": ["m-1"], "job_id": "job-prev"},
+        run_id="run-prev",
+    )
+    own = session.append(USER_MESSAGE, {"content": "本轮发言"})
+    session.append(RUN_STARTED, {"turn_index": 1}, run_id=RUN)
+    session.append(MODEL_COMPLETED, {"content": "好的"}, run_id=RUN)
+
+    events = env.sessions.read_events(SESSION)
+    bounds = run_slice_bounds(events, RUN)
+    assert bounds is not None
+    start, stop = bounds
+    formation = build_formation_input(events[start:stop], history=events[:start])
+
+    assert own.event_id in set(formation.refs.values())
+    assert orphan.event_id not in set(formation.refs.values()), (
+        "孤儿 user/message 不得被吞进本轮：它会进 current_run 并拿到别名，被当成本轮证据"
+    )
 
 
 def test_a_run_that_is_not_in_the_log_has_no_bounds(env: Env) -> None:
