@@ -136,14 +136,18 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
 
 ## 7. 既有红观测记录（**不是 flake 登记**）
 
-> 本节的条目**不构成准入**：它们是 F4 判为「基线同签名红」的观测，按 §2 第 1 条应走
+> 本节的条目**不构成准入**：§7.1 / §7.2 是 F4 判为「基线同签名红」的观测，按 §2 第 1 条应走
 > 「既有红 waive + 开票」，而**开票不在执行器权限内**（#1500 任务书第 3 步：开票走双路票面审查）。
 > 放在这里只为把读数落盘、让协调员按 F1–F5 的形状接手；**不得**把本节读成「已登记 flake、
-> 可放上必需路径」。两条 spec 均**不在** PR 车道（`docs/agents/e2e_scope_map.tsv` 未收）。
-> **读数与探针落盘位置**：`~/1500-evidence/`（在协作机 home 下，**不入库**）—— 原始 JSON
+> 可放上必需路径」。§7 的 e2e spec（§7.1 / §7.2 / §7.4）均**不在** PR 车道
+> （`docs/agents/e2e_scope_map.tsv` 未收）。例外：§7.3（pytest 节点）与 §7.4（F4=否、非基线
+> 同签名红，按 #1741 票面落 §7 观测）**不适用**抬头前两句与下方 `~/1500-evidence/` 口径——
+> 各自条目内写明。
+> **读数与探针落盘位置**：§7.1–§7.3 的 `~/1500-evidence/`（在协作机 home 下，**不入库**）—— 原始 JSON
 > `e2e-base-1500.json` / `1500-e2e-full2.json`、隔离复跑 `iso-1500.log` / `iso2.log`、
 > 探针 `1500-probe.log` + `1500-probe.spec.ts`（Probe A/B 各 6 次）、
-> 截图 `probe-smem-z.png`。正文提到的路径都指这个目录。
+> 截图 `probe-smem-z.png`。正文提到的路径都指这个目录。§7.4 的读数落盘位置是
+> `~/workspace/ticket-1741/logs/`（见该条 F1）。
 
 ### 7.1 `web/e2e/design-tokens.spec.ts:68`（焦点环宽度量到 3px）
 
@@ -324,33 +328,65 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
 
 ---
 
-### 7.4 `web/e2e/j-scroll.spec.ts:77`（流式中上滚真实滚轮断言单次采样 · #1741 观测）
+### 7.4 `web/e2e/j-scroll.spec.ts:77`（流式中上滚真实滚轮断言单次采样 · #1741 观测 → 已修复关闭）
+
+> 例外注（口径对齐，2026-12-25）：本条 **F4=否**——不是「基线同签名红」的既有红观测；按 #1741
+> 票面指示落 §7 观测。它不适用 §7 抬头「F4 判为基线同签名红」与 `~/1500-evidence/` 口径，
+> 读数落 `~/workspace/ticket-1741/logs/`；语义以本条 F1–F5 为准。
+> 首版条目（2026-12-24 `c83ce34b1`）把同签名累计次数与首次观测低报（其提交标题的「既有红」
+> 定性亦被证伪）；2026-12-25 按 `gh run view <id> --log-failed` 一手日志更正为下表（纠正提交
+> 见 git 历史，append-only 不改旧提交）。
 
 - **F1 名称 / 签名 / 触发命令 / 树**
-  - 名称：`j-scroll.spec.ts` → `流式中上滚（真实滚轮）：浮标出现、点浮标回底并恢复跟随`（`:77`，失败断言在 `:104`）。
-  - 签名（**仅 playwright e2e 车道**）：nightly `gate-nightly` run 44943848341（2026-11-21T19:59:32Z，head `43ae25fb1a4d10ef6d72e22185794c0cc59a0fc1`）的 `playwright e2e（Chromium）` job 中，`[chromium-1920] › e2e/j-scroll.spec.ts:77:1` 失败（3.5s）：`expect(afterWheel).toBeLessThan(bottomTop - 5)`（`:104`）`Expected: < 6150` / `Received: 6155`（采样位移 0）；同 run `[chromium-1280]` 同一用例通过（4.0s）。**非确定性；落盘观测累计 1 次**。同 run 另有 `design-tokens.spec.ts:68` 焦点环 2px/3px 红，见 §7.1（已由 #1740 关闭）。同期 pytest 车道（live_gate/AC6）红与本条无关。
+  - 名称：`j-scroll.spec.ts` → `流式中上滚（真实滚轮）：浮标出现、点浮标回底并恢复跟随`（`:77`；修复前失败断言在 `:104`，修复后在 `:109` poll 的落定断言）。
+  - 签名（**仅 playwright e2e 车道**）：旧 spec `:104` `expect(afterWheel).toBeLessThan(bottomTop - 5)`（`:104:22`）实得采样位移 0（Received 恒等于贴底值 bottomTop，与 Expected 恰差 5）；**非确定性**（同 run 另一视口通过）。
+  - 出现频次（`gate-nightly` 失败 run，`gh run view <id> --log-failed` 逐条复核；同用例同一断言 `:104:22`）：
+
+    | run | 日期（UTC） | head | 红视口 | Expected | Received |
+    | --- | --- | --- | --- | --- | --- |
+    | 37618563047 | 2026-10-07 | `dd4254814` | chromium-1920 | `< 6476` | 6481 |
+    | 38938283204 | 2026-10-16 | `772d05452` | chromium-1920 | `< 6507` | 6512 |
+    | 41905784803 | 2026-11-04 | `b39f44ba9` | chromium-1280 | `< 6447` | 6452 |
+    | 44617115759 | 2026-11-19 | `8740ea170` | chromium-1920 | `< 6150` | 6155 |
+    | 44943848341 | 2026-11-21 | `43ae25fb1` | chromium-1920 | `< 6150` | 6155 |
+
+  - 首次观测：**2026-10-07**（run 37618563047）。**更早未扫全量**：只逐条扫了 2026-10-07 起可见的 `gate-nightly` 失败 run 失败日志（`workflowName=gate-nightly`），更早 run 未逐条核对，不声称这 5 条是全部。
+  - 同 run 其他失败：37618563047 同 run 11 failed（另含 `u-project-task.spec.ts` 等两视口用例）；38938283204 同 run 1 failed（仅本条）；41905784803 同 run 2 failed（另一红 `design-tokens.spec.ts:68`，§7.1 已由 #1740 关闭）；44617115759 同 run 2 failed（另一红 `s-memories.spec.ts:309`）；44943848341 同 run 2 failed（另一红 `design-tokens.spec.ts:68`）。同期 pytest 车道（live_gate/AC6）红与本条无关。
   - 触发命令（cwd `web/`）：隔离 `node node_modules/@playwright/test/cli.js test e2e/j-scroll.spec.ts --workers=2`；全量 `node node_modules/@playwright/test/cli.js test --workers=2`。
-  - 树 SHA：复现树 `660509671e7d5336fd27ef896fcd41684b871981`（tree `840442941297ade5ad50131deeec82845fb0966b`）；原观测树 `43ae25fb1a4d10ef6d72e22185794c0cc59a0fc1`（tree `5e7226c6ed0dc9e563401bcb35b9a78411581819`）。
-  - 读数落盘位置：`~/workspace/ticket-1741/logs/`——原观测 `nightly-44943848341-meta.json`、`nightly-44943848341-jscroll-excerpt.log`、`nightly-44943848341-full.log`；本轮隔离 `e2e-iso-6rounds.log`、全量 `e2e-full-2rounds.log`；运行脚本 `e2e-1741-run.sh`、`e2e-1741-all.sh`。
+  - 树 SHA：观测 5 树见上表（`web/e2e/j-scroll.spec.ts` blob 在 5 树 + `43ae25fb1` + `660509671e` 均为 `7a0ca2bbf6d7c62435717b9249adcf24ff4e3fda`，同一份测试代码跨 6 周同签名红）；修复前复现树 `660509671e7d5336fd27ef896fcd41684b871981`（tree `840442941297ade5ad50131deeec82845fb0966b`）；修复后冻结树 `5e1708f090751b126d8118b9bb061c9e80e9cfbc`（tree `ed41dbed03b4c5e73c830e5dcf6dd74803499837`，spec blob `5e6ed2a316655248661f8fc78a7cc6742c6b7872`）。
+  - 读数落盘位置：`~/workspace/ticket-1741/logs/`——修复前 `e2e-iso-6rounds.log`、`e2e-full-2rounds.log`、`nightly-44943848341-meta.json` / `-jscroll-excerpt.log` / `-full.log`；修复后 `a-e2e-iso-6rounds.log`、`a-e2e-full-r1.log`、`a-e2e-full-r2.log`、`a-mut/`（七项变异）、`a-pytest-ac11-local.log`；脚本 `a-e2e-iso.sh`、`a-e2e-all.sh`、`a-mut-1741-v2.py`、`a-fix-jscroll.patch`。5 条 nightly run 的复核可用 `gh run view <id> --log-failed` 重跑。
+  - 负载条件（有界不可复现的适用边界）：云沙箱 `shell/ia-test-1713`（共用箱，只跑测试不删；仓库 `/home/agent/1741-repo`），4 vCPU、Mem 7964 MiB、Ubuntu 26.04.1 LTS、Linux 6.12.120 x86_64、node v22.22.1、仓库自带 chromium-1243（未用 `/opt/meta-chromium`）；`web/playwright.config.ts` 两 project `chromium-1280`（1280×800）+ `chromium-1920`（1920×1080）、`--workers=2`、timeout 30s、expect 5s、**无 retries**；隔离跑与全量跑均为单进程 playwright（2 workers），未与其他任务并发跑同一仓库；沙箱宿主机超售情况未记录。
 - **F2 同树隔离重跑 ≥2 次全绿**
-  - 复现树 `660509671e`（tree `840442941297…`）：隔离 j-scroll 两视口（chromium-1280 + chromium-1920，`--workers=2`）连续 **6 轮全绿**，每轮 6 passed、RC=0（19.8s / 13.1s / 13.3s / 12.5s / 12.3s / 12.0s；`logs/e2e-iso-6rounds.log`）。
-  - 同树全量（952 用例两视口，`--workers=2`）**2 轮全绿**，每轮 952 passed、RC=0（22.7m / 22.4m；`logs/e2e-full-2rounds.log`）。
-  - 未复现原签名；**不改 spec、不做变异红证**（证据不足，不假装已修）。
+  - 修复前复现树 `660509671e`（tree `840442941297…`）：隔离 j-scroll 两视口（chromium-1280 + chromium-1920，`--workers=2`）连续 **6 轮全绿**，每轮 6 passed、RC=0（19.8 / 13.1 / 13.3 / 12.5 / 12.3 / 12.0s；`logs/e2e-iso-6rounds.log`）。同树全量（两视口合计 952 个测试实例 = 476 用例 × 2 视口，`--workers=2`）**2 轮全绿**，每轮 952 passed、RC=0（22.7m / 22.4m；`logs/e2e-full-2rounds.log`）。
+  - 修复后冻结树 `5e1708f09`（tree `ed41dbed…`）：隔离两视口 **6 轮全绿**，每轮 6 passed、RC=0（12.1 / 11.5 / 11.5 / 11.3 / 11.3 / 11.2s；`logs/a-e2e-iso-6rounds.log`）；全量 **2 轮**各 `952 passed`（22.5m / 22.1m；`logs/a-e2e-full-r1.log`、`logs/a-e2e-full-r2.log`）。r1 日志无 `RC=` 尾行（脚本父进程被外部 kill，读数 952 passed 与 0 个 `✘` 可核）；r2 完整 `ROUND 1 RC=0` + `ALL_DONE`。
+  - 修复前 6+2 轮未复现原签名；原观测树 `43ae25fb1` 未复跑（如实披露）。
 - **F3 零文件交集**
   - `git diff --name-status d554cbf28 43ae25fb1`（#1706 改动面，15 个文件）：`docs/agents/e2e_scope_map.tsv`、`docs/flake-ledger.md`、`docs/gate/550c62da2….json`、`docs/gate/6bc9126fe….json`、`docs/gate/a7f8eecc8….json`、`docs/gate/be64776bc….json`、`docs/gate/e73fc853b….json`、`docs/review_ledger.d/t1706-ac1c3-hardening.tsv`、`docs/review_ledger.d/t1706-palette-zindex-two-axis.tsv`、`docs/review_ledger.d/t1706-rereview-p1-disposition.tsv`、`docs/review_ledger.d/t1706-residual-and-layer2-control.tsv`、`tests/tooling/test_e2e_scope.py`、`web/e2e/s-memories.spec.ts`、`web/src/components/CommandPalette.tsx`、`web/src/styles/app.css`。
   - 与 `web/e2e/j-scroll.spec.ts` / `web/src/lib/followLatest.ts` / `web/src/components/Conversation.tsx` 的**交集为空**（`git diff --name-only d554cbf28 43ae25fb1 -- web/e2e/j-scroll.spec.ts web/src/lib/followLatest.ts web/src/components/Conversation.tsx` 无输出）。
-  - blob 核对：`web/e2e/j-scroll.spec.ts` 在 `43ae25fb1` 与 `660509671e` 均为 `7a0ca2bbf6d7c62435717b9249adcf24ff4e3fda`，`web/src/lib/followLatest.ts` 均为 `ccecd569e6a7cc784003d8481e0ee0ef67ff68fd`。
-  - **定性口径**：与 #1706 改动面无交集、定性待复现。
+  - blob 核对：`web/e2e/j-scroll.spec.ts` 在 `43ae25fb1` 与 `660509671e` 均为 `7a0ca2bbf6d7c62435717b9249adcf24ff4e3fda`，`web/src/lib/followLatest.ts` 均为 `ccecd569e6a7cc784003d8481e0ee0ef67ff68fd`。**`web/src/components/Conversation.tsx` 在两树 blob 不同**：`43ae25fb1` = `c686eb4e7be581ab32391503695967fc346fbbfd`，`660509671e` = `77d8feb67c2ca234a8ca5da5733fbb5953735e5e`（`git diff --stat 43ae25fb1 660509671e -- web/src/components/Conversation.tsx` = 20 insertions / 11 deletions）；差异块为 #1731 的 `turnsVersion` 依赖键（`useMemo` / `useCallback` / `useCurrentTurn` 依赖数组加 `turnsVersion`、`useCurrentTurn` 加参数、注释），未触及 wheel/scroll/自动贴底逻辑。6 轮隔离 + 2 轮全量是在 `660509671e` 上跑的，**未在原观测树 `43ae25fb1` 复跑**。
+  - **定性口径**：与 #1706 改动面无交集；等待姿势修复后已定性（见下「2026-12-25 关闭」）。
 - **F4 基线对照**
-  - 当前基线树 `660509671e`（同复现树）：**同签名红？否**（6 轮隔离 + 2 轮全量均全绿；见 F2 读数）。
-  - 原观测树 `43ae25fb1` 本轮未复跑；原观测仅 nightly 全量 1 次。
+  - 修复前基线树 `660509671e`（同复现树）：**同签名红？否**（6 轮隔离 + 2 轮全量均全绿）；原观测树 `43ae25fb1` 未复跑。按 §1 F4「基线同签名红 ⇒ 走既有红 waive + 开票，不是 flake」——本条 F4=否，不走该分支（故本条不是「基线同签名红」的既有红；口径张力见开头例外注）。
 - **F5 处置**
-  - 首次观测日期：2026-11-21（nightly run 44943848341）。
-  - 累计同签名次数：**1**。
-  - 是否已移出必需路径：**否**（`j-scroll.spec.ts` 不在 `docs/agents/e2e_scope_map.tsv` 的 PR 车道映射中，nightly 全量照跑；本条不豁免任何门禁）。
-  - 指派 owner / 跟踪票：#1741（本观测条，由协调员接手）。
-  - 与 #1740 的区别：#1740 已定性并在同票直接修（§7.1 已关闭）；本条**未达准入，只能观测、不豁免**，spec 未改。
-- **状态**：**观测中未达准入、累计 1 次**（§7 条目不构成准入；不改 spec、不假装已修；待后续同签名同树复现或协调员裁决）。
+  - 首次观测日期：**2026-10-07**（run 37618563047）。
+  - 累计同签名次数：**≥5**（上表 5 run；更早未扫全量）——**已达 F5 阈值（≥2）**。
+  - 是否已移出必需路径：**否，已修复关闭**（`j-scroll.spec.ts` 本就不在 `docs/agents/e2e_scope_map.tsv` 的 PR 车道映射中，nightly 全量照跑；无「移出必需路径」动作可做）。
+  - 指派 owner / 跟踪票：**#1741**（修复与证据见下）。
+  - 与 #1740 的区别：#1740（§7.1）是基线同签名红的既有红、在同票直接修并关闭；本条修复前 F4=否（非基线同签名红），按票面落 §7 观测，2026-12-25 裁决 A 扩面修等待姿势后关闭。
+- **2026-12-25 关闭（#1741）**
+  - **修法**（`web/e2e/j-scroll.spec.ts`，+10 行）：真实滚轮上滚、浮标出现后，加 web-first 的 `expect.poll(top, { message: '真实滚轮上滚后 scrollTop 必须落定到 bottomTop - 5 以下' }).toBeLessThan(bottomTop - 5)` 等 `scrollTop` 落定到断言条件（同 #1740 / #1060 口径，不自研等待）；原 `const afterWheel = await top(); expect(afterWheel).toBeLessThan(bottomTop - 5)` 原样保留（`:110-111`）。位置保持段 `waitForTimeout(500)` 保留并在 `:116-118` 写明不可替代理由：负向断言（窗口内位置不得漂移）没有可等待的就绪条件，任一时刻相等都证明不了随后不回弹（同仓负向断言动作落地后短等先例）。**断言强度不降**：阈值 `bottomTop - 5` 不变、未删真实滚轮、未改 JS 合成、未加 retries、未动产品滚动逻辑、未动 `playwright.config.ts`。
+  - **四项断言对照**（修复前 → 修复后，`:102` 浮标可见未动）：上滚位移 `:103-104` → `:107-109`（poll）+ `:110-111`；浮标可见 `:102` → `:102`；位置保持 `:109-110` → `:119-120`；回底恢复跟随 `:114-116` → `:124-126`。
+  - **读数**：隔离两视口 6 轮全绿（每轮 6 passed）、全量 2 轮各 952 passed（见 F2）；日志 `logs/a-e2e-iso-6rounds.log`、`logs/a-e2e-full-r1.log`、`logs/a-e2e-full-r2.log`。
+  - **确定性变异红证**（7 项，沙箱仓库临时应用后即还原、未入库；脚本 `logs/a-mut-1741-v2.py`，日志 `logs/a-mut/`）：
+    - M1-wheel-blocked（capture 阶段 `preventDefault` 阻断上滚）：红在 `:109:6` poll，`Expected < 6447 / Received 6452`（1280）与 `< 6150 / 6155`（1920），2 failed / 4 passed。
+    - M2-snapback-after-wheel（每次 wheel 后下一 rAF 把 `scrollTop` 写回底）：红在 `:109:6` poll，`< 6447 / 6452`（chromium-1280），1 failed / 5 passed（1920 视口该轮通过）。
+    - M3-delay-120ms-old-pose（位移延迟 120ms 落定 + 回退旧单次采样 spec，对照组）：红在旧 `:104:22` `expect(received).toBeLessThan`（`< 6447 / 6452`、`< 6150 / 6155`），2 failed / 4 passed —— 证明旧姿势会红。
+    - M4-delay-120ms-new-pose（同一 120ms 延迟 + 新 poll spec）：**6 passed** —— 证明新 `expect.poll` 等到落定、不是空转。
+    - M5-pill-hidden（不渲染浮标）：红在 `:102:46` `expect(locator).toBeVisible() failed`（element(s) not found），2 failed / 4 passed。
+    - M6-pill-click-noop（点浮标无动作）：红在 `:125:26` `expect(received).toBeLessThan`（`< 5 / Received 800`），2 failed / 4 passed。
+    - M7-hold-drift（上滚 300ms 后 500ms 观察窗内贴回底）：红在 `:120:23` `expect(received).toBe(expected)`（1280 `Expected 5652 / Received 6452`；1920 `Expected 5355 / Received 6155`），2 failed / 4 passed。
+    - 失败签名可区分：各红分别落在 `:109`（poll 落定文本）、`:104`（旧单次采样，仅对照组）、`:102`、`:125`、`:120`；还原后隔离 6 轮与全量 2 轮全绿（a-e2e-iso-6rounds.log / a-e2e-full-r*.log）。
+- **状态**：**2026-12-25 已修并关闭（#1741）**——同签名累计 ≥5（已达 F5 阈值 ≥2）、owner=#1741；修复后 6+2 轮全绿 + 变异红证 7 项。§7 条目不是 flake 登记、不构成准入。
 
 ---
 
