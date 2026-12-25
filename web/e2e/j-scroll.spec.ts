@@ -100,12 +100,22 @@ test('流式中上滚（真实滚轮）：浮标出现、点浮标回底并恢�
   await page.mouse.wheel(0, -800);
 
   await expect(page.locator('.follow-pill')).toBeVisible({ timeout: 2000 });
+  // #1741：浮标由 wheel 监听同步置出，但这次滚轮的位移要等浏览器应用完才落到
+  // `scrollTop`（nightly run 44943848341 等 5 次红就是浮标出现后立刻单次采样，
+  // 读到的还是贴底值 6155）。用 web-first 的 `expect.poll` 等 `scrollTop` 落定到
+  // 断言条件（同 #1740 / #1060 口径，不自研等待）；条件与阈值不变：< bottomTop - 5。
+  await expect
+    .poll(top, { message: '真实滚轮上滚后 scrollTop 必须落定到 bottomTop - 5 以下' })
+    .toBeLessThan(bottomTop - 5);
   const afterWheel = await top();
   expect(afterWheel).toBeLessThan(bottomTop - 5); // 确实滚上去了
 
   // 位置保持（本 fixture 的帧一次性到齐，上滚后不再有提交，所以这一步对两种
   // 实现都成立——它锁的是「上滚后视口不自发回弹」这一可观察契约，**不是**
   // 「增量 delta 到达时是否被拽回」那个竞态；见文件头注释）。
+  // 保留固定观察窗而非条件等待：负向断言（窗口内位置不得漂移）没有可等待的
+  // 就绪条件，任一时刻相等都证明不了随后不回弹；同仓 kanban-subagents「零请求 /
+  // 不再发第二次」负向断言在动作落地后加短等的先例。
   await page.waitForTimeout(500);
   expect(await top()).toBe(afterWheel);
   await expect(page.locator('.follow-pill')).toBeVisible();
