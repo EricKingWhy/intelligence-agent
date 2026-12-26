@@ -53,6 +53,11 @@ from fastapi.exceptions import RequestValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+# `json_container_depth` 的实现住在中性顶层模块 `agent_harness.json_depth`
+# （#1745：包内清单/描述解析点也要同一份版本无关配额）；这里 re-export 保持既有
+# `from agent_harness.web.wire_safety import json_container_depth` 调用面不变。
+from agent_harness.json_depth import json_container_depth
+
 _SURROGATE_LO = 0xD800
 _SURROGATE_HI = 0xDFFF
 
@@ -201,43 +206,6 @@ BODY_MAX_BYTES = 1024 * 1024
 BODY_TOO_LARGE_DETAIL = f"request body too large (limit {BODY_MAX_BYTES} bytes)"
 
 WS_MESSAGE_TOO_LARGE_DETAIL = f"websocket message too large (limit {BODY_MAX_BYTES} bytes)"
-
-_OPEN_BYTES = frozenset(b"{[")
-_CLOSE_BYTES = frozenset(b"}]")
-
-
-def json_container_depth(raw: bytes) -> int:
-    """一次性、非递归、字符串感知地数出 JSON 容器（object/array）的最大嵌套深度。
-
-    - 最外层 body 容器记 1：``{"a":1}`` → 1；``{"a":{"b":1}}`` → 2；
-      ``{"n":[[0]]}`` → 3；空 body / 标量 → 0。
-    - 字符串内与反斜杠转义后的字符不计：``{"a":"[{["}`` → 1。
-    - 不配对的多余闭合不计成负（``{"a":}}}`` → 1）。
-
-    **不做 JSON 解析、不递归**——对任意输入都是全函数，绝不 ``RecursionError``。
-    这正是「解析前的配额判定」：解析器自己会在深输入上爆栈，配额必须比它更早。
-    """
-    depth = 0
-    deepest = 0
-    in_string = False
-    escaped = False
-    for byte in raw:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif byte == 0x5C:  # backslash
-                escaped = True
-            elif byte == 0x22:  # double quote
-                in_string = False
-            continue
-        if byte == 0x22:
-            in_string = True
-        elif byte in _OPEN_BYTES:
-            depth += 1
-            deepest = max(deepest, depth)
-        elif byte in _CLOSE_BYTES and depth > 0:
-            depth -= 1
-    return deepest
 
 
 class BodyDepthGuardMiddleware:

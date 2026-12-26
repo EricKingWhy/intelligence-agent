@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from agent_harness.json_depth import MAX_JSON_DEPTH, json_container_depth
 from agent_harness.package_source import MAX_PACKAGE_ENTRIES, is_junction
 from agent_harness.skills.discovery import (
     SKILL_FILE_MAX_BYTES,
@@ -949,7 +950,12 @@ def _inspect_dependencies(
     package_json = paths.get("package.json")
     if package_json is not None:
         content = _read_small_file(root, "package.json", errors)
-        if content is not None:
+        if content is not None and json_container_depth(content) > MAX_JSON_DEPTH:
+            # #1745：深度配额必须先于 json.loads，且与解释器版本无关（3.13 的解析器
+            # 在 9,998 层爆栈，3.14 在 65k+ 层仍解析成功——只靠 RecursionError 兜底
+            # 会让同一份清单在两个版本走不同分支）。正常清单深度是个位数，100 层只拦恶意输入。
+            add_inspection_error(errors, "DEPENDENCY_FILE_TOO_DEEP", "package.json", _DEPENDENCY_TOO_DEEP_MESSAGE)
+        elif content is not None:
             try:
                 parsed_json = json.loads(content)
                 if not isinstance(parsed_json, dict):
@@ -964,10 +970,8 @@ def _inspect_dependencies(
                         else:
                             add_inspection_error(errors, "DEPENDENCY_FILE_INVALID", "package.json", f"{section} must be a JSON object.")
             except RecursionError:
-                # 预检契约是"绝不崩"：嵌套超过解析器递归上限的清单只能落成**明确失败**，
-                # 不能把 RecursionError 掀给 CLI / 安装闸门（同文件对 frontmatter 与
-                # plugins 预检已有同款兜底）。深度边界的唯一权威是解析器自己——
-                # 另写一份深度扫描器就是第二份会漂的真相。
+                # 预检契约是"绝不崩"：深度配额（上）已经拦住超深清单；这里保留解析器的
+                # RecursionError 兜底，作为配额之上/配额失效时的最后防线（#973）。
                 add_inspection_error(errors, "DEPENDENCY_FILE_TOO_DEEP", "package.json", _DEPENDENCY_TOO_DEEP_MESSAGE)
             except (json.JSONDecodeError, TypeError):
                 add_inspection_error(errors, "DEPENDENCY_FILE_INVALID", "package.json", "Could not statically parse dependency declarations.")

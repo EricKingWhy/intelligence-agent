@@ -45,6 +45,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ValidationError
 
+from agent_harness.json_depth import MAX_JSON_DEPTH, json_container_depth
 from agent_harness.mcp.config import (
     ConfigError,
     MCPServerConfig,
@@ -340,6 +341,11 @@ def _parse_description(text: str, relative: str, errors: list[dict[str, str]]) -
             seen.add(key)
         return dict(pairs)
 
+    if json_container_depth(text) > MAX_JSON_DEPTH:
+        # #1745：版本无关的产品深度配额先于解析（3.13 与 3.14 的解析器递归上限差一个
+        # 数量级，同一份描述会落到不同错误码）；解析器 RecursionError 兜底仍保留在下面。
+        add_inspection_error(errors, "MCP_DESCRIPTION_TOO_DEEP", relative, _TOO_DEEP_MESSAGE)
+        return None
     try:
         # `dict(pairs)` 与裸 `json.loads` 同语义（重复键取后者），所以单遍不改变解析结果。
         parsed = json.loads(text, object_pairs_hook=_hook)
