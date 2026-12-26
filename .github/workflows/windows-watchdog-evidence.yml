@@ -1,0 +1,231 @@
+# .github/workflows/windows-watchdog-evidence.yml —— #1747 的一次性 Windows 看门狗读数取证
+#
+# 为什么存在
+#
+# #1747 原票面首条件「腾讯云 Windows 真机」已不存在（2026-11-16 到期、用户决定不续；
+# 2026-12-26 实测旧 IP 主机密钥已变，禁止再连）。2026-12-26 21:23 王浩宇选裁决 C：
+# 改由 GitHub Actions `windows-latest` runner 一次性 `workflow_dispatch` 手工触发取证，
+# 读数如实标注为 GH runner（不是腾讯云真机），用来闭合 `docs/agents/verification.md`
+# §7 的两块「无 Windows 落盘读数」（两文件 14 passed + 三文件 24 passed，含 #1702 的
+# Windows `taskkill /T /F` 主路径），并单独取一条受控超时归因探针的 stderr 原文。
+#
+# 触发与边界
+#
+#   `on:` 只挂 **`workflow_dispatch`**（手动触发，任意分支/ref；GitHub 文档要求
+#   workflow 文件先存在于**默认分支**，见 PR/任务书说明）。**不挂** push / pull_request
+#   / schedule：不是常驻 CI 车道、不进 push/PR 触发、不设必需状态检查，也不改 gate0
+#   job 名（分支保护必需检查名是 `gate0`）。文件保留入库只为可复跑取证。
+#   本 workflow **不跑**后端全量 pytest，不改看门狗语义，不含任何密钥。
+#   第三方 action 一律**完整 SHA + 版本注释**（与仓库既有工作流一致；升级走 Dependabot）。
+#
+# 记法与诚实声明
+#
+#   (0) 环境落盘：Windows 版本 / runner 镜像标识（`ImageOS` / `ImageVersion`）/
+#       Python 与 pytest 版本 / 仓库 SHA / PowerShell 与控制台编码。
+#   (a) §7 两块 PowerShell 命令**逐字**执行（两文件→期望 14 passed；三文件→期望
+#       24 passed）；stdout/stderr 分文件落盘 + rc 落盘。`PYTHONUTF8=1` 下 Python
+#       写 UTF-8；执行前把 `[Console]::OutputEncoding` 设为 UTF-8（默认值记入
+#       `00-env.txt`），避免 cp936/437 解码把中文归因文案改写。
+#   (b) 受控探针**单独步骤**：在 `$RUNNER_TEMP` 临时目录（不入库）生成挂死用例
+#       （`@pytest.mark.test_timeout(2, reason="workflow 受控挂死探针")`）+ 复制
+#       `tests/conftest.py`，跑一次，期望 `[test-timeout] <nodeid> 超过 2s 未返回（reason）`
+#       且退出码非零。该步骤 `continue-on-error: true` 并显式把 pytest 的 rc 落盘，
+#       不让预期失败把 job 打红而掩盖 (a)；也不拿 (a) 冒充 (b)。
+#       用 `Start-Process -RedirectStandard*` 直接接文件句柄以保留 stderr 原始字节；
+#       外层 `WaitForExit(30000)` 防看门狗失效时真挂死（超时记 HARNESS_TIMEOUT）。
+#   (c) 校验步：核对 (a) rc=0 且分别 14/24 passed、(b) rc 非零且 stderr 含归因文案
+#       （含 `（reason）`），写 `verification.txt`；任一不符则本步 exit 1（job 红，
+#       但 artifact 仍按 `if: always()` 上传，读数不被掩盖）。
+#
+#   ⚠ 本 workflow 的读数是 **GitHub 托管 `windows-latest` runner**（Windows Server
+#   镜像、无交互桌面），**不是** Windows 真机/个人电脑；§7 更新与 PR 正文必须按
+#   「GH runner 实测，真机仍未取证」口径写，不得冒充真机。
+name: windows-watchdog-evidence
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  evidence:
+    name: Windows 看门狗读数取证（GH windows-latest）
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出（workflow_dispatch ⇒ 手动选中的分支/ref）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: 装 Python 3.13（与 gate0.yml 对齐）
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: 装 uv 0.10.9（与 gate0.yml 对齐）
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.10.9'
+          cache-dependency-glob: uv.lock
+
+      - name: 装后端依赖（dev 组 + 全部 extras，对齐 gate0.yml 与本地 .venv）
+        run: uv sync --locked --all-extras
+
+      - name: (0) 环境落盘
+        shell: pwsh
+        run: |
+          $out = "${{ runner.temp }}\windows-watchdog-evidence"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $lines = @(
+            "timestamp_utc=$(Get-Date -Format o)"
+            "runner_os=$env:RUNNER_OS"
+            "runner_arch=$env:RUNNER_ARCH"
+            "runner_name=$env:RUNNER_NAME"
+            "image_os=$env:ImageOS"
+            "image_version=$env:ImageVersion"
+            "github_sha=$env:GITHUB_SHA"
+            "checkout_head=$(git rev-parse HEAD)"
+            "os_version=$([System.Environment]::OSVersion.VersionString)"
+            "os_caption=$((Get-CimInstance Win32_OperatingSystem).Caption)"
+            "os_version_number=$((Get-CimInstance Win32_OperatingSystem).Version)"
+            "os_build=$((Get-CimInstance Win32_OperatingSystem).BuildNumber)"
+            "pwsh_version=$($PSVersionTable.PSVersion)"
+            "console_output_encoding_default=$(try { [Console]::OutputEncoding.WebName } catch { 'unavailable: ' + $_.Exception.Message })"
+            "chcp_default=$((& cmd /c chcp) -join ' ')"
+            "python_version=$((& ".venv\Scripts\python.exe" -V 2>&1 | Out-String).Trim())"
+            "pytest_version=$((& ".venv\Scripts\python.exe" -m pytest --version 2>&1 | Out-String).Trim())"
+            "uv_version=$((& uv --version 2>&1 | Out-String).Trim())"
+            "git_status_porcelain=$((git status --porcelain | Out-String).Trim())"
+          )
+          $lines | Set-Content -Encoding utf8 -LiteralPath "$out\00-env.txt"
+          Get-Content -Encoding utf8 -LiteralPath "$out\00-env.txt"
+
+      - name: (a) §7 两块 PowerShell 命令逐字执行（两文件 14 passed + 三文件 24 passed）
+        shell: pwsh
+        run: |
+          $out = "${{ runner.temp }}\windows-watchdog-evidence"
+          # 记录默认控制台编码后再设为 UTF-8：PYTHONUTF8=1 让 Python 写 UTF-8，
+          # 控制台编码若仍是系统码页会把中文归因文案解码坏。此偏差在 00-env.txt 留痕。
+          $encNote = "console_output_encoding_before=$([Console]::OutputEncoding.WebName)"
+          try {
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            $encNote += "; after=$([Console]::OutputEncoding.WebName)"
+          } catch {
+            $encNote += "; set_failed=$($_.Exception.Message)"
+          }
+          $encNote | Set-Content -Encoding utf8 -LiteralPath "$out\01-encoding.txt"
+          Write-Output $encNote
+
+          $cmdA1 = '$env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py -q -p no:randomly --basetemp=$env:TEMP\pptt'
+          $cmdA2 = '$env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py tests\test_per_test_timeout_subprocess.py -q -p no:randomly --basetemp=$env:TEMP\pptt'
+          @("a1: $cmdA1", "a2: $cmdA2") | Set-Content -Encoding utf8 -LiteralPath "$out\04-commands.txt"
+
+          $env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py -q -p no:randomly --basetemp=$env:TEMP\pptt 1> "$out\a1-stdout.txt" 2> "$out\a1-stderr.txt"
+          $rcA1 = $LASTEXITCODE
+          "$rcA1" | Set-Content -Encoding utf8 -LiteralPath "$out\a1-rc.txt"
+          Write-Output "a1 rc=$rcA1"
+
+          $env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py tests\test_per_test_timeout_subprocess.py -q -p no:randomly --basetemp=$env:TEMP\pptt 1> "$out\a2-stdout.txt" 2> "$out\a2-stderr.txt"
+          $rcA2 = $LASTEXITCODE
+          "$rcA2" | Set-Content -Encoding utf8 -LiteralPath "$out\a2-rc.txt"
+          Write-Output "a2 rc=$rcA2"
+
+          # 把原始捕获回显到 run 日志（文件本身才是 artifact 里的读数）。
+          foreach ($name in @("a1", "a2")) {
+            Write-Output "----- $name stdout -----"
+            Get-Content -Encoding utf8 -LiteralPath "$out\$name-stdout.txt"
+            Write-Output "----- $name stderr -----"
+            Get-Content -Encoding utf8 -LiteralPath "$out\$name-stderr.txt"
+          }
+
+      - name: (b) 受控挂死探针（临时用例不入库；继续执行并显式捕获 rc）
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $out = "${{ runner.temp }}\windows-watchdog-evidence"
+          $repo = (Get-Location).Path
+          $probeDir = Join-Path $env:TEMP "windows-watchdog-probe"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $probeDir
+          New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+          Copy-Item -LiteralPath (Join-Path $repo "tests\conftest.py") -Destination (Join-Path $probeDir "conftest.py")
+          $probeBody = @'
+          import time
+
+          import pytest
+
+
+          @pytest.mark.test_timeout(2, reason="workflow 受控挂死探针")
+          def test_workflow_probe_hangs():
+              time.sleep(3600)
+          '@
+          $probeBody | Set-Content -Encoding utf8 -LiteralPath (Join-Path $probeDir "test_probe.py")
+          Get-Content -Encoding utf8 -LiteralPath (Join-Path $probeDir "test_probe.py")
+
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONPATH = Join-Path $repo "src"
+          $proc = Start-Process -FilePath (Join-Path $repo ".venv\Scripts\python.exe") -ArgumentList @(
+            "-m", "pytest", "test_probe.py", "-q", "-p", "no:cacheprovider", "--basetemp=$(Join-Path $probeDir 'pt')"
+          ) -WorkingDirectory $probeDir -PassThru -NoNewWindow `
+            -RedirectStandardOutput "$out\b-probe-stdout.txt" -RedirectStandardError "$out\b-probe-stderr.txt"
+          if (-not $proc.WaitForExit(30000)) {
+            & taskkill /T /F /PID $proc.Id | Out-Null
+            "HARNESS_TIMEOUT" | Set-Content -Encoding utf8 -LiteralPath "$out\b-probe-rc.txt"
+            Write-Output "probe HARNESS_TIMEOUT (watchdog 未在 30s 内终止进程，已由 harness 杀掉)"
+            exit 1
+          }
+          $rcProbe = $proc.ExitCode
+          "$rcProbe" | Set-Content -Encoding utf8 -LiteralPath "$out\b-probe-rc.txt"
+          Write-Output "probe rc=$rcProbe（预期非零）"
+          Write-Output "----- b probe stderr -----"
+          Get-Content -Encoding utf8 -LiteralPath "$out\b-probe-stderr.txt"
+          # 预期失败：带着真实非零 rc 退出，让本步在 run 里显示为失败但被 continue-on-error 放行；
+          # 是否合格由下一步 (c) 显式校验。
+          exit $rcProbe
+
+      - name: (c) 读数校验（(a) 14/24 绿 + (b) rc 非零且含归因文案）
+        shell: pwsh
+        if: always()
+        run: |
+          $out = "${{ runner.temp }}\windows-watchdog-evidence"
+          function Read-Text([string]$name) {
+            $p = Join-Path $out $name
+            if (-not (Test-Path -LiteralPath $p)) { return "" }
+            return [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)
+          }
+          $rcA1 = (Read-Text "a1-rc.txt").Trim()
+          $rcA2 = (Read-Text "a2-rc.txt").Trim()
+          $rcB = (Read-Text "b-probe-rc.txt").Trim()
+          $a1Out = Read-Text "a1-stdout.txt"
+          $a2Out = Read-Text "a2-stdout.txt"
+          $bErr = Read-Text "b-probe-stderr.txt"
+
+          $a1Ok = ($rcA1 -eq "0") -and ($a1Out -match "14 passed")
+          $a2Ok = ($rcA2 -eq "0") -and ($a2Out -match "24 passed")
+          $bRcOk = ($rcB -match "^-?\d+$") -and ([int]$rcB -ne 0)
+          $bMarkerOk = [regex]::IsMatch($bErr, '\[test-timeout\]\s+\S+.*?超过\s+2s\s+未返回（workflow 受控挂死探针）')
+          $bOk = $bRcOk -and $bMarkerOk
+
+          $report = @(
+            "a1_rc=$rcA1 a1_expect_14_passed=$($a1Out -match '14 passed') a1_ok=$a1Ok"
+            "a2_rc=$rcA2 a2_expect_24_passed=$($a2Out -match '24 passed') a2_ok=$a2Ok"
+            "b_rc=$rcB b_rc_nonzero=$bRcOk b_marker_ok=$bMarkerOk b_ok=$bOk"
+          )
+          $report | Set-Content -Encoding utf8 -LiteralPath "$out\verification.txt"
+          $report | ForEach-Object { Write-Output $_ }
+
+          if (-not ($a1Ok -and $a2Ok -and $bOk)) {
+            Write-Output "EVIDENCE_CHECK_FAILED"
+            exit 1
+          }
+          Write-Output "EVIDENCE_CHECK_PASSED"
+
+      - name: 上传证据 artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-watchdog-evidence
+          path: ${{ runner.temp }}/windows-watchdog-evidence
+          if-no-files-found: error
