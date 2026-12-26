@@ -44,6 +44,14 @@ name: windows-watchdog-evidence
 
 on:
   workflow_dispatch:
+  # 裁决 B′（2026-12-27 00:05）临时触发：workflow_dispatch 要求 workflow 文件在默认分支
+  # （实测 404，logs/dispatch-1.log），任务书禁合 main 抢跑 ⇒ 本票分支临时 push 触发取证；
+  # 读数落盘后由后续提交摘除，最终树仅 workflow_dispatch（#1530 先例：55c4acb7a/d7eeee96e）。
+  push:
+    branches:
+      - claude/1747-windows-watchdog-evidence
+    paths:
+      - .github/workflows/windows-watchdog-evidence.yml
 
 permissions:
   contents: read
