@@ -580,9 +580,8 @@ teardown 可能不跑，后续用例不继续**；换来的是“退出码可靠
 
 Windows 可复跑命令（PowerShell，仓库根；`.venv\Scripts\python.exe`）：
 `$env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py -q -p no:randomly --basetemp=$env:TEMP\pptt`
-期望 **14 passed**（`tests/test_per_test_timeout.py` 13 + `tests/test_pytest_deadline.py` 1；Linux 实测，Windows 未取证）；超时归因探针在输出里给出 `[test-timeout] <nodeid> 超过 Ns 未返回（reason）`。
-**读数状态：无 Windows 落盘读数**——本仓 Windows 作业（`mm08-windows-verify.yml`
-等）不跑后端 pytest，该命令只有在 Windows 机上手工执行才能取证。
+期望 **14 passed**（`tests/test_per_test_timeout.py` 13 + `tests/test_pytest_deadline.py` 1；Linux 实测；Windows 见下 GH runner 读数，真机仍未取证）；超时归因探针在输出里给出 `[test-timeout] <nodeid> 超过 Ns 未返回（reason）`。
+**读数状态：GH `windows-latest` runner 实测（2026-12-27 00:12 CST / 2026-12-26T16:12Z UTC，run [`51973432600`](https://github.com/EricKingWhy/intelligence-agent/actions/runs/51973432600)，head `9e7e28521`，artifact `a1-stdout.txt`/`a1-stderr.txt`/`a1-rc.txt`）**——`14 passed in 28.09s`，rc=0，stderr 空；环境 GH `windows-latest`（Windows Server 2025 Datacenter 10.0.26100，ImageOS `win25-vs2026`，ImageVersion `20261213.340.1`，Python 3.13.17，pytest 9.1.1；详见 artifact `00-env.txt`）；读数与完整 run 日志落盘 `~/workspace/ticket-1747/windows-evidence/run-51973432600/`；受控挂死探针（2s，单独命令）stderr 原文含 `[test-timeout] test_probe.py::test_workflow_probe_hangs 超过 2s 未返回（workflow 受控挂死探针）` 且 rc=1（artifact `b-probe-stderr.txt`/`b-probe-rc.txt`）。**Windows 真机仍未取证**（本仓 Windows 作业 `mm08-windows-verify.yml` 等不跑后端 pytest，该命令仍可在 Windows 真机复跑）。
 
 **不可共存**：本机制名义上复用 pytest-timeout 的 ini/marker 名（`test_timeout`），
 二者不可共存——`parser.addini` 重复注册是静默覆盖、无告警；装 pytest-timeout
@@ -635,8 +634,8 @@ Windows 手工复跑（PowerShell，仓库根；`.venv\Scripts\python.exe`）：
 `$env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py tests\test_per_test_timeout_subprocess.py -q -p no:randomly --basetemp=$env:TEMP\pptt`
 期望 `13 + 1 + 10 = 24 passed`。其中「同组后代」「忽略 SIGTERM 的后代」「拒绝登记」
 三条用例带 `sys.platform == "win32"` 早退（Windows 无 POSIX 进程组语义）；Windows
-侧的终止主路径是 `taskkill /T /F`，需真机取证后才能把本节从「未取证」改成实测。
-**读数状态：无 Windows 落盘读数**。
+侧的终止路径含 `taskkill /T /F`；GH `windows-latest` runner 上三文件 24 passed（该 `taskkill /T /F` 分支已执行；3 条 POSIX 进程组用例按设计早退），真机仍未取证。
+**读数状态：GH `windows-latest` runner 实测（2026-12-27 00:12 CST / 2026-12-26T16:12Z UTC，同上 run [`51973432600`](https://github.com/EricKingWhy/intelligence-agent/actions/runs/51973432600)，head `9e7e28521`，artifact `a2-stdout.txt`/`a2-stderr.txt`/`a2-rc.txt`）**——`24 passed in 36.25s`，rc=0，stderr 空；环境同上一块（Windows Server 2025 Datacenter build 26100 / Python 3.13.17 / pytest 9.1.1；`00-env.txt`），读数落盘 `~/workspace/ticket-1747/windows-evidence/run-51973432600/`；**Windows 真机仍未取证**。
 
 **默认值**：`pyproject.toml` `[tool.pytest.ini_options]` 里 `test_timeout = "300"`。
 实测依据（2026-11-07，Gate-1 与 Windows venv；2026-11-09 补本机 Linux 读数）：
