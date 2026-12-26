@@ -98,7 +98,7 @@ async def test_interactive_approval_pauses_and_resolves(tmp_path, monkeypatch):
         ) as response:
             assert response.status_code == 200
             async for line in harness.iter_sse_lines(
-                response, "POST /api/sessions 首帧 tool/approval-requested",
+                response, "POST /api/sessions 首个 tool/approval-requested",
             ):
                 if not line.startswith("data:"):
                     continue
@@ -152,7 +152,7 @@ async def test_approve_unknown_id_404(tmp_path, monkeypatch):
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(
-                response, "POST /api/sessions 首帧 tool/approval-requested",
+                response, "POST /api/sessions 首个 tool/approval-requested",
             ):
                 if not line.startswith("data:"):
                     continue
@@ -191,7 +191,7 @@ async def test_approve_already_resolved_409(tmp_path, monkeypatch):
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(
-                response, "POST /api/sessions 首帧 tool/approval-requested",
+                response, "POST /api/sessions 首个 tool/approval-requested",
             ):
                 if not line.startswith("data:"):
                     continue

@@ -192,7 +192,7 @@ async def _start_run_background(port: int, session_id: str) -> asyncio.Task:
             ) as response:
                 assert response.status_code == 200
                 async for line in harness.iter_sse_lines(
-                    response, "POST /messages 到 run/completed 或 run/failed",
+                    response, f"POST /api/sessions/{session_id}/messages 到 run/completed 或 run/failed",
                 ):
                     if not line.startswith("data:"):
                         continue

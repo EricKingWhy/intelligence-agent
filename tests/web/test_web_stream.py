@@ -101,7 +101,7 @@ async def _collect(port: int, path: str, body: dict | None,
         async with context as response:
             assert response.status_code == 200
             async for line in harness.iter_sse_lines(
-                response, f"GET/POST {path} SSE 到 stop_types / stop_if / max_frames 或流结束",
+                response, f"{'POST' if body is not None else 'GET'} {path} SSE 到 stop_types / stop_if / max_frames 或流结束",
             ):
                 if not line.startswith("data:"):
                     continue

@@ -9,7 +9,7 @@
   空/短列表，失败点无法归因（聚合方案簇 C 的原话：**不能把所有超时都称为假绿**，
   要逐调用方确认判据）。
 
-本文件用**替身 ws** 直接钉这两条语义（不启服务器，跑得快且不怕负载）：
+本文件用**替身 ws 与 SSE 响应**直接钉这些语义（不启服务器，跑得快且不怕负载）：
 被违反时必须在有限时间内抛出、且错误里带得出等待点，而不是返回半截结果。
 
 变异判据（改完必须复跑，见回报）：
@@ -20,7 +20,7 @@
   `test_pong_wait_is_bounded_when_portal_loop_stalls` /
   `test_permanent_portal_stall_is_confined_to_a_supervised_child[receive…]` 必须红。
   **本文件不杀这条变异**：本文件的替身 portal 永远能跑，内层 `wait_for` 自己就能
-  有界收场，所以本文件仍 6 passed（要杀它需要 `call` 自己卡死的替身 portal）；
+  有界收场，所以本文件仍 10 passed（要杀它需要 `call` 自己卡死的替身 portal）；
 - `_recv_until`：把 `partial_ok` 默认改回 True，本文件必须红；
 - `iter_sse_lines`：去掉单次 `anext` 外层的 `async with asyncio.timeout(timeout)`
   （#1746），本文件的静默 SSE 反控用例必须挂死并被外层 pytest test_timeout
@@ -237,15 +237,17 @@ async def test_iter_sse_lines_yields_all_lines_and_closes_on_eof() -> None:
 @pytest.mark.asyncio
 async def test_iter_sse_lines_deadline_is_per_read_not_total_stream() -> None:
     """deadline 包住单次读而非整条流：行间隔 < timeout 的长流可超过 timeout 总时长。"""
-    response = _ScriptedSseResponse(["data: 1", "data: 2", "data: 3", "data: 4"], gap=0.12)
+    response = _ScriptedSseResponse(
+        [f"data: {i}" for i in range(1, 25)], gap=0.05,
+    )
     started = time.monotonic()
     lines = [
         line
-        async for line in harness.iter_sse_lines(response, "长流每行间隔", timeout=0.3)
+        async for line in harness.iter_sse_lines(response, "长流每行间隔", timeout=1.0)
     ]
     elapsed = time.monotonic() - started
-    assert lines == ["data: 1", "data: 2", "data: 3", "data: 4"]
-    assert elapsed > 0.3, f"夹具没让总时长超过单次 deadline（{elapsed:.2f}s）"
+    assert lines == [f"data: {i}" for i in range(1, 25)]
+    assert elapsed > 1.0, f"夹具没让总时长超过单次 deadline（{elapsed:.2f}s）"
 
 
 @pytest.mark.asyncio

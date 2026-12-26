@@ -1,8 +1,9 @@
 """`tests/web` 真实 uvicorn 服务器接缝（#1534）。
 
 按**等价生命周期**收容重复 helper：起服务（启动 deadline + 启动失败 reap）、
-拆服务、建会话。只收容证实等价的实现；带专属 monkeypatch / 请求载荷差异的
-文件保留一层薄 wrapper，调用点不动（差异逐组记在
+拆服务、建会话，以及 #1746 的 SSE 有界读辅助器 `iter_sse_lines`（单次读
+deadline，超时抛带等待点的 AssertionError）。只收容证实等价的实现；带专属
+monkeypatch / 请求载荷差异的文件保留一层薄 wrapper，调用点不动（差异逐组记在
 `docs/1534-test-harness-cohesion.md`）。
 
 回收边界：本模块只负责**调用方 teardown 路径**（启动失败 / 断言失败 / 取消时
@@ -23,7 +24,7 @@ from typing import Any
 DATA_PREFIX = "data:"
 
 #: SSE 行读的单次等待上限（秒）。产品 SSE 每 `SSE_PING_INTERVAL_SECONDS = 2`
-#: 秒下发一条 keepalive 注释帧（`src/agent_harness/web/app.py:1994`），
+#: 秒下发一条 keepalive 注释帧（`src/agent_harness/web/app.py::SSE_PING_INTERVAL_SECONDS`），
 #: 10s = 连续 5 个 ping 周期没有任何字节到达才判定读挂死。
 SSE_LINE_TIMEOUT_SECONDS = 10.0
 
@@ -196,7 +197,7 @@ async def iter_sse_lines(
 ) -> AsyncIterator[str]:
     """逐行读 SSE 流；**单次 `anext` 在 deadline 内**，超时抛带等待点的 AssertionError。
 
-    形状借 #1514 `_recv_until(partial_ok=False)`（`tests/web/test_web_ws_relay.py:152`）：
+    形状借 #1514 `_recv_until(partial_ok=False)`（`tests/web/test_web_ws_relay.py::_recv_until`）：
     deadline 必须包住**单次读**、超时**失败**而不是返回半截结果，并在错误里点名等待点。
     这里每次 `anext(lines)` 各自 `async with asyncio.timeout(timeout)`——不是整条流的
     总 deadline：合法长流（follow=1 / 慢模型）只要每行间隔小于 `timeout` 就照常继续，
@@ -210,7 +211,8 @@ async def iter_sse_lines(
     它不是 fixture/钩子，是测试侧显式调用的读辅助器（#1534 的 `_harness.py` 同属
     测试接缝层）。
 
-    `response` 只要求有 `aiter_lines()`（httpx 与 httpx2 的流式 `Response` 均满足）。
+    `response` 只要求有 `aiter_lines()`，且其返回值须是带 `aclose()` 的异步生成器
+    （httpx 与 httpx2 的流式 `Response` 均满足）。
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be a positive finite number")
