@@ -75,7 +75,9 @@ async def _collect_stream(port: int, method: str, path: str,
             if response.status_code != 200:
                 await response.aread()
             assert response.status_code == 200, response.text
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, f"{method} {path} 终态 run/completed 或 run/failed",
+            ):
                 if not line.startswith("data:"):
                     continue
                 import json

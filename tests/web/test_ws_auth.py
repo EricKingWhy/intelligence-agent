@@ -499,7 +499,9 @@ async def test_unauthorized_handshake_cannot_read_nor_drive_a_real_session(
                 "POST", f"{base}/api/sessions", json={"task": "建会话"}, headers=auth,
             ) as response:
                 assert response.status_code == 200
-                async for line in response.aiter_lines():
+                async for line in harness.iter_sse_lines(
+                    response, "POST /api/sessions 到 run/completed（收集帧）",
+                ):
                     if line.startswith("data:"):
                         frame = json.loads(line.removeprefix("data:").strip())
                         frames.append(frame)

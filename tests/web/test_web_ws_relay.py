@@ -118,7 +118,9 @@ async def _create_session(port: int, task: str, cwd: str | None = None) -> str:
     ) as response:
         assert response.status_code == 200, \
                 f"期望 200，实际 {response.status_code}"
-        async for line in response.aiter_lines():
+        async for line in harness.iter_sse_lines(
+            response, "POST /api/sessions 到 run/completed（收集帧）",
+        ):
             if not line.startswith("data:"):
                 continue
             frame = json.loads(line.removeprefix("data:").strip())
@@ -140,7 +142,9 @@ async def _start_run_get_session_id(port: int, task: str) -> str:
         "POST", f"http://127.0.0.1:{port}/api/sessions", json={"task": task},
     ) as response:
         assert response.status_code == 200
-        async for line in response.aiter_lines():
+        async for line in harness.iter_sse_lines(
+            response, "POST /api/sessions 首帧 session_id",
+        ):
             if not line.startswith("data:"):
                 continue
             sid = json.loads(line.removeprefix("data:").strip()).get("session_id")
@@ -495,7 +499,9 @@ async def test_ws_disconnect_cleans_subscriber(tmp_path, monkeypatch):
             # 读首帧拿 session_id 即可（后续帧丢弃）
             session_id = None
             try:
-                async for line in stream.aiter_lines():
+                async for line in harness.iter_sse_lines(
+                    stream, "POST /api/sessions 手动 __aenter__ 流首帧 session_id",
+                ):
                     if line.startswith("data:"):
                         first = json.loads(line.removeprefix("data:").strip())
                         session_id = first.get("session_id")
