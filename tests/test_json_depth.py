@@ -53,21 +53,26 @@ def test_json_container_depth_boundary_at_max_json_depth() -> None:
 
 
 def test_skill_package_json_depth_boundary_100_passes_101_rejected(tmp_path: Path) -> None:
-    """解析点集成边界（`skills/inspection.py`）：100 层照常读完、101 层落 DEPENDENCY_FILE_TOO_DEEP。"""
+    """解析点集成边界（`skills/inspection.py`）：100 层不触发深度拒绝（目录与 Skill 同名，不落 unsupported）、101 层落 DEPENDENCY_FILE_TOO_DEEP。"""
     from agent_harness.skills.inspection import inspect_skill_package
 
     reports = {}
     for depth in (MAX_JSON_DEPTH, MAX_JSON_DEPTH + 1):
-        source = tmp_path / f"depth-{depth}"
-        source.mkdir()
+        source = tmp_path / str(depth) / "depth-skill"
+        source.mkdir(parents=True)
         (source / "SKILL.md").write_text(
             "---\nname: depth-skill\ndescription: Depth boundary.\n---\n", encoding="utf-8"
         )
+        # 目录名与 Skill name 一致，排除 DIRECTORY_NAME_MISMATCH 对 status 的干扰。
         (source / "package.json").write_text(_nested_package_json(depth), encoding="utf-8")
         reports[depth] = inspect_skill_package(source, scope="project")
 
-    at_limit_codes = {error["code"] for error in reports[MAX_JSON_DEPTH]["errors"]}
-    over_limit_codes = {error["code"] for error in reports[MAX_JSON_DEPTH + 1]["errors"]}
+    at_limit = reports[MAX_JSON_DEPTH]
+    over_limit = reports[MAX_JSON_DEPTH + 1]
+    at_limit_codes = {error["code"] for error in at_limit["errors"]}
+    over_limit_codes = {error["code"] for error in over_limit["errors"]}
+    assert "DIRECTORY_NAME_MISMATCH" not in at_limit_codes, at_limit_codes
     assert "DEPENDENCY_FILE_TOO_DEEP" not in at_limit_codes, at_limit_codes
+    assert at_limit["status"] != "unsupported", at_limit
     assert "DEPENDENCY_FILE_TOO_DEEP" in over_limit_codes, over_limit_codes
-    assert reports[MAX_JSON_DEPTH + 1]["status"] == "unsupported"
+    assert over_limit["status"] == "unsupported"
