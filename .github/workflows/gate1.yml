@@ -17,6 +17,9 @@
 #   24 小时内必然暴露，而不是无从知道。
 #
 # 环境与 gate0 对齐：python 3.13 / node 22 / pnpm 10.32.1 / uv 0.10.9（本地实测版本）。
+# 另设独立 job `backend-py314`（#1745）：同一锁文件、同一命令，Python 3.14 再跑一遍全量
+# 后端测试，守住 `pyproject.toml` 的 `requires-python = ">=3.11"` 在 3.14 上不被悄悄打破；
+# 3.11/3.12 仍未在 CI 验证（原因见 PR / #1745）。独立 job 不改 `gate0` 必需检查名与触发面。
 #   uv/pnpm 均 --locked / --frozen-lockfile：锁文件过期时报错，不静默改依赖。
 # 产物：junit + coverage XML 上传为 artifact，30 天自动删除（public 仓库存储免费）。
 
@@ -89,6 +92,44 @@ jobs:
         if: always()
         with:
           name: backend-reports
+          path: artifacts/
+          retention-days: 30
+
+  backend-py314:
+    name: pytest-full (py3.14)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 装 Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Fetch historical gate receipt commits
+        run: python scripts/fetch_gate_receipts.py
+      - name: 装 uv 0.10.9（缓存 ~/.cache/uv，锁文件变更时失效）
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.10.9'
+          cache-dependency-glob: uv.lock
+      # #1745：同一 uv.lock、同一 `--locked --all-extras`，只换解释器为 3.14。
+      # 3.13 作业已经覆盖 3.13；本作业给 `requires-python >=3.11` 里的 3.14 一份 CI 实测。
+      - name: 装后端依赖（dev 组 + 全部 extras，Python 3.14）
+        run: uv sync --locked --all-extras --python 3.14
+      - name: 准备 workspace 隔离测试所需的 Docker 镜像
+        run: docker pull python:3-slim
+      - name: 全量后端测试（Python 3.14）
+        run: |
+          mkdir -p artifacts
+          uv run --python 3.14 pytest tests --junitxml=artifacts/pytest.xml
+      - name: 上传测试报告（失败也传，便于排查）
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: backend-py314-reports
           path: artifacts/
           retention-days: 30
 
