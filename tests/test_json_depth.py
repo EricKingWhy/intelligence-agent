@@ -20,7 +20,7 @@ from agent_harness.json_depth import MAX_JSON_DEPTH, json_container_depth
         (b'{"a":"\\"[[["}', 1),
         (b"[[[", 3),
         (b"}}}", 0),
-        ('{"a":{"b":"[x]"}}'.encode(), 2),
+        (b'{"a":{"b":"[x]"}}', 2),
     ],
 )
 def test_json_container_depth_counts_only_real_containers(raw: bytes, expected: int) -> None:
