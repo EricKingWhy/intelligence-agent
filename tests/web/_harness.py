@@ -14,11 +14,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+from collections.abc import AsyncIterator
 from typing import Any
 
 #: SSE 帧前缀（`test_progress_api` / `test_artifacts_api` /
 #: `test_session_list_workspace` 等仍自带的 `_DATA_PREFIX = "data:"` 同值）。
 DATA_PREFIX = "data:"
+
+#: SSE 行读的单次等待上限（秒）。产品 SSE 每 `SSE_PING_INTERVAL_SECONDS = 2`
+#: 秒下发一条 keepalive 注释帧（`src/agent_harness/web/app.py:1994`），
+#: 10s = 连续 5 个 ping 周期没有任何字节到达才判定读挂死。
+SSE_LINE_TIMEOUT_SECONDS = 10.0
 
 #: 起服务的总 deadline。取代 15 份裸 `for _ in range(100): sleep(0.05)`：那些
 #: 写法起不来时只 `assert server.started`，既无归因也不 reap 已经起来的任务。
@@ -179,6 +186,52 @@ def session_id_from_sse(resp) -> str:
     session_id = next((f["session_id"] for f in frames if f.get("session_id")), None)
     assert session_id, f"SSE 流里没有 session_id：{frames[:3]}"
     return str(session_id)
+
+
+async def iter_sse_lines(
+    response,
+    wait_point: str,
+    *,
+    timeout: float = SSE_LINE_TIMEOUT_SECONDS,
+) -> AsyncIterator[str]:
+    """逐行读 SSE 流；**单次 `anext` 在 deadline 内**，超时抛带等待点的 AssertionError。
+
+    形状借 #1514 `_recv_until(partial_ok=False)`（`tests/web/test_web_ws_relay.py:152`）：
+    deadline 必须包住**单次读**、超时**失败**而不是返回半截结果，并在错误里点名等待点。
+    这里每次 `anext(lines)` 各自 `async with asyncio.timeout(timeout)`——不是整条流的
+    总 deadline：合法长流（follow=1 / 慢模型）只要每行间隔小于 `timeout` 就照常继续，
+    只有连续 `timeout` 秒**没有任何字节**才判挂死（httpx2/httpx 的 `aiter_lines`
+    都不接受 timeout 参数，逐次等下一行即逐次等一次读）。
+
+    落点 `tests/web/_harness.py`：`aiter_lines` 读点在 `tests/web` 30 处 + 仓根
+    `tests/test_sse_disconnect.py`、`tests/recovery/test_approval_http_ack_kill.py`
+    2 处；两处外部文件都经 `tests.web._harness` 复用同一份（`pyproject.toml` 的
+    `pythonpath = ["."]` 保证可导入），不逐文件复制。不进 `tests/conftest.py`：
+    它不是 fixture/钩子，是测试侧显式调用的读辅助器（#1534 的 `_harness.py` 同属
+    测试接缝层）。
+
+    `response` 只要求有 `aiter_lines()`（httpx 与 httpx2 的流式 `Response` 均满足）。
+    """
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite number")
+    lines = response.aiter_lines()
+    read_count = 0
+    try:
+        while True:
+            try:
+                async with asyncio.timeout(timeout):
+                    line = await anext(lines)
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                raise AssertionError(
+                    f"SSE 读超时（{timeout:g}s 无新字节）：等待点「{wait_point}」"
+                    f"未到达（已读 {read_count} 行）"
+                ) from None
+            read_count += 1
+            yield line
+    finally:
+        await lines.aclose()
 
 
 def create_session(

@@ -53,7 +53,9 @@ async def _start_run_and_read_first_delta(port: int) -> str:
             json={"task": "慢任务"},
         ) as response:
             assert response.status_code == 200
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 首帧 session_id + 首个 text/delta",
+            ):
                 if '"session_id"' not in line:
                     continue
                 frame = json.loads(line.removeprefix("data:").strip())

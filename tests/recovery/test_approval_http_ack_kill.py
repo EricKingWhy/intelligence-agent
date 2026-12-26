@@ -17,6 +17,7 @@ from agent_harness.session import JsonlSessionStore
 from agent_harness.session.event import PERMISSION_RESOLVED, TOOL_APPROVAL_REQUESTED
 from agent_harness.storage import SqliteOperationLedger
 from agent_harness.web.app import create_app
+from tests.web import _harness as harness
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CHILD = Path(__file__).with_name("_approval_http_ack_kill_child.py")
@@ -67,7 +68,10 @@ async def test_http_200_approval_survives_barrier_kill_and_startup_recovery(
             },
         ) as response:
             assert response.status_code == 200
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response,
+                "POST /api/sessions 首个 tool/approval-requested（取 session_id/approval_id）",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = json.loads(line.removeprefix("data:").strip())

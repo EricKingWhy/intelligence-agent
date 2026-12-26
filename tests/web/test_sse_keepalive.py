@@ -92,7 +92,9 @@ async def test_keepalive_ping_precedes_first_data_frame(tmp_path, monkeypatch):
             started = time.monotonic()
             pings: list[tuple[float, str]] = []
             model_spoke_at: float | None = None
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 到首个 text/delta（期间收集 keepalive 注释帧）",
+            ):
                 if not line.strip():
                     continue
                 elapsed = time.monotonic() - started
@@ -137,7 +139,9 @@ async def test_keepalive_ping_is_not_an_event(tmp_path, monkeypatch):
         ) as response:
             assert response.status_code == 200
             pings: list[str] = []
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 到首个 text/delta（期间收集 keepalive 注释帧）",
+            ):
                 if line.startswith(":"):
                     pings.append(line)
                 elif "text/delta" in line:

@@ -121,7 +121,9 @@ async def test_approval_requested_payload_has_spec_fields(tmp_path, monkeypatch)
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             assert response.status_code == 200
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 首帧 tool/approval-requested",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse(line)
@@ -168,7 +170,9 @@ async def test_approve_with_decision_field(tmp_path, monkeypatch):
             "POST", f"http://127.0.0.1:{port}/api/sessions",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 首帧 tool/approval-requested",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse(line)
@@ -216,7 +220,9 @@ async def test_approve_session_decision_resolved_for_cacheable_request(tmp_path,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 首帧 tool/approval-requested",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse(line)
@@ -271,7 +277,9 @@ async def test_approve_rejects_disallowed_decision(tmp_path, monkeypatch):
             "POST", f"http://127.0.0.1:{port}/api/sessions",
             json={"task": "记个计划", "permission_mode": "read-only"},
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 首帧 tool/approval-requested",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse(line)
@@ -321,7 +329,9 @@ async def test_approve_invalid_decision_string_422(tmp_path, monkeypatch):
             "POST", f"http://127.0.0.1:{port}/api/sessions",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 首帧 tool/approval-requested",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse(line)
@@ -368,7 +378,9 @@ async def test_permission_resolved_event_in_jsonl(tmp_path, monkeypatch):
             "POST", f"http://127.0.0.1:{port}/api/sessions",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 首帧 tool/approval-requested",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse(line)
@@ -420,7 +432,9 @@ async def test_approval_queue_gc_after_run_completes(tmp_path, monkeypatch):
             "POST", f"http://127.0.0.1:{port}/api/sessions",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, "POST /api/sessions 首帧 tool/approval-requested",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse(line)

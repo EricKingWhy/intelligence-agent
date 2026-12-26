@@ -96,7 +96,9 @@ async def _collect(port: int, path: str, body: dict | None) -> list[dict]:
             context = client.stream("GET", f"http://127.0.0.1:{port}{path}")
         async with context as response:
             assert response.status_code == 200
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, f"{'POST' if body is not None else 'GET'} {path} 重放 SSE 到流结束",
+            ):
                 if line.startswith("data:"):
                     frames.append(_parse_frame(line))
     finally:
@@ -126,7 +128,9 @@ class _Follow:
                 self.status = response.status_code
                 if response.status_code != 200:
                     return
-                async for line in response.aiter_lines():
+                async for line in harness.iter_sse_lines(
+                    response, f"follow=1 SSE 持续帧（{self.path}，每行间隔 ≤ deadline）",
+                ):
                     if line.startswith("data:"):
                         self.frames.append(_parse_frame(line))
         finally:
@@ -187,7 +191,9 @@ async def _start_run_background(port: int, session_id: str) -> asyncio.Task:
                 json={"content": "hi", "mode": "queue"},
             ) as response:
                 assert response.status_code == 200
-                async for line in response.aiter_lines():
+                async for line in harness.iter_sse_lines(
+                    response, "POST /messages 到 run/completed 或 run/failed",
+                ):
                     if not line.startswith("data:"):
                         continue
                     if _parse_frame(line).get("type") in {"run/completed", "run/failed"}:

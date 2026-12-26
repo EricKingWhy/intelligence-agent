@@ -62,7 +62,10 @@ async def _collect_stream(port: int, method: str, path: str, body: dict | None,
             context = client.stream(method, f"http://127.0.0.1:{port}{path}")
         async with context as response:
             assert response.status_code == 200, f"期望 200，实际 {response.status_code}"
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response,
+                f"{method} {path} 到 stop_types={sorted(stop_types) if stop_types else None} 或流结束",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse_frame(line)  # 序列化失败/畸形帧在此抛错 → 红灯

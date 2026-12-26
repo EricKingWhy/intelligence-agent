@@ -98,7 +98,10 @@ async def _read_until(line_marker: str, port: int) -> None:
             json={"task": "慢任务", "auto_approve": True},
         ) as response:
             assert response.status_code == 200
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response,
+                f"POST /api/sessions SSE 流出现标记 {line_marker!r}（随后立刻断连）",
+            ):
                 if line_marker in line:
                     break
     finally:

@@ -58,7 +58,9 @@ async def _collect(port: int, path: str, body: dict | None,
             context = client.stream("GET", f"http://127.0.0.1:{port}{path}")
         async with context as response:
             assert response.status_code == 200
-            async for line in response.aiter_lines():
+            async for line in harness.iter_sse_lines(
+                response, f"{'POST' if body is not None else 'GET'} {path} SSE 到 stop_types / max_frames 或流结束",
+            ):
                 if not line.startswith("data:"):
                     continue
                 frame = _parse_frame(line)
@@ -95,7 +97,9 @@ class _Follow:
                 self.status = response.status_code
                 if response.status_code != 200:
                     return
-                async for line in response.aiter_lines():
+                async for line in harness.iter_sse_lines(
+                    response, f"follow=1 SSE 持续帧（{self.path}，每行间隔 ≤ deadline）",
+                ):
                     if line.startswith("data:"):
                         self.frames.append(_parse_frame(line))
         finally:

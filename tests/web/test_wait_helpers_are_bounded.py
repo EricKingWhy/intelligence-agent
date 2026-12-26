@@ -21,7 +21,10 @@
   `test_permanent_portal_stall_is_confined_to_a_supervised_child[receive…]` 必须红。
   **本文件不杀这条变异**：本文件的替身 portal 永远能跑，内层 `wait_for` 自己就能
   有界收场，所以本文件仍 6 passed（要杀它需要 `call` 自己卡死的替身 portal）；
-- `_recv_until`：把 `partial_ok` 默认改回 True，本文件必须红。
+- `_recv_until`：把 `partial_ok` 默认改回 True，本文件必须红；
+- `iter_sse_lines`：去掉单次 `anext` 外层的 `async with asyncio.timeout(timeout)`
+  （#1746），本文件的静默 SSE 反控用例必须挂死并被外层 pytest test_timeout
+  杀掉（不是 0.3s 内 AssertionError）；恢复 deadline 后转绿。
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ import time
 
 import pytest
 
+from tests.web import _harness as harness
 from tests.web.test_board_broadcaster import _drain_blocking, _read_until_pong
 from tests.web.test_web_ws_relay import _recv_until
 
@@ -168,3 +172,88 @@ async def test_recv_until_bounds_a_single_receive_not_just_the_loop() -> None:
         "单次 receive 必须自带 deadline（不能只靠外层 wait_for 取消）"
     )
     assert seen_timeouts[0] <= 0.3 + 1e-6, seen_timeouts
+
+
+class _SilentSseResponse:
+    """SSE 响应替身：连接建立后**永不发帧**（`aiter_lines` 卡在首次读）。"""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def aiter_lines(self):
+        try:
+            await asyncio.sleep(3600)
+            yield ""  # pragma: no cover - 永不抵达
+        finally:
+            self.closed = True
+
+
+class _ScriptedSseResponse:
+    """按剧本逐行吐 SSE 的响应替身；行间可延迟（仿真 keepalive / 长流）。"""
+
+    def __init__(self, lines: list[str], gap: float = 0.0) -> None:
+        self._lines = list(lines)
+        self._gap = gap
+        self.closed = False
+
+    async def aiter_lines(self):
+        try:
+            for line in self._lines:
+                if self._gap:
+                    await asyncio.sleep(self._gap)
+                yield line
+        finally:
+            self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_iter_sse_lines_fails_within_deadline_when_no_frame_ever_arrives() -> None:
+    """反控（#1746）：永不发帧的 SSE ⇒ deadline 内 AssertionError，点名等待点。"""
+    response = _SilentSseResponse()
+    started = time.monotonic()
+    with pytest.raises(AssertionError) as excinfo:
+        async for _line in harness.iter_sse_lines(
+            response, "POST /api/sessions 首帧 session_id", timeout=0.3
+        ):
+            pass  # pragma: no cover - 不会收到行
+    elapsed = time.monotonic() - started
+
+    message = str(excinfo.value)
+    assert elapsed < 5.0, f"iter_sse_lines 无界：{elapsed:.1f}s 才失败（应 ~0.3s）"
+    assert "POST /api/sessions 首帧 session_id" in message, f"未点名等待点：{message}"
+    assert "已读 0 行" in message, message
+    assert response.closed, "失败后应关闭底层行迭代器"
+
+
+@pytest.mark.asyncio
+async def test_iter_sse_lines_yields_all_lines_and_closes_on_eof() -> None:
+    """正常路径不受影响：逐行原样吐出，EOF 后关闭底层迭代器。"""
+    response = _ScriptedSseResponse(["data: a", "", ": ping", "data: b"])
+    lines = [line async for line in harness.iter_sse_lines(response, "到流结束")]
+    assert lines == ["data: a", "", ": ping", "data: b"]
+    assert response.closed
+
+
+@pytest.mark.asyncio
+async def test_iter_sse_lines_deadline_is_per_read_not_total_stream() -> None:
+    """deadline 包住单次读而非整条流：行间隔 < timeout 的长流可超过 timeout 总时长。"""
+    response = _ScriptedSseResponse(["data: 1", "data: 2", "data: 3", "data: 4"], gap=0.12)
+    started = time.monotonic()
+    lines = [
+        line
+        async for line in harness.iter_sse_lines(response, "长流每行间隔", timeout=0.3)
+    ]
+    elapsed = time.monotonic() - started
+    assert lines == ["data: 1", "data: 2", "data: 3", "data: 4"]
+    assert elapsed > 0.3, f"夹具没让总时长超过单次 deadline（{elapsed:.2f}s）"
+
+
+@pytest.mark.asyncio
+async def test_iter_sse_lines_rejects_non_positive_or_infinite_timeout() -> None:
+    """调用方显式给非法 deadline 时立刻报 ValueError，不退化成无界读。"""
+    for bad in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            async for _line in harness.iter_sse_lines(
+                _ScriptedSseResponse([]), "非法 deadline", timeout=bad
+            ):
+                pass  # pragma: no cover

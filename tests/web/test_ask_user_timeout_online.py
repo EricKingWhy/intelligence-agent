@@ -119,7 +119,9 @@ async def _start_run(port: int, task: str) -> str:
         "POST", f"http://127.0.0.1:{port}/api/sessions", json={"task": task},
     ) as response:
         assert response.status_code == 200
-        async for line in response.aiter_lines():
+        async for line in harness.iter_sse_lines(
+            response, "POST /api/sessions 首帧 session_id",
+        ):
             if not line.startswith("data:"):
                 continue
             sid = json.loads(line.removeprefix("data:").strip()).get("session_id")
