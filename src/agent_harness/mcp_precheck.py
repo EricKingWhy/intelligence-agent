@@ -45,6 +45,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ValidationError
 
+from agent_harness.json_depth import MAX_JSON_DEPTH, json_container_depth
 from agent_harness.mcp.config import (
     ConfigError,
     MCPServerConfig,
@@ -327,8 +328,10 @@ def _parse_description(text: str, relative: str, errors: list[dict[str, str]]) -
     两件事必须同一次解析完成：`object_pairs_hook` 每个容器比裸 `json.loads` 多压一层
     Python 帧，所以"先裸解析一遍、再带 hook 解析一遍"会开出两个不同的递归上限
     （实测对象形状 9998 vs 9996）——中间那条缝里的描述能过第一遍、却把第二遍掀翻，
-    于是"绝不崩"要靠在**两处**兜 RecursionError 才能维持。单遍解析把那条缝直接消掉：
-    深度边界的权威只剩解析器自己，守卫也只剩一处。
+    于是"绝不崩"要靠在**两处**兜 RecursionError 才能维持。单遍解析把那条缝直接消掉。
+    深度边界由 #1745 的解析前版本无关配额 `json_container_depth(text) > MAX_JSON_DEPTH`
+    判定（`MCP_DESCRIPTION_TOO_DEEP`，3.13/3.14 同口径）；下面 `except RecursionError`
+    仅作解析器兜底（最后防线）。
     """
     duplicates: list[str] = []
 
@@ -340,15 +343,19 @@ def _parse_description(text: str, relative: str, errors: list[dict[str, str]]) -
             seen.add(key)
         return dict(pairs)
 
+    if json_container_depth(text) > MAX_JSON_DEPTH:
+        # #1745：版本无关的产品深度配额先于解析（3.13 与 3.14 的解析器递归上限差一个
+        # 数量级，同一份描述会落到不同错误码）；解析器 RecursionError 兜底仍保留在下面。
+        add_inspection_error(errors, "MCP_DESCRIPTION_TOO_DEEP", relative, _TOO_DEEP_MESSAGE)
+        return None
     try:
         # `dict(pairs)` 与裸 `json.loads` 同语义（重复键取后者），所以单遍不改变解析结果。
         parsed = json.loads(text, object_pairs_hook=_hook)
     except RecursionError:
-        # 预检契约是"绝不崩"：嵌套超过解析器递归上限的描述只能落成**明确失败**，
-        # 不能把 RecursionError 掀给 CLI / 安装闸门（`skills/inspection.py` 对 frontmatter
-        # 同款兜底）。这个上限取决于进程递归限制与栈余量、不是常量——所以这里不设
-        # 自己的深度数字，只信解析器抛出来的那一下（无独立产品配额，与 web 层不同：
-        # 那边的 `BODY_MAX_DEPTH` 是用户可见契约，必须比解析器更早、且与它无关）。
+        # 预检契约是"绝不崩"：解析器自身递归上限低于产品配额（如未来版本或栈余量很小时）
+        # 仍只能落成**明确失败**，不能把 RecursionError 掀给 CLI / 安装闸门
+        # （`skills/inspection.py` 对 frontmatter 同款兜底）。常规路径由上面的
+        # `MAX_JSON_DEPTH=100` 版本无关配额先拦；这里只是解析器兜底的最后防线。
         add_inspection_error(errors, "MCP_DESCRIPTION_TOO_DEEP", relative, _TOO_DEEP_MESSAGE)
         return None
     except (json.JSONDecodeError, ValueError) as error:

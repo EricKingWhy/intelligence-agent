@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from agent_harness import package_source
+from agent_harness.json_depth import MAX_JSON_DEPTH, json_container_depth
 from agent_harness.mcp_precheck import attach_mcp_section
 from agent_harness.plugin_inspection import (
     DSH_SLIDER_PACKAGE_NAME,
@@ -1152,13 +1153,25 @@ class SkillPackageManager:
         ):
             raise SkillManifestError("global package storage directory is unsafe")
         try:
-            payload = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            manifest_text = self.manifest_path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {"version": MANIFEST_VERSION, "packages": {}, ENABLE_RESULTS_FIELD: {}}
         except (OSError, ValueError, RecursionError) as error:
-            # RecursionError（深嵌套清单）既非 OSError 也非 ValueError，不并入会让它逸出本模块的
-            # 错误契约。同 `skills/inspection.py` 的 `DEPENDENCY_FILE_TOO_DEEP` 口径：读得出、判不了
-            # 就落成明确失败。
+            # 文本读取阶段的异常（OSError / 编码 ValueError 等；RecursionError 保留为读取器
+            # 意外递归的兜底）不逸出本模块错误契约；同 `skills/inspection.py` 的
+            # `DEPENDENCY_FILE_TOO_DEEP` 口径：读得出、判不了就落成明确失败。
+            raise SkillManifestError(f"cannot read install manifest: {type(error).__name__}") from error
+        if json_container_depth(manifest_text) > MAX_JSON_DEPTH:
+            # #1745：版本无关的深度配额。3.13 的 json.loads 在 ~10k 层抛 RecursionError，
+            # 3.14 移除 C 递归上限后 65k 层内解析成功、落到 shape 校验而给出不同错误；
+            # 超深清单统一报稳定文案，不依赖解释器版本。
+            raise SkillManifestError("cannot read install manifest: nesting too deep")
+        try:
+            payload = json.loads(manifest_text)
+        except (ValueError, RecursionError) as error:
+            # RecursionError（解析器递归上限）仅作最后兜底：常规超深清单已由上面
+            # `MAX_JSON_DEPTH` 版本无关配额拦成 `nesting too deep`；解析器异常
+            # 仍要落成明确 SkillManifestError，不外泄。
             raise SkillManifestError(f"cannot read install manifest: {type(error).__name__}") from error
         if (
             not isinstance(payload, dict)

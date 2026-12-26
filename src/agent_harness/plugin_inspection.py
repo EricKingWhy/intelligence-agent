@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from agent_harness.json_depth import MAX_JSON_DEPTH, json_container_depth
 from agent_harness.skills.inspection import read_bounded_package_text
 
 _PACKAGE_NAME = "dsh-codex-effort-slider"
@@ -69,6 +70,10 @@ def inspect_dsh_effort_slider(
         outside_code="PACKAGE_FILE_OUTSIDE_SOURCE",
     )
     if package_text is None:
+        return None
+    if json_container_depth(package_text) > MAX_JSON_DEPTH:
+        # #1745：超深 package.json 在任何解释器版本上都按"读不出即可能非本包"处理，
+        # 不落到下一档 names/依赖判断（3.14 下 json.loads 会成功）。
         return None
     try:
         manifest = json.loads(package_text)
