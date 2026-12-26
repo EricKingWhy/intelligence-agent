@@ -88,7 +88,7 @@ async def _launch(client, url: str, payload: dict) -> tuple[str | None, dict | N
     async with client.stream("POST", url, json=payload) as response:
         assert response.status_code == 200, f"POST {url} → {response.status_code}"
         async for line in harness.iter_sse_lines(
-            response, f"POST {url} 首帧 tool/approval-requested（取 session_id/帧）",
+            response, f"POST {url} 首个 tool/approval-requested（取 session_id/帧）",
         ):
             if not line.startswith("data:"):
                 continue

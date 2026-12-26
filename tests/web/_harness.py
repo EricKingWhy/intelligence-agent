@@ -204,9 +204,10 @@ async def iter_sse_lines(
     只有连续 `timeout` 秒**没有任何字节**才判挂死（httpx2/httpx 的 `aiter_lines`
     都不接受 timeout 参数，逐次等下一行即逐次等一次读）。
 
-    落点 `tests/web/_harness.py`：`aiter_lines` 读点在 `tests/web` 30 处 + 仓根
-    `tests/test_sse_disconnect.py`、`tests/recovery/test_approval_http_ack_kill.py`
-    2 处；两处外部文件都经 `tests.web._harness` 复用同一份（`pyproject.toml` 的
+    落点 `tests/web/_harness.py`：本 helper 收容基线（迁移前）32 个读点
+    （`tests/web` 30 处 + 仓根 `tests/test_sse_disconnect.py`、
+    `tests/recovery/test_approval_http_ack_kill.py` 2 处）；两处外部文件都经
+    `tests.web._harness` 复用同一份（`pyproject.toml` 的
     `pythonpath = ["."]` 保证可导入），不逐文件复制。不进 `tests/conftest.py`：
     它不是 fixture/钩子，是测试侧显式调用的读辅助器（#1534 的 `_harness.py` 同属
     测试接缝层）。
