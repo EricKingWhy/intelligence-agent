@@ -89,7 +89,7 @@ LANE_TIMEOUT = 300.0
 #: 原因：把「超预算」等于「失败」会把环境负载导致的慢误判成代码问题，与本项目「不做假绿灯」同理。
 GATE0_BUDGET = 60.0
 
-#: `guards` 车道的用例清单。五条机械守卫，各自守一个**跨面**的不变量。**本清单是唯一真值**；
+#: `guards` 车道的用例清单。六类机械守卫，各自守一个**跨面**的不变量。**本清单是唯一真值**；
 #: 逐条的判据 / 证据 / 实测读数见 `docs/agents/verification.md` §2 ⑦（此处只写「守什么」，
 #: 不复述机制 —— `AGENTS.md` §16.1）：
 #:   ① 生成物同步：`src/.../event.py`（词汇唯一真值）↔ `web/src/generated/event-types.ts`
@@ -104,6 +104,9 @@ GATE0_BUDGET = 60.0
 #:      整体归零（fail-open）。
 #:   ⑤ PR e2e 选测（#1500）：常驻 14 支不因相关性算法消失（`ALWAYS` 行）、`web/src/**` 的
 #:      未映射产品文件 fail-closed、workflow 不写死 spec 且保留 `paths-ignore: ['docs/**']`。
+#:   ⑥ CI 3.14 验证（#1745）：`gate0.yml` 的 job 仍只有 `gate0`、`name: gate0`、无 `strategy.matrix`
+#:      （分支保护必需检查名不被矩阵后缀打散）；`gate1.yml` 有独立 `backend-py314`（Python 3.14）
+#:      全量 pytest job，且既有 `backend` 仍钉 3.13 + 原有覆盖率命令。
 #: 车道描述里的「（N 文件）」由 `tests/test_exec_bit_matches_shebang.py` 与
 #: `docs/agents/verification.md` §2 ⑦ 两侧对账（改一处忘另一处会红）。
 GUARD_TESTS = (
@@ -116,6 +119,8 @@ GUARD_TESTS = (
     # #1500：PR e2e 选测的守卫（常驻集不消失 / 未映射产品面 fail-closed / workflow 不写死 spec）。
     # 与 `tests/test_verification_map.py` 同类（映射类不变量），故同在必需门禁里跑。
     "tests/tooling/test_e2e_scope.py",
+    # #1745：CI 3.14 验证守卫（gate0 必需名/单 job 不变 + gate1 独立 3.14 job + 3.13 作业不被动）。
+    "tests/tooling/test_ci_python314_validation.py",
 )
 
 #: 代码面 ↔ 必跑车道的机械映射（issue #292）。`--affected` 读它；`tests/test_verification_map.py` 守它。
@@ -446,13 +451,14 @@ def build_lanes(since: str) -> list[Lane]:
                  if not have_stylelint else "找不到 node"),
     ))
 
-    # ⑤ 机械守卫（生成物同步 / 验证映射 / 索引可执行位 / 收据锚点）：四类都是**跨面**不变量，各自在别处
-    #    没有第二条能抓（跨 `src`↔`web` 的漂移、map 的腐烂、Unix-only 的 `EXE001`、常量与锚点不同步传播）⇒
-    #    **与改动面无关**、恒定跑。清单与理由见 `GUARD_TESTS`。
+    # ⑤ 机械守卫（生成物同步 / 验证映射 / 索引可执行位 / 收据锚点 / e2e 选测 / CI 3.14 验证）：
+    #    六类都是**跨面**不变量，各自在别处没有第二条能抓（跨 `src`↔`web` 的漂移、map 的腐烂、
+    #    Unix-only 的 `EXE001`、常量与锚点不同步传播、workflow 漂移）⇒ **与改动面无关**、恒定跑。
+    #    清单与理由见 `GUARD_TESTS`。
     py = venv_python()
     guard_env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH="")
     lanes.append(Lane(
-        "guards", "pytest 机械守卫：生成物同步 + 验证映射 + 索引可执行位 + 收据锚点 + e2e 选测（6 文件）",
+        "guards", "pytest 机械守卫：生成物同步 + 验证映射 + 索引可执行位 + 收据锚点 + e2e 选测 + CI 3.14（7 文件）",
         [py, "-m", "pytest", *GUARD_TESTS, "-q", "-p", "no:randomly", "-p", "no:cacheprovider"]
         if py else None,
         REPO_ROOT, env=guard_env,

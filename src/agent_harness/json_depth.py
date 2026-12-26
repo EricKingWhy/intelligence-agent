@@ -19,8 +19,11 @@ HTTP/WS 入站请求。`skills.inspection` / `mcp_precheck` / `plugin_inspection
 
 from __future__ import annotations
 
-#: 包内 JSON 清单/描述的产品嵌套深度上限（与 `web.wire_safety.BODY_MAX_DEPTH` 同为 100）。
-#: 正常 package.json / mcp.json / install manifest 深度是个位数，100 层只拦恶意构造。
+#: 包内 JSON 清单/描述的产品嵌套深度上限。**独立于** `web.wire_safety.BODY_MAX_DEPTH`：
+#: 前者是包内 JSON 清单/描述的解析前配额，后者是 HTTP/WS 入站请求体契约（各自演进、
+#: 不要求相等；两处都取 100 只因同一默认依据——protobuf 默认深度 / 2026-10-03 拍板，#1745
+#: 每题单独定值，改一处不改另一处）。正常 package.json / mcp.json / install manifest
+#: 深度是个位数，100 层只拦恶意构造。
 MAX_JSON_DEPTH = 100
 
 _OPEN_BYTES = frozenset(b"{[")

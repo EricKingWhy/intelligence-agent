@@ -303,8 +303,8 @@ def test_inspection_reports_deeply_nested_package_json_without_crashing(
 ) -> None:
     """预检契约是「读得出、判不了就明确失败」，不是把 RecursionError 掀给调用方。
 
-    深度边界的唯一权威是解析器自己，故守卫落在**解析点**（#875 同款做法），
-    不另写一份会漂的深度扫描器。
+    #1745：解析前版本无关配额 `json_container_depth(content) > MAX_JSON_DEPTH`（100）
+    先判 `DEPENDENCY_FILE_TOO_DEEP`；解析器 `RecursionError` 兜底仅作最后防线。
     """
     source = tmp_path / "deep-package-json"
     _write(

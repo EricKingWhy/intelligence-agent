@@ -17,9 +17,11 @@
 #   24 小时内必然暴露，而不是无从知道。
 #
 # 环境与 gate0 对齐：python 3.13 / node 22 / pnpm 10.32.1 / uv 0.10.9（本地实测版本）。
-# 另设独立 job `backend-py314`（#1745）：同一锁文件、同一命令，Python 3.14 再跑一遍全量
-# 后端测试，守住 `pyproject.toml` 的 `requires-python = ">=3.11"` 在 3.14 上不被悄悄打破；
-# 3.11/3.12 仍未在 CI 验证（原因见 PR / #1745）。独立 job 不改 `gate0` 必需检查名与触发面。
+# 另设独立 job `backend-py314`（#1745）：同一锁文件、同一 `uv sync --locked --all-extras`，
+# 只换解释器为 3.14 跑全量 pytest（不重复覆盖率基线），守住 `pyproject.toml` 的
+# `requires-python = ">=3.11"` 在 3.14 上不被悄悄打破；
+# 3.11/3.12 仍未在 CI 验证：CI 只预置/钉住 3.13 与新增 3.14（锁依赖按两版验证，补 3.11/3.12
+# 超本票范围；如实声明、不收紧上界）。独立 job 不改 `gate0` 必需检查名与触发面。
 #   uv/pnpm 均 --locked / --frozen-lockfile：锁文件过期时报错，不静默改依赖。
 # 产物：junit + coverage XML 上传为 artifact，30 天自动删除（public 仓库存储免费）。
 
@@ -49,7 +51,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: 检出
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.4.0（Dependabot 维护 SHA pin）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # 全量历史：全量 pytest 含审查覆盖闸门用例，按 ledger 区间走 git 历史，浅克隆必 FAIL（gate0 检出同理）
         with:
           fetch-depth: 0

@@ -48,5 +48,16 @@ def test_gate1_has_independent_python314_full_pytest_job() -> None:
     runs = "\n".join(step.get("run", "") for step in steps)
     assert "uv sync --locked --all-extras --python 3.14" in runs, runs
     assert "pytest tests" in runs, runs
-    # 3.13 的既有后端作业不能被动到。
-    assert "backend" in jobs
+    # 3.13 的既有后端作业不能被动到：仍钉 3.13 + 原有依赖同步与覆盖率命令。
+    assert "backend" in jobs, list(jobs)
+    backend_steps = jobs["backend"]["steps"]
+    backend_pythons = [
+        step["with"]["python-version"]
+        for step in backend_steps
+        if step.get("uses", "").startswith("actions/setup-python@")
+    ]
+    assert backend_pythons == ["3.13"], backend_pythons
+    backend_runs = "\n".join(step.get("run", "") for step in backend_steps)
+    assert "uv sync --locked --all-extras" in backend_runs, backend_runs
+    assert "pytest tests" in backend_runs, backend_runs
+    assert "--cov=src/agent_harness" in backend_runs, backend_runs

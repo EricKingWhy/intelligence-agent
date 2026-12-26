@@ -193,6 +193,8 @@ BODY_TOO_DEEP_DETAIL = "request body nesting too deep"
 
 #: 请求体 JSON 容器嵌套深度上限（用户 2026-10-03 拍板 100，对齐 protobuf 默认值）。
 #: 深度定义：最深路径上的容器（object + array）层数，**最外层 body 容器记 1**。
+#: 独立于 `agent_harness.json_depth.MAX_JSON_DEPTH`（包内 JSON 清单/描述配额）：语义分属
+#: 入站 HTTP 契约与包内文件解析，各自演进、不要求相等（当前同为 100 只是同一默认依据）。
 BODY_MAX_DEPTH = 100
 
 #: 请求体**字节**上限（#562 残余；用户 2026-10-03 拍板 1 MiB）。取值依据是成熟产品的

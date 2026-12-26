@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from agent_harness.json_depth import MAX_JSON_DEPTH, json_container_depth
@@ -31,3 +33,41 @@ def test_json_container_depth_accepts_str_and_is_never_recursive() -> None:
     deep = '{"a":' + "[" * 20_000 + "0" + "]" * 20_000 + "}"
     assert json_container_depth(deep) == 20_001
     assert json_container_depth(deep) > MAX_JSON_DEPTH
+
+
+def _nested_package_json(depth: int) -> str:
+    """精确构造容器深度 == ``depth`` 的 package.json（外层对象 1 + dependencies 1 + 链）。"""
+    assert depth >= 2
+    return '{"dependencies":{"a":' + '{"b":' * (depth - 2) + "1" + "}" * (depth - 2) + "}}"
+
+
+def test_json_container_depth_boundary_at_max_json_depth() -> None:
+    """边界：深度恰 100 不超限、101 超限（四个解析点都用 ``> MAX_JSON_DEPTH``）。"""
+    at_limit = _nested_package_json(MAX_JSON_DEPTH)
+    over_limit = _nested_package_json(MAX_JSON_DEPTH + 1)
+    assert MAX_JSON_DEPTH == 100
+    assert json_container_depth(at_limit) == MAX_JSON_DEPTH
+    assert json_container_depth(over_limit) == MAX_JSON_DEPTH + 1
+    assert not json_container_depth(at_limit) > MAX_JSON_DEPTH
+    assert json_container_depth(over_limit) > MAX_JSON_DEPTH
+
+
+def test_skill_package_json_depth_boundary_100_passes_101_rejected(tmp_path: Path) -> None:
+    """解析点集成边界（`skills/inspection.py`）：100 层照常读完、101 层落 DEPENDENCY_FILE_TOO_DEEP。"""
+    from agent_harness.skills.inspection import inspect_skill_package
+
+    reports = {}
+    for depth in (MAX_JSON_DEPTH, MAX_JSON_DEPTH + 1):
+        source = tmp_path / f"depth-{depth}"
+        source.mkdir()
+        (source / "SKILL.md").write_text(
+            "---\nname: depth-skill\ndescription: Depth boundary.\n---\n", encoding="utf-8"
+        )
+        (source / "package.json").write_text(_nested_package_json(depth), encoding="utf-8")
+        reports[depth] = inspect_skill_package(source, scope="project")
+
+    at_limit_codes = {error["code"] for error in reports[MAX_JSON_DEPTH]["errors"]}
+    over_limit_codes = {error["code"] for error in reports[MAX_JSON_DEPTH + 1]["errors"]}
+    assert "DEPENDENCY_FILE_TOO_DEEP" not in at_limit_codes, at_limit_codes
+    assert "DEPENDENCY_FILE_TOO_DEEP" in over_limit_codes, over_limit_codes
+    assert reports[MAX_JSON_DEPTH + 1]["status"] == "unsupported"
