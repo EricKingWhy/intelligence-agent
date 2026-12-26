@@ -634,7 +634,7 @@ Windows 手工复跑（PowerShell，仓库根；`.venv\Scripts\python.exe`）：
 `$env:PYTHONUTF8=1; .venv\Scripts\python.exe -m pytest tests\test_per_test_timeout.py tests\test_pytest_deadline.py tests\test_per_test_timeout_subprocess.py -q -p no:randomly --basetemp=$env:TEMP\pptt`
 期望 `13 + 1 + 10 = 24 passed`。其中「同组后代」「忽略 SIGTERM 的后代」「拒绝登记」
 三条用例带 `sys.platform == "win32"` 早退（Windows 无 POSIX 进程组语义）；Windows
-侧的终止主路径是 `taskkill /T /F`，GH `windows-latest` runner 已实测通过（见下），真机仍未取证。
+侧的终止路径含 `taskkill /T /F`；GH `windows-latest` runner 上三文件 24 passed（该 `taskkill /T /F` 分支已执行；3 条 POSIX 进程组用例按设计早退），真机仍未取证。
 **读数状态：GH `windows-latest` runner 实测（2026-12-27 00:12 CST / 2026-12-26T16:12Z UTC，同上 run [`51973432600`](https://github.com/EricKingWhy/intelligence-agent/actions/runs/51973432600)，head `9e7e28521`，artifact `a2-stdout.txt`/`a2-stderr.txt`/`a2-rc.txt`）**——`24 passed in 36.25s`，rc=0，stderr 空；环境同上一块（Windows Server 2025 Datacenter build 26100 / Python 3.13.17 / pytest 9.1.1；`00-env.txt`），读数落盘 `~/workspace/ticket-1747/windows-evidence/run-51973432600/`；**Windows 真机仍未取证**。
 
 **默认值**：`pyproject.toml` `[tool.pytest.ini_options]` 里 `test_timeout = "300"`。

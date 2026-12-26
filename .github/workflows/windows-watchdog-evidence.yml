@@ -3,8 +3,16 @@
 # 为什么存在
 #
 # #1747 原票面首条件「腾讯云 Windows 真机」已不存在（2026-11-16 到期、用户决定不续；
-# 2026-12-26 实测旧 IP 主机密钥已变，禁止再连）。2026-12-26 21:23 王浩宇选裁决 C：
-# 改由 GitHub Actions `windows-latest` runner 一次性 `workflow_dispatch` 手工触发取证，
+# 2026-12-26 实测旧 IP 主机密钥已变，禁止再连）。
+#
+# 实际裁决链（与 run 51973432600 的 event/head 一致，不把 dispatch 写成取证触发）：
+#   2026-12-26 21:23 王浩宇选裁决 C：由 GitHub Actions `windows-latest` runner 一次性
+#     `workflow_dispatch` 手工触发取证 →
+#   dispatch 实测 HTTP 404，workflow 文件不在默认分支、GitHub 平台规则拒绝（`logs/dispatch-1.log`）→
+#   2026-12-27 00:05 王浩宇选裁决 B′：本票分支临时加 `push` 触发（提交 `9e7e28521`）
+#     跑出 run 51973432600（event=push、head `9e7e28521`），读数落盘后由 `8e8547fb1` 摘除 →
+#   入库文件仅 `on: workflow_dispatch`（触发面与 `2ff4263f4` 原版一致，仅本头注释补记裁决链），
+#     供后续在任何含该文件的 ref/分支上手动复跑；不保留常驻触发。
 # 读数如实标注为 GH runner（不是腾讯云真机），用来闭合 `docs/agents/verification.md`
 # §7 的两块「无 Windows 落盘读数」（两文件 14 passed + 三文件 24 passed，含 #1702 的
 # Windows `taskkill /T /F` 主路径），并单独取一条受控超时归因探针的 stderr 原文。
