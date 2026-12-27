@@ -98,14 +98,16 @@ def _record_store_writes(
 async def _until(predicate, *, timeout: float = 5.0) -> None:
     """有界等待谓词为真（让出事件循环轮询；超时由调用方断言夹具前提）。
 
-    #1753：固定次数的 ``sleep(0)``（原 10_000 轮 ≈34ms）在满载下可能短于
-    工作线程启动 + 拿锁耗时，前提等待会误超时；改按墙钟 deadline 等。
+    #1753：固定次数（原 10_000 轮 ≈34ms）在满载下可能短于工作线程启动 +
+    拿锁耗时，前提等待会误超时；改按墙钟 deadline 等。仍用 ``sleep(0)`` 让出
+    而不睡定时器：调用方要求谓词一变真立刻往下走（如 wait_gate_settled 用例
+    要趁闸门仍在途发起 settle；睡 1ms 会放过闸门清空，该用例确定性红）。
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
             return
-        await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
