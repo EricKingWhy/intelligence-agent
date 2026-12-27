@@ -394,41 +394,51 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
 - **F1 名称 / 签名 / 触发命令 / 树**
   - 名称：`tests/session/test_ordered_delivery.py::test_cancelled_waiter_does_not_stall_successors`（`:222`）；
     `tests/web/test_send_message_attachments.py::test_ws_send_message_accepts_attachments`（`:98`）。
-  - 签名：`AssertionError: 取消的等待者不该补发通知：delivered=[1]`；
+  - 签名：`AssertionError: 取消的等待者不该补发通知：delivered=[1]`（CI 满载变体 `delivered=[1, 2]`）；
     `AssertionError: 没有找到带附件引用的 user/message 事件`。
-  - 触发命令：沙箱 `pytest -n 4 -q -p no:randomly tests`（全量并发）；
+  - 触发命令：沙箱 `pytest -n 4 -q -p no:randomly tests`（全量并发）；CI `pytest tests`（coverage-ratchet/gate1 全量）；
     本机串行/单节点复核 `pytest tests/session/test_ordered_delivery.py::test_cancelled_waiter_does_not_stall_successors -q -p no:cacheprovider -p no:randomly`。
-  - 树：观测于 #1741 历史全量（multiturn #1741 票面评论 RUN1/RUN2 同签名读数）与基线
-    `98c11dc9acdf`（tree `5b2975417514`）；修复分支 HEAD 见 `~/workspace/ticket-1753/executor-report.md`、
-    补齐 #1753 台账行。
-  - 读数：本树（沙箱 3.13）自然跑未复现（串行两节点 30/30：`logs/serial-30.log`；natural 单节点 60/60：
-    `logs/ordered-natural-fix1.log`）；定性依赖 #1741 历史同签名 + 确定性探针
-    `logs/probe-ordered-race.log`（0.1s 调度延迟）、`logs/probe-attachments-race.log`（0.2s 落盘延迟）。
-    **CI 自然复现（2026-12-27）**：PR #1758 coverage-ratchet run 52115993168（HEAD `8fcc95994`）满载下
-    `tests/session/test_ordered_delivery.py::test_cancelled_waiter_does_not_stall_successors` 红：
-    `:247 AssertionError: 取消的等待者不该补发通知：delivered=[1, 2]`——同一断言，变体是取消落在写
-    完成投递之后（取消写者已按正常完成合法通知）。修复后串行 30/30
-    （`logs/serial-30-after-fix-committed.log`、`logs/serial-30-after-fix-committed-fix2.log`）、focused 21 passed。
+  - 树：历史观测树——issue #1753 body：tip `1c9c63e4c`（tree `851018bb6cf8`）RUN1/RUN2 与 base `660509671e`（tree `840442941297`）；issue #1753 comment：tip `dac85fe3a`（tree `545cf3e511d2`）。CI 观测树 `8fcc95994`（tree `0a88470af5b7`）。
+    本票基线 `98c11dc9acdf`（tree `5b2975417514`）；修复提交 `73fb65fbe`、`8bd1863ec`、`f3791d17e`、`7f5cbca95`（tree `b125b3903c8e`）。
+  - 读数（环境/树标注）：
+    - 本机（3.14.10，`~/workspace/wt-1753`）自然跑未复现：基线 `98c11dc9acdf` 两节点串行 30/30（`logs/serial-30.log`）、
+      ordered 单节点 natural 60/60（`logs/ordered-natural-60.log`）；fix1 后 natural 60/60 为**脏树** `HEAD d73f9cb5e / DIRTY=2`
+      （未提交 fix1 工作树，`logs/ordered-natural-fix1.log`）。
+    - 沙箱（3.13.16）全量：base `98c11dc9a` 1 轮 `2 failed`（AC11 + attachments 旧姿势）；
+      tip `4b4846223` 2 轮各 `1 failed`（仅 AC11 既有环境红）（`logs/full-1753/`）。
+    - **CI 满载自然复现（2026-12-27）**：PR #1758 coverage-ratchet run 52115993168（HEAD `8fcc95994`）
+      `1 failed, 10076 passed, 79 skipped, 43 deselected`，`:247 AssertionError: 取消的等待者不该补发通知：delivered=[1, 2]`
+      （同断言；变体是取消落在写完成投递之后，取消写者已按正常完成合法通知）。
+    - 修复后：串行 30/30（`logs/serial-30-after-fix-committed.log`、`-fix1.log`、`-fix2.log`）；
+      CI 终态 HEAD `248cf35c5` run 52122388375 全量 `10077 passed, 79 skipped, 43 deselected`；focused 21 passed（`logs/focused-1753-fix2.log`）。
+    - 确定性探针（运行时 monkeypatch，不改仓库）：`logs/probe-ordered-race.log`（0.1s 调度延迟）、
+      `logs/probe-attachments-race.log`（0.2s 落盘延迟）。
 - **根因（机械）**：两节点均为**测试等待姿势缺陷**，非产品竞态。
-  - ordered：`_record_store_writes` 在 `append_event` 外层、拿 store 写锁前记录 `entered`，
-    与「已拿更小 seq」无因果；取消写者拿 seq=1 后 follower 可能先拿锁，测试把 follower 的 seq
-    误当取消写者被通知 → 移至锁内 `_last_seq_on_disk` 取号前记录（`store.py:613-645`）。
-    其二（CI 满载暴露）：旧姿势只靠组提交夹具 60ms 错峰时间窗保证 cancel 先于写完成；窗口被越过时
-    取消落在投递之后、取消写者合法通知 → `7f5cbca95` 在 `_GroupFlush.commit` 按住取消写者直到
-    `CancelledError` 返回（同文件 hold_first_commit 先例），取消发生在写未完成窗口成为顺序事实。
-  - attachments：`launched` 回执只表示 detached run 已启动，`user/message` 由 runtime
-    `append_async` 稍后落盘；测试在 WS 上下文退出后立刻读盘（退出停 loop 使未落盘 run 被取消）
-    → 改为上下文内有界等待 durable 落盘（10s deadline）。
-- **F2 同树隔离重跑**：≥2 次全绿（串行 30/30、natural 60/60）；CI 满载红的后继验证：旧姿势在
-  follower 工作线程 0.2s 延迟下 5/5 红（`logs/ci-red-repro-old-pose.log`），按住版 5/5 绿。
-- **F3 零文件交集**：分支 diff 仅 test helper / 注释 / 审查台账，`src/`、`web/` 零改动。
+  - ordered：`_record_store_writes` 在 `append_event` 外层、拿 store 写锁前记录 `entered`，与「已拿更小 seq」无因果；
+    取消写者拿 seq=1 后 follower 可能先拿锁，测试把 follower 的 seq 误当取消写者被通知 → 移至锁内 `_last_seq_on_disk`
+    取号前记录（`store.py:613-645`）。其二（CI 满载暴露）：旧姿势只靠组提交夹具 60ms 错峰时间窗保证 cancel 先于写完成；
+    窗口被越过时取消落在投递之后 → `7f5cbca95` 在 `_GroupFlush.commit` 按住取消写者直到 `CancelledError` 返回
+    （同文件 `hold_first_commit` 先例），取消发生在写未完成窗口成为顺序事实。
+  - attachments：`launched` 回执只表示 detached run 已启动，`user/message` 由 runtime `append_async` 稍后落盘；
+    测试在 WS 上下文退出后立刻读盘（退出停 loop 使未落盘 run 被取消）→ 改为上下文内有界等待 durable 落盘（10s deadline）。
+- **F2 同树隔离重跑**：≥2 次全绿（串行 30/30、natural 60/60）。CI 满载红的本地确定性红/绿证（运行时插件
+  `logs/sim_slow_follower_plugin.py`，follower 的 `append_event` 睡 0.2s；脚本 `logs/ci-red-repro-5rounds.sh`）：
+  旧姿势（`8fcc95994` 版测试，blob sha256 `0733f41f3660…`）**5/5 红**（`logs/ci-red-repro-old-pose.log`），
+  按住版（`7f5cbca95` 版，blob sha256 `77d435e43937…`）**5/5 绿**（`logs/ci-red-repro-new-pose.log`）；
+  两份日志均含 HEAD `248cf35c5` / tree `b0e645a62af4` / Python 3.14.10 / 插件路径 / 逐轮输出 + `ITER n RC` + `SUMMARY`。
+- **F3 文件交集**：本票是**测试修复票**（改的是失败节点所在的两个测试文件本体的等待姿势），故「与失败 spec
+  零文件交集」不适用；事实面：`src/`、`web/` 零改动（`git diff --numstat 98c11dc9a..HEAD` 无 src/web 文件），
+  其余改动仅为两测试文件、`docs/flake-ledger.md`、审查台账行、gate 收据。
 - **F4 基线对照**：基线 `98c11dc9acdf` 沙箱全量 1 轮 `2 failed`（AC11 既有红 + attachments 旧姿势红）；
-  修复树 `4b4846223` 2 轮各 `1 failed`（仅 AC11 既有环境红）。
-- **F5 处置（已由 #1753 关闭）**：不登记为已准入 flake——同签名在 #1741 历史读数外未在本树自然复现
-  （串行 30/30、natural 60/60），且修复即关闭；按 §1 F1–F5 与 §2 第 1 条，**不新增 §8 条目**。
+  修复树 `4b4846223` 2 轮各 `1 failed`（仅 AC11 既有环境红）；CI 终态 `248cf35c5` 全量 `10077 passed`。
+- **F5 处置（已由 #1753 关闭）**：同签名累计——#1741 历史全量 ≥2（issue #1753 body tip `1c9c63e4c` RUN1/RUN2；
+  comment tip `dac85fe3a` 1 次）+ 本票 CI 满载自然复现 1 次（run 52115993168）；按 §2 第 1 条该形状**必须按真 bug 立案**，
+  已由 #1753 立案并在本票修复关闭（非放行 flake）：按 §1 F1–F5 与 §2 第 1 条，**不新增 §8 准入条目**。
   读数与探针落盘 `~/workspace/ticket-1753/logs/`（`probe-ordered-race.log`、`probe-attachments-race.log`、
-  `mutation_proof.log`、`serial-30-after-fix-committed.log`、`full-1753/`）。
-- **状态**：**2026-12-27 已修并关闭（#1753）**——同签名历史 ≥2（#1741 读数）+ 本票确定性变异红证 6 项；
+  `mutation_proof.log`、`mutation_proof-fix2.log`、`serial-30-after-fix-committed*.log`、`ci-red-repro-{old,new}-pose.log`、
+  `focused-1753-fix2.log`、`full-1753/`）。
+- **状态**：**2026-12-27 已修并关闭（#1753）**——修复提交 `73fb65fbe`、`8bd1863ec`、`f3791d17e`、`7f5cbca95`；
+  确定性变异红证 6 项（`logs/mutation_proof.log` / `logs/mutation_proof-fix2.log`，逐项行 + SUMMARY）；
   §7 条目不是 flake 登记、不构成准入。
 
 ---
