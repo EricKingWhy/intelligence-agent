@@ -389,6 +389,40 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
     - 失败签名可区分：各红分别落在 `:109`（poll 落定文本）、`:104`（旧单次采样，仅对照组）、`:102`、`:125`、`:120`；还原后隔离 6 轮与全量 2 轮全绿（a-e2e-iso-6rounds.log / a-e2e-full-r*.log）。
 - **状态**：**2026-12-25 已修并关闭（#1741）**——同签名累计 ≥5（已达 F5 阈值 ≥2）、owner=#1741；修复后 6+2 轮全绿 + 变异红证 7 项。§7 条目不是 flake 登记、不构成准入。
 
+### 7.5 `tests/session/test_ordered_delivery.py::test_cancelled_waiter_does_not_stall_successors` 与 `tests/web/test_send_message_attachments.py::test_ws_send_message_accepts_attachments`（#1753 观测 → 已修复关闭）
+
+- **F1 名称 / 签名 / 触发命令 / 树**
+  - 名称：`tests/session/test_ordered_delivery.py::test_cancelled_waiter_does_not_stall_successors`（`:222`）；
+    `tests/web/test_send_message_attachments.py::test_ws_send_message_accepts_attachments`（`:98`）。
+  - 签名：`AssertionError: 取消的等待者不该补发通知：delivered=[1]`；
+    `AssertionError: 没有找到带附件引用的 user/message 事件`。
+  - 触发命令：沙箱 `pytest -n 4 -q -p no:randomly tests`（全量并发）；
+    本机串行/单节点复核 `pytest tests/session/test_ordered_delivery.py::test_cancelled_waiter_does_not_stall_successors -q -p no:cacheprovider -p no:randomly`。
+  - 树：观测于 #1741 历史全量（multiturn #1741 票面评论 RUN1/RUN2 同签名读数）与基线
+    `98c11dc9acdf`（tree `5b2975417514`）；修复分支 HEAD 见 `~/workspace/ticket-1753/executor-report.md`、
+    补齐 #1753 台账行。
+  - 读数：本树自然跑未复现（串行两节点 30/30：`logs/serial-30.log`；natural 单节点 60/60：
+    `logs/ordered-natural-fix1.log`）；定性依赖 #1741 历史同签名 + 确定性探针
+    `logs/probe-ordered-race.log`（0.1s 调度延迟）、`logs/probe-attachments-race.log`（0.2s 落盘延迟）。
+    修复后串行 30/30（`logs/serial-30-after-fix-committed.log`）、focused 21 passed。
+- **根因（机械）**：两节点均为**测试等待姿势缺陷**，非产品竞态。
+  - ordered：`_record_store_writes` 在 `append_event` 外层、拿 store 写锁前记录 `entered`，
+    与「已拿更小 seq」无因果；取消写者拿 seq=1 后 follower 可能先拿锁，测试把 follower 的 seq
+    误当取消写者被通知 → 移至锁内 `_last_seq_on_disk` 取号前记录（`store.py:613-645`）。
+  - attachments：`launched` 回执只表示 detached run 已启动，`user/message` 由 runtime
+    `append_async` 稍后落盘；测试在 WS 上下文退出后立刻读盘（退出停 loop 使未落盘 run 被取消）
+    → 改为上下文内有界等待 durable 落盘（10s deadline）。
+- **F2 同树隔离重跑**：≥2 次全绿（串行 30/30、natural 60/60）。
+- **F3 零文件交集**：分支 diff 仅 test helper / 注释 / 审查台账，`src/`、`web/` 零改动。
+- **F4 基线对照**：基线 `98c11dc9acdf` 沙箱全量 1 轮 `2 failed`（AC11 既有红 + attachments 旧姿势红）；
+  修复树 `4b4846223` 2 轮各 `1 failed`（仅 AC11 既有环境红）。
+- **F5 处置（已由 #1753 关闭）**：不登记为已准入 flake——同签名在 #1741 历史读数外未在本树自然复现
+  （串行 30/30、natural 60/60），且修复即关闭；按 §1 F1–F5 与 §2 第 1 条，**不新增 §8 条目**。
+  读数与探针落盘 `~/workspace/ticket-1753/logs/`（`probe-ordered-race.log`、`probe-attachments-race.log`、
+  `mutation_proof.log`、`serial-30-after-fix-committed.log`、`full-1753/`）。
+- **状态**：**2026-12-27 已修并关闭（#1753）**——同签名历史 ≥2（#1741 读数）+ 本票确定性变异红证 6 项；
+  §7 条目不是 flake 登记、不构成准入。
+
 ---
 
 ## 8. 已准入 flake 登记

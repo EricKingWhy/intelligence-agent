@@ -121,7 +121,15 @@ def _wait_for_user_message_with_attachments(
     while True:
         try:
             return _user_message_with_attachments(tmp_path, session_id)
-        except (FileNotFoundError, AssertionError) as error:
+        except (
+            FileNotFoundError,
+            AssertionError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as error:
+            # JSONDecodeError / UnicodeDecodeError：另一线程 append 未写完时的
+            # 撕裂读（多段 write / 编码跨块），按「尚未落盘完整」重试（同
+            # store.read_events 容错跳过坏行口径）。
             if time.monotonic() >= deadline:
                 raise AssertionError(
                     f"{error}（等待 durable user/message 落盘超时 {timeout:g}s："

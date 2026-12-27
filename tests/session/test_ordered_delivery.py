@@ -176,8 +176,8 @@ async def test_sync_append_while_lower_async_in_flight_stays_monotonic(
     async_writer = asyncio.create_task(
         session.append_async(USER_MESSAGE, {"content": "async"})
     )
-    # 等异步写者**已进 store 写临界区**（更小 seq 由写锁序确定为事实）再发起
-    # 同步写——固定次数的 sleep(0) 在调度负载下不构成顺序保证（审查 P2）。
+    # 锁内记录点是顺序事实（更小 seq 由写锁序确定）；_until 只保证有界等待
+    # （5s deadline），前提不成立由后继 assert 点名。
     await _until(lambda: "async" in entered)
     assert "async" in entered, "异步写者未进 store（夹具前提失效）"
     sync_event = session.append(USER_MESSAGE, {"content": "sync"})
@@ -465,6 +465,7 @@ async def test_wait_gate_settled_wakes_on_idle_and_survives_cancellation(
 
     writer = asyncio.create_task(session.append_async(USER_MESSAGE, {"content": "w"}))
     await _until(lambda: "w" in entered)
+    assert "w" in entered, "首个写者未进 store（夹具前提失效）"
 
     settled = asyncio.create_task(session.wait_gate_settled())
     await asyncio.sleep(0)
@@ -477,6 +478,7 @@ async def test_wait_gate_settled_wakes_on_idle_and_survives_cancellation(
     # 取消路径：等待者中途取消后必须从登记表移除，后续 settle 调用仍可用。
     writer2 = asyncio.create_task(session.append_async(USER_MESSAGE, {"content": "w2"}))
     await _until(lambda: "w2" in entered)
+    assert "w2" in entered, "第二个写者未进 store（夹具前提失效）"
     settled2 = asyncio.create_task(session.wait_gate_settled())
     await asyncio.sleep(0)
     settled2.cancel()
