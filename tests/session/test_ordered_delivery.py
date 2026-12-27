@@ -62,27 +62,50 @@ def _record_store_writes(
     monkeypatch: pytest.MonkeyPatch,
     store: JsonlSessionStore,
 ) -> list[str]:
-    """记录每次 store 物理写的 data.content——测试据此等到**前一个写者已进
-    store 写临界区**再起下一个写者，把「更小 seq」从调度巧合变成顺序事实
-    （取代对 sleep(0) 次数的依赖，审查 P2）。
+    """记录每次 store 物理写**真正进入写临界区**（已持有会话写锁+文件锁、
+    正在取号）的 data.content——测试据此等到**前一个写者已确定拿到更小 seq**
+    再起下一个写者，把「更小 seq」从调度巧合变成顺序事实。
+
+    记录点选在锁内的 `_last_seq_on_disk`（取号前读取盘面最大 seq）：外层
+    `append_event` 包装在拿锁**之前**就已被调用，那一刻记下的内容不代表
+    写锁归属；若测试据此起下一个写者，后者的工作线程可能先拿锁（锁内
+    allocate 改号），把「取消写者拿小号」的前提翻过来（#1753）。
     """
     entered: list[str] = []
+    pending = threading.local()
     real_append = store.append_event
+    real_last_seq = store._last_seq_on_disk
+
+    def recording_last_seq(session_id: str) -> int:
+        content = getattr(pending, "content", None)
+        if content is not None:
+            pending.content = None
+            entered.append(content)
+        return real_last_seq(session_id)
 
     def recording_append(session_id, event, *, allocate: bool = False):
-        entered.append(str(event.data.get("content")))
-        return real_append(session_id, event, allocate=allocate)
+        pending.content = str(event.data.get("content"))
+        try:
+            return real_append(session_id, event, allocate=allocate)
+        finally:
+            pending.content = None
 
     monkeypatch.setattr(store, "append_event", recording_append)
+    monkeypatch.setattr(store, "_last_seq_on_disk", recording_last_seq)
     return entered
 
 
-async def _until(predicate, *, spins: int = 10_000) -> None:
-    """自旋等待谓词为真（每轮让出事件循环；谓词失败最终由调用方断言）。"""
-    for _ in range(spins):
+async def _until(predicate, *, timeout: float = 5.0) -> None:
+    """有界等待谓词为真（让出事件循环轮询；超时由调用方断言夹具前提）。
+
+    #1753：固定次数的 ``sleep(0)``（原 10_000 轮 ≈34ms）在满载下可能短于
+    工作线程启动 + 拿锁耗时，前提等待会误超时；改按墙钟 deadline 等。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if predicate():
             return
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.001)
 
 
 @pytest.mark.asyncio
