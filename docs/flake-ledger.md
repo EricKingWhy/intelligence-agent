@@ -410,10 +410,10 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
       `1 failed, 10076 passed, 79 skipped, 43 deselected`，`:247 AssertionError: 取消的等待者不该补发通知：delivered=[1, 2]`
       （同断言；变体是取消落在写完成投递之后，取消写者已按正常完成合法通知）。该轮为 CI 机器负载下**串行**全量
       （`uv run pytest tests`，plugins 无 xdist，`collected 10199 items / 43 deselected`），不是 `-n` 并行。
-    - 修复后：串行 30/30（`logs/serial-30-after-fix-committed.log`、`-fix1.log`、`-fix2.log`）；
-      CI fix2 HEAD `248cf35c5` run 52122388375 全量 `10077 passed, 79 skipped, 43 deselected`；
-      终态 HEAD `d19e64c0c`（docs-only）run 52132376382 全量同 `10077 passed, 79 skipped, 43 deselected`；
-      focused 21 passed（`logs/focused-1753-fix2.log`）。
+    - 修复后：串行 30/30（`logs/serial-30-after-fix-committed.log`、`-fix1.log`、`-fix2.log`）；focused 21 passed（`logs/focused-1753-fix2.log`）。
+      CI 逐 run 指针（按 HEAD 并列，不设「终态」标签）：`8fcc95994` run 52115993168 `1 failed, 10076 passed`（复现）；
+      `248cf35c5` run 52122388375 `10077 passed, 79 skipped, 43 deselected`；`d19e64c0c`（docs-only）run 52132376382 同
+      `10077 passed, 79 skipped, 43 deselected`；`27bbe9171`（docs-only）run 52138973906 同 `10077 passed, 79 skipped, 43 deselected`。
     - 确定性探针（运行时 monkeypatch，不改仓库）：`logs/probe-ordered-race.log`（0.1s 调度延迟）、
       `logs/probe-attachments-race.log`（0.2s 落盘延迟）。
 - **根因（机械）**：两节点均为**测试等待姿势缺陷**，非产品竞态。
@@ -434,14 +434,16 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
   零文件交集」不适用；事实面：`src/`、`web/` 零改动（`git diff --numstat 98c11dc9a..HEAD` 无 src/web 文件），
   其余改动仅为两测试文件、`docs/flake-ledger.md`、审查台账行、gate 收据。
 - **F4 基线对照**：基线 `98c11dc9acdf` 沙箱全量 1 轮 `2 failed`（AC11 既有红 + attachments 旧姿势红）；
-  修复树 `4b4846223` 2 轮各 `1 failed`（仅 AC11 既有环境红）；CI fix2 `248cf35c5` run 52122388375 与
-  终态 `d19e64c0c` run 52132376382 全量均 `10077 passed, 79 skipped, 43 deselected`。
+  修复树 `4b4846223` 2 轮各 `1 failed`（仅 AC11 既有环境红）；CI fix2 `248cf35c5` run 52122388375、
+  `d19e64c0c` run 52132376382、`27bbe9171` run 52138973906 全量均 `10077 passed, 79 skipped, 43 deselected`。
 - **F5 处置（已由 #1753 关闭）**：同签名累计——#1741 历史全量 ≥2（issue #1753 body tip `1c9c63e4c` RUN1/RUN2；
   comment tip `dac85fe3a` 1 次）+ 本票 CI 满载自然复现 1 次（run 52115993168）；按 §2 第 1 条该形状**必须按真 bug 立案**，
   已由 #1753 立案并在本票修复关闭（非放行 flake）：按 §1 F1–F5 与 §2 第 1 条，**不新增 §8 准入条目**。
   读数与探针落盘 `~/workspace/ticket-1753/logs/`（`probe-ordered-race.log`、`probe-attachments-race.log`、
   `mutation_proof.log`、`mutation_proof-fix2.log`、`serial-30-after-fix-committed*.log`、`ci-red-repro-{old,new}-pose.log`、
   `focused-1753-fix2.log`、`full-1753/`）。
+- **统计时点**：本条记录截至写时 HEAD `27bbe9171`（docs-only）；后续 docs-only 提交不改变测试面（两测试文件 blob 恒等），
+  最新 HEAD 的 CI 以 `gh pr checks 1758` 为准。
 - **状态**：**2026-12-27 已修并关闭（#1753）**——修复提交 `73fb65fbe`、`8bd1863ec`、`f3791d17e`、`7f5cbca95`；
   确定性变异红证 6 项（`logs/mutation_proof.log` / `logs/mutation_proof-fix2.log`，逐项行 + SUMMARY）；
   §7 条目不是 flake 登记、不构成准入。
