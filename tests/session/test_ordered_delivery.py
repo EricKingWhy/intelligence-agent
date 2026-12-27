@@ -212,6 +212,35 @@ async def test_cancelled_waiter_does_not_stall_successors(
 
     delivered: list[int] = []
     session.add_listener(lambda event: delivered.append(event.seq))
+
+    # 取消写者写完（持锁取号并落盘）后在组提交入口按住，等等待者收到
+    # CancelledError 再放行：旧姿势只靠组提交夹具的 60ms 时间窗（writers=3），
+    # 满载下时间窗被越过时取消落在投递之后——取消写者已按正常完成合法通知
+    # （CI coverage-ratchet 实测 `:247 delivered=[1, 2]`）。按住后「取消发生在
+    # 写未完成的窗口内」成为顺序事实，不再依赖调度时间。
+    writer = threading.local()
+    cancelled_at_commit = threading.Event()
+    release_cancelled_commit = threading.Event()
+    new_append = store.append_event
+
+    def track_writer(session_id, event, *, allocate: bool = False):
+        writer.content = str(event.data.get("content"))
+        try:
+            return new_append(session_id, event, allocate=allocate)
+        finally:
+            writer.content = None
+
+    real_commit = _GroupFlush.commit
+
+    def hold_cancelled_commit(self: _GroupFlush, path) -> None:
+        if getattr(writer, "content", None) == "cancelled":
+            cancelled_at_commit.set()
+            if not release_cancelled_commit.wait(timeout=5):
+                raise TimeoutError("取消写者未被放行")
+        real_commit(self, path)
+
+    monkeypatch.setattr(store, "append_event", track_writer)
+    monkeypatch.setattr(_GroupFlush, "commit", hold_cancelled_commit)
     entered = _record_store_writes(monkeypatch, store)
 
     cancelled_seq = session.next_seq
@@ -228,9 +257,15 @@ async def test_cancelled_waiter_does_not_stall_successors(
     )
     await _until(lambda: "follower" in entered)
     assert "follower" in entered, "后继写者未进 store（夹具前提失效）"
-    cancelled_writer.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await cancelled_writer
+    assert await asyncio.to_thread(cancelled_at_commit.wait, 5), (
+        "取消写者未到组提交（夹具前提失效）"
+    )
+    try:
+        cancelled_writer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_writer
+    finally:
+        release_cancelled_commit.set()
 
     follower_event = await asyncio.wait_for(follower, timeout=5)
     # 后继的通知必须等取消写者那行**真实在途的写**落定（它压着更小 seq，落定前
