@@ -401,18 +401,26 @@ Kubernetes SIG Testing 的 flaky-tests 政策：**零容忍 + 隔离（quarantin
   - 树：观测于 #1741 历史全量（multiturn #1741 票面评论 RUN1/RUN2 同签名读数）与基线
     `98c11dc9acdf`（tree `5b2975417514`）；修复分支 HEAD 见 `~/workspace/ticket-1753/executor-report.md`、
     补齐 #1753 台账行。
-  - 读数：本树自然跑未复现（串行两节点 30/30：`logs/serial-30.log`；natural 单节点 60/60：
+  - 读数：本树（沙箱 3.13）自然跑未复现（串行两节点 30/30：`logs/serial-30.log`；natural 单节点 60/60：
     `logs/ordered-natural-fix1.log`）；定性依赖 #1741 历史同签名 + 确定性探针
     `logs/probe-ordered-race.log`（0.1s 调度延迟）、`logs/probe-attachments-race.log`（0.2s 落盘延迟）。
-    修复后串行 30/30（`logs/serial-30-after-fix-committed.log`）、focused 21 passed。
+    **CI 自然复现（2026-12-27）**：PR #1758 coverage-ratchet run 52115993168（HEAD `8fcc95994`）满载下
+    `tests/session/test_ordered_delivery.py::test_cancelled_waiter_does_not_stall_successors` 红：
+    `:247 AssertionError: 取消的等待者不该补发通知：delivered=[1, 2]`——同一断言，变体是取消落在写
+    完成投递之后（取消写者已按正常完成合法通知）。修复后串行 30/30
+    （`logs/serial-30-after-fix-committed.log`、`logs/serial-30-after-fix-committed-fix2.log`）、focused 21 passed。
 - **根因（机械）**：两节点均为**测试等待姿势缺陷**，非产品竞态。
   - ordered：`_record_store_writes` 在 `append_event` 外层、拿 store 写锁前记录 `entered`，
     与「已拿更小 seq」无因果；取消写者拿 seq=1 后 follower 可能先拿锁，测试把 follower 的 seq
     误当取消写者被通知 → 移至锁内 `_last_seq_on_disk` 取号前记录（`store.py:613-645`）。
+    其二（CI 满载暴露）：旧姿势只靠组提交夹具 60ms 错峰时间窗保证 cancel 先于写完成；窗口被越过时
+    取消落在投递之后、取消写者合法通知 → `7f5cbca95` 在 `_GroupFlush.commit` 按住取消写者直到
+    `CancelledError` 返回（同文件 hold_first_commit 先例），取消发生在写未完成窗口成为顺序事实。
   - attachments：`launched` 回执只表示 detached run 已启动，`user/message` 由 runtime
     `append_async` 稍后落盘；测试在 WS 上下文退出后立刻读盘（退出停 loop 使未落盘 run 被取消）
     → 改为上下文内有界等待 durable 落盘（10s deadline）。
-- **F2 同树隔离重跑**：≥2 次全绿（串行 30/30、natural 60/60）。
+- **F2 同树隔离重跑**：≥2 次全绿（串行 30/30、natural 60/60）；CI 满载红的后继验证：旧姿势在
+  follower 工作线程 0.2s 延迟下 5/5 红（`logs/ci-red-repro-old-pose.log`），按住版 5/5 绿。
 - **F3 零文件交集**：分支 diff 仅 test helper / 注释 / 审查台账，`src/`、`web/` 零改动。
 - **F4 基线对照**：基线 `98c11dc9acdf` 沙箱全量 1 轮 `2 failed`（AC11 既有红 + attachments 旧姿势红）；
   修复树 `4b4846223` 2 轮各 `1 failed`（仅 AC11 既有环境红）。
