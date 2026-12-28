@@ -120,8 +120,8 @@ def test_create_excludes_stale_refs_and_receive_imports_evidence_refs(tmp_path: 
 
 def test_receive_rejects_all_bundle_that_reintroduces_archived_object(tmp_path: Path) -> None:
     source, _, archived, _ = make_source(tmp_path)
-    # An --all bundle omits receipt-only commits: emulate the old handoff that
-    # packed --all AFTER anchors existed.
+    # Seed the evidence anchors first, then pack --all: that is the old handoff pose and
+    # carries the stale-archive branch into the bundle.
     run_script(source, "create", tmp_path / "seeded.bundle")
     heads = run_git(source, "bundle", "list-heads", tmp_path / "seeded.bundle")
     assert "refs/gate-evidence/" in heads
@@ -132,6 +132,7 @@ def test_receive_rejects_all_bundle_that_reintroduces_archived_object(tmp_path: 
     received = run_script(tmp_path, "receive", unsafe, clone)
     assert received.returncode != 0
     assert archived in received.stderr
+    assert not clone.exists()
 
 
 def test_receive_rejects_old_pose_bundle_without_evidence_refs(tmp_path: Path) -> None:
@@ -146,8 +147,20 @@ def test_receive_rejects_old_pose_bundle_without_evidence_refs(tmp_path: Path) -
     assert dangling in received.stderr
 
 
+def test_receive_in_place_without_target_succeeds(tmp_path: Path) -> None:
+    source, dangling, _, _ = make_source(tmp_path)
+    bundle = tmp_path / "evidence.bundle"
+    assert run_script(source, "create", bundle).returncode == 0
+    clone = tmp_path / "in-place"
+    run_git(tmp_path, "clone", "--quiet", str(bundle), str(clone))
+    received = run_script(clone, "receive", bundle)
+    assert received.returncode == 0, received.stderr
+    assert "Receipt objects present:" in received.stdout
+    assert run_git(clone, "rev-parse", f"refs/gate-evidence/{dangling}") == dangling
+
+
 def test_create_excludes_selected_branch_that_reaches_archived_receipt(tmp_path: Path) -> None:
-    source, _, archived, _ = make_source(tmp_path)
+    source, dangling, archived, _ = make_source(tmp_path)
     run_git(source, "checkout", "-q", "-b", "bad", "feature")
     run_git(source, "merge", "--no-edit", "stale-archive")
     (source / "more").write_text("more", encoding="utf-8")
@@ -158,19 +171,45 @@ def test_create_excludes_selected_branch_that_reaches_archived_receipt(tmp_path:
     assert refused.returncode != 0
     assert archived in refused.stderr
 
-    # With HEAD back on a safe branch, stale refs are excluded from the bundle and
-    # the receiver refuses a clone that later picks one up.
+    # With HEAD back on a safe branch, only the explicit ref list is packed and the
+    # receiver refuses a clone that later picks up a stale branch.
     run_git(source, "checkout", "-q", "feature")
     good = tmp_path / "good.bundle"
     created = run_script(source, "create", good)
     assert created.returncode == 0, created.stderr
     heads = run_git(source, "bundle", "list-heads", good)
-    assert "refs/heads/bad" not in heads
-    assert "refs/heads/stale-archive" not in heads
-    assert "refs/gate-evidence/" in heads
+    head_refs = {line.split()[1] for line in heads.splitlines()}
+    assert head_refs == {
+        "HEAD",
+        "refs/heads/feature",
+        "refs/remotes/origin/main",
+        f"refs/gate-evidence/{dangling}",
+    }
     clone = tmp_path / "good-clone"
     assert run_script(tmp_path, "receive", good, clone).returncode == 0
     run_git(clone, "fetch", "-q", str(source), "refs/heads/bad:refs/remotes/origin/bad")
     stale_check = run_script(clone, "receive", good)
     assert stale_check.returncode != 0
     assert archived in stale_check.stderr
+
+
+def test_option_like_paths_are_rejected(tmp_path: Path) -> None:
+    source, _, _, _ = make_source(tmp_path)
+    for args in (("create", "--all"), ("receive", "-bundle")):
+        result = run_script(source, *args)
+        assert result.returncode != 0
+        assert "must not start with '-'" in result.stderr
+    result = run_script(source, "receive", tmp_path / "missing.bundle", "-target")
+    assert result.returncode != 0
+    assert "must not start with '-'" in result.stderr
+
+
+def test_git_failure_reports_stderr(tmp_path: Path) -> None:
+    source, _, _, _ = make_source(tmp_path)
+    bundle = tmp_path / "evidence.bundle"
+    assert run_script(source, "create", bundle).returncode == 0
+    bundle.write_bytes(b"not a git bundle")
+    received = run_script(tmp_path, "receive", bundle, tmp_path / "broken-clone")
+    assert received.returncode != 0
+    assert "fatal:" in received.stderr or "not a git bundle" in received.stderr
+    assert not (tmp_path / "broken-clone").exists()
