@@ -20,6 +20,7 @@ import json
 import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Any
 
 #: SSE 帧前缀（`test_progress_api` / `test_artifacts_api` /
@@ -218,8 +219,7 @@ async def iter_sse_lines(
     `response` 只要求有 `aiter_lines()`，且其返回值须是带 `aclose()` 的异步生成器
     （httpx 与 httpx2 的流式 `Response` 均满足）。
     """
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be a positive finite number")
+    _validate_timeout(timeout)
     lines = response.aiter_lines()
     read_count = 0
     try:
@@ -240,6 +240,7 @@ async def iter_sse_lines(
         await lines.aclose()
 
 
+@lru_cache(maxsize=1)
 def _timeout_exception_types() -> tuple[type[BaseException], ...]:
     """`asyncio.timeout` 的 `TimeoutError` + httpx/httpx2 的 `TimeoutException`。
 
@@ -278,14 +279,16 @@ async def bounded_stream(
 ):
     """`client.stream(...)` 的**入口**（等响应头 `__aenter__`）包单次 deadline。
 
-    #1761：`AsyncClient(timeout=None)` 的 27 处 `client.stream(...)` 入口在服务端不回
-    响应头时永久阻塞；本 helper 只包入口，不包整条流（流内逐行读由 `iter_sse_lines`
-    的 per-read deadline 负责，合法长流不受影响）。超时抛带等待点的 `AssertionError`
-    而不是等 300s 看门狗。
+    #1761：`AsyncClient(timeout=None)` 的 27 个 client（12 文件；`client.stream(...)`
+    调用点共 31 处）在服务端不回响应头时永久阻塞；本 helper 只包入口，不包整条流
+    （流内逐行读由 `iter_sse_lines` 的 per-read deadline 负责，合法长流不受影响）。
+    超时抛带等待点的 `AssertionError` 而不是等 300s 看门狗。
 
     超时路径不调 `ctx.__aexit__`：生成器在 `__aenter__` 里被取消后再 `athrow` 会抛
     `RuntimeError: generator didn't stop after athrow()`（httpx2 实测）；被取消的
-    stream 连接由 httpx2 自己关闭，调用方 `client.aclose()` 兜底。
+    stream 连接由 httpx/httpx2 的 transport 自己关闭（两库实测：超时后连接在 client
+    上下文内关闭），调用方 `client.aclose()` 兜底。正常路径的 `finally` 传
+    `__aexit__(None, None, None)`：stream 的 `__aexit__` 只负责关连接，不看异常类型。
     """
     _validate_timeout(timeout)
     context = client.stream(method, url, **kwargs)

@@ -261,7 +261,7 @@ async def test_auto_approve_mode_skips_queue(tmp_path, monkeypatch):
         async with harness.bounded_stream(
             client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
-            "POST /api/sessions 首个 tool/approval-requested",
+            "POST /api/sessions 终态 run/completed 或 run/failed",
             json={"task": "跑 bash", "auto_approve": True},  # 显式 opt-in auto-approve
         ) as response:
             async for line in harness.iter_sse_lines(
