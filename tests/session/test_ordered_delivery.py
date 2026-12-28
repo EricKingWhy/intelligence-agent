@@ -62,24 +62,49 @@ def _record_store_writes(
     monkeypatch: pytest.MonkeyPatch,
     store: JsonlSessionStore,
 ) -> list[str]:
-    """记录每次 store 物理写的 data.content——测试据此等到**前一个写者已进
-    store 写临界区**再起下一个写者，把「更小 seq」从调度巧合变成顺序事实
-    （取代对 sleep(0) 次数的依赖，审查 P2）。
+    """记录每次 store 物理写**真正进入写临界区**（已持有会话写锁+文件锁、
+    正在取号）的 data.content——测试据此等到**前一个写者已确定拿到更小 seq**
+    再起下一个写者，把「更小 seq」从调度巧合变成顺序事实。
+
+    记录点选在锁内的 `_last_seq_on_disk`（取号前读取盘面最大 seq）：外层
+    `append_event` 包装在拿锁**之前**就已被调用，那一刻记下的内容不代表
+    写锁归属；若测试据此起下一个写者，后者的工作线程可能先拿锁（锁内
+    allocate 改号），把「取消写者拿小号」的前提翻过来（#1753）。
     """
     entered: list[str] = []
+    pending = threading.local()
     real_append = store.append_event
+    real_last_seq = store._last_seq_on_disk
+
+    def recording_last_seq(session_id: str) -> int:
+        content = getattr(pending, "content", None)
+        if content is not None:
+            pending.content = None
+            entered.append(content)
+        return real_last_seq(session_id)
 
     def recording_append(session_id, event, *, allocate: bool = False):
-        entered.append(str(event.data.get("content")))
-        return real_append(session_id, event, allocate=allocate)
+        pending.content = str(event.data.get("content"))
+        try:
+            return real_append(session_id, event, allocate=allocate)
+        finally:
+            pending.content = None
 
     monkeypatch.setattr(store, "append_event", recording_append)
+    monkeypatch.setattr(store, "_last_seq_on_disk", recording_last_seq)
     return entered
 
 
-async def _until(predicate, *, spins: int = 10_000) -> None:
-    """自旋等待谓词为真（每轮让出事件循环；谓词失败最终由调用方断言）。"""
-    for _ in range(spins):
+async def _until(predicate, *, timeout: float = 5.0) -> None:
+    """有界等待谓词为真（让出事件循环轮询；超时由调用方断言夹具前提）。
+
+    #1753：固定次数（原 10_000 轮 ≈34ms）在满载下可能短于工作线程启动 +
+    拿锁耗时，前提等待会误超时；改按墙钟 deadline 等。仍用 ``sleep(0)`` 让出
+    而不睡定时器：调用方要求谓词一变真立刻往下走（如 wait_gate_settled 用例
+    要趁闸门仍在途发起 settle；睡 1ms 会放过闸门清空，该用例确定性红）。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if predicate():
             return
         await asyncio.sleep(0)
@@ -151,8 +176,8 @@ async def test_sync_append_while_lower_async_in_flight_stays_monotonic(
     async_writer = asyncio.create_task(
         session.append_async(USER_MESSAGE, {"content": "async"})
     )
-    # 等异步写者**已进 store 写临界区**（更小 seq 由写锁序确定为事实）再发起
-    # 同步写——固定次数的 sleep(0) 在调度负载下不构成顺序保证（审查 P2）。
+    # 锁内记录点是顺序事实（更小 seq 由写锁序确定）；_until 只保证有界等待
+    # （5s deadline），前提不成立由后继 assert 点名。
     await _until(lambda: "async" in entered)
     assert "async" in entered, "异步写者未进 store（夹具前提失效）"
     sync_event = session.append(USER_MESSAGE, {"content": "sync"})
@@ -187,6 +212,35 @@ async def test_cancelled_waiter_does_not_stall_successors(
 
     delivered: list[int] = []
     session.add_listener(lambda event: delivered.append(event.seq))
+
+    # 取消写者写完（持锁取号并落盘）后在组提交入口按住，等等待者收到
+    # CancelledError 再放行：旧姿势只靠组提交夹具的 60ms 时间窗（writers=3），
+    # 满载下时间窗被越过时取消落在投递之后——取消写者已按正常完成合法通知
+    # （CI coverage-ratchet 实测 `:247 delivered=[1, 2]`）。按住后「取消发生在
+    # 写未完成的窗口内」成为顺序事实，不再依赖调度时间。
+    writer = threading.local()
+    cancelled_at_commit = threading.Event()
+    release_cancelled_commit = threading.Event()
+    new_append = store.append_event
+
+    def track_writer(session_id, event, *, allocate: bool = False):
+        writer.content = str(event.data.get("content"))
+        try:
+            return new_append(session_id, event, allocate=allocate)
+        finally:
+            writer.content = None
+
+    real_commit = _GroupFlush.commit
+
+    def hold_cancelled_commit(self: _GroupFlush, path) -> None:
+        if getattr(writer, "content", None) == "cancelled":
+            cancelled_at_commit.set()
+            if not release_cancelled_commit.wait(timeout=5):
+                raise TimeoutError("取消写者未被放行")
+        real_commit(self, path)
+
+    monkeypatch.setattr(store, "append_event", track_writer)
+    monkeypatch.setattr(_GroupFlush, "commit", hold_cancelled_commit)
     entered = _record_store_writes(monkeypatch, store)
 
     cancelled_seq = session.next_seq
@@ -203,9 +257,15 @@ async def test_cancelled_waiter_does_not_stall_successors(
     )
     await _until(lambda: "follower" in entered)
     assert "follower" in entered, "后继写者未进 store（夹具前提失效）"
-    cancelled_writer.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await cancelled_writer
+    assert await asyncio.to_thread(cancelled_at_commit.wait, 5), (
+        "取消写者未到组提交（夹具前提失效）"
+    )
+    try:
+        cancelled_writer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_writer
+    finally:
+        release_cancelled_commit.set()
 
     follower_event = await asyncio.wait_for(follower, timeout=5)
     # 后继的通知必须等取消写者那行**真实在途的写**落定（它压着更小 seq，落定前
@@ -440,6 +500,7 @@ async def test_wait_gate_settled_wakes_on_idle_and_survives_cancellation(
 
     writer = asyncio.create_task(session.append_async(USER_MESSAGE, {"content": "w"}))
     await _until(lambda: "w" in entered)
+    assert "w" in entered, "首个写者未进 store（夹具前提失效）"
 
     settled = asyncio.create_task(session.wait_gate_settled())
     await asyncio.sleep(0)
@@ -452,6 +513,7 @@ async def test_wait_gate_settled_wakes_on_idle_and_survives_cancellation(
     # 取消路径：等待者中途取消后必须从登记表移除，后续 settle 调用仍可用。
     writer2 = asyncio.create_task(session.append_async(USER_MESSAGE, {"content": "w2"}))
     await _until(lambda: "w2" in entered)
+    assert "w2" in entered, "第二个写者未进 store（夹具前提失效）"
     settled2 = asyncio.create_task(session.wait_gate_settled())
     await asyncio.sleep(0)
     settled2.cancel()

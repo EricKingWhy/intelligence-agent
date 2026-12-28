@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -96,6 +97,45 @@ def _user_message_with_attachments(tmp_path: Path, session_id: str) -> dict[str,
         if event["type"] == "user/message" and event["data"].get("attachments"):
             return event
     raise AssertionError("没有找到带附件引用的 user/message 事件")
+
+
+#: 有界等待 durable user/message 落盘的上限（秒）：超时抛点名等待点的
+#: AssertionError，不静默挂死（同 tests/web/test_wait_helpers_are_bounded.py 口径）。
+_USER_MESSAGE_EVENT_TIMEOUT_SECONDS = 10.0
+
+
+def _wait_for_user_message_with_attachments(
+    tmp_path: Path,
+    session_id: str,
+    *,
+    timeout: float = _USER_MESSAGE_EVENT_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """有界等待带附件引用的 user/message 落盘（#1753）。
+
+    WS 的 `launched` 回执只表示 detached run 任务已启动——`user/message` 由
+    run 任务里的 `append_async` 稍后写入；且退出 `websocket_connect` 上下文会
+    收掉该连接的 event loop，未落盘的 run 任务随之被取消。因此等待必须发生在
+    上下文内、按 durable 事实轮询，而不是收到 `launched` 后立刻同步读盘。
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return _user_message_with_attachments(tmp_path, session_id)
+        except (
+            FileNotFoundError,
+            AssertionError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as error:
+            # JSONDecodeError / UnicodeDecodeError：另一线程 append 未写完时的
+            # 撕裂读（多段 write / 编码跨块），按「尚未落盘完整」重试（同
+            # store.read_events 容错跳过坏行口径）。
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"{error}（等待 durable user/message 落盘超时 {timeout:g}s："
+                    f"session={session_id}）"
+                ) from None
+        time.sleep(0.05)
 
 
 def test_send_records_attachment_ref_and_never_base64(tmp_path: Path) -> None:
@@ -236,9 +276,11 @@ def test_ws_send_message_accepts_attachments(tmp_path: Path) -> None:
             )
         )
         payload = json.loads(ws.receive_text())
+        assert payload["type"] == "launched", payload
+        # 在连接上下文内等 durable 落盘：退出上下文会停掉该连接的 loop，
+        # 尚未写出 user/message 的 run 任务无法再落盘（#1753）。
+        event = _wait_for_user_message_with_attachments(tmp_path, session_id)
 
-    assert payload["type"] == "launched", payload
-    event = _user_message_with_attachments(tmp_path, session_id)
     assert [ref["attachment_id"] for ref in event["data"]["attachments"]] == [attachment_id]
 
 
