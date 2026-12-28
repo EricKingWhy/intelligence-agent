@@ -76,7 +76,9 @@ python scripts/gate0.py          # 或让 .githooks/pre-push 自动跑
   失败签名；CI 的检出里没有那两棵树 ⇒ 只有建过安装包的机器会踩到。
   判据：`tests/tooling/test_pytest_root_scope.py`（#856）。
 
-**历史 Gate 收据对象前置（#1517）**：完整克隆仍可能缺少未被分支或标签引用的历史提交。运行 `python scripts/fetch_gate_receipts.py` 从 `origin` 获取缺失对象并保留到 `refs/gate-evidence/`；失败时按错误中的 SHA 检查远端和访问权限，不能跳过收据校验。运行 `pytest tests/test_1353_ac11_gate_evidence.py` 仍须核对每张收据的真实 tree 和唯一批准的历史例外。离线交接先执行该脚本，再用 `git bundle create evidence.bundle --all` 打包所有引用；接收端先克隆 bundle，在克隆出的仓库内执行 `git bundle verify <bundle 的绝对路径>`，然后执行 `git fetch origin 'refs/gate-evidence/*:refs/gate-evidence/*'` 导入证据引用，再运行原测试；否则克隆未保留的对象可能被 Git 垃圾回收。远端已无法提供的对象仍需从有该对象的可信仓库获取，不能视为有效证据。
+**历史 Gate 收据对象前置（#1517）**：完整克隆仍可能缺少未被分支或标签引用的历史提交。运行 `python scripts/fetch_gate_receipts.py` 从 `origin` 获取缺失对象并保留到 `refs/gate-evidence/`；失败时按错误中的 SHA 检查远端和访问权限，不能跳过收据校验。运行 `pytest tests/test_1353_ac11_gate_evidence.py` 仍须核对每张收据的真实 tree 和唯一批准的历史例外。离线交接用下面的显式 ref bundle 脚本（不再用 `git bundle create --all`：维护者 clone 里可达档案例外对象 1696353d 的 stale 本地引用会被 `--all` 带进接收端）。远端已无法提供的对象仍需从有该对象的可信仓库获取，不能视为有效证据。
+
+**离线证据 bundle（#1759）**：制作端在干净分支上跑 `python scripts/gate_evidence_bundle.py create <绝对路径/evidence.bundle>`（脚本内部先跑 `fetch_gate_receipts.py`：把 9 个悬空收据对象锚到 `refs/gate-evidence/`；对象已在本地时脚本会直接建锚）。脚本只打**显式 ref 清单**（`HEAD`、当前分支（若其可达档案例外则拒绝）、`refs/remotes/origin/main`、全部 `refs/gate-evidence/*`；其他本地分支不打包），不用 `--all`（维护者 clone 的旧分支如 `claude/1499-coverage-baseline-ratchet`、`refs/tmp/1702probe` 可达档案例外对象 1696353d，打进去会让接收端触发「marked unverifiable although its source object is available」）。`create` 拒绝 HEAD 可达该档案例外对象、跳过可达它的分支，并打印 `git bundle list-heads` 留证。接收端用 `python scripts/gate_evidence_bundle.py receive <bundle 绝对路径> <新目录>`（或已有 bundle clone 里只传 bundle 路径）：脚本在仓内跑 `git bundle verify`、从 bundle 路径导入 `refs/gate-evidence/*`（离线，无需 origin 网络）、断言每个非档案例外收据对象在场且档案例外对象不在对象库；bundle 里带进 1696353d 或缺悬空对象即非零退出并报出对象。老姿势（`git bundle create --all`，或只带 `HEAD` 的 bundle clone 后不 fetch 证据 ref）会触发 `pytest tests/test_1353_ac11_gate_evidence.py` 的两个失败分支，新姿势不会再触发。
 
 ### ③ 后端全量（本机沙箱绕行）
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import json
-import re
 import subprocess
 import sys
 from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts._gate_receipts import receipt_shas
 
 
 def git(*args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -16,19 +19,7 @@ def git(*args: str, input_text: str | None = None) -> subprocess.CompletedProces
 
 
 def main() -> int:
-    receipts = Path("docs/gate")
-    shas = set()
-    for path in receipts.glob("*.json"):
-        receipt = json.loads(path.read_text(encoding="utf-8"))
-        sha = receipt["sha"]
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or path.stem != sha:
-            raise ValueError(f"Invalid receipt SHA: {path}")
-        # The existing receipt test independently checks the exact allowed exception.
-        if receipt.get("source_object_verification") is None:
-            shas.add(sha)
-
-    if not shas:
-        raise ValueError("No verifiable gate receipts found")
+    shas, _ = receipt_shas(Path("."))
     # `git clone` from a bundle keeps only refs/heads/* and refs/tags/*; every other ref
     # (remote-tracking, audit, notes, …) is dropped on the receiving side. The handoff documented in
     # docs/agents/verification.md re-fetches refs/gate-evidence/* explicitly afterwards, so only
