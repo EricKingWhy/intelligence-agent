@@ -112,8 +112,9 @@ async def _create_session(port: int, task: str, cwd: str | None = None) -> str:
     body: dict = {"task": task}
     if cwd is not None:
         body["cwd"] = cwd
-    async with httpx2.AsyncClient(timeout=None) as client, client.stream(
-        "POST", f"http://127.0.0.1:{port}/api/sessions",
+    async with httpx2.AsyncClient(timeout=None) as client, harness.bounded_stream(
+        client, "POST", f"http://127.0.0.1:{port}/api/sessions",
+        "POST /api/sessions 到 run/completed（收集帧）",
         json=body,
     ) as response:
         assert response.status_code == 200, \
@@ -138,8 +139,10 @@ async def _start_run_get_session_id(port: int, task: str) -> str:
     """
     import httpx2
 
-    async with httpx2.AsyncClient(timeout=None) as client, client.stream(
-        "POST", f"http://127.0.0.1:{port}/api/sessions", json={"task": task},
+    async with httpx2.AsyncClient(timeout=None) as client, harness.bounded_stream(
+        client, "POST", f"http://127.0.0.1:{port}/api/sessions",
+        "POST /api/sessions 首帧 session_id",
+        json={"task": task},
     ) as response:
         assert response.status_code == 200
         async for line in harness.iter_sse_lines(

@@ -2,7 +2,9 @@
 
 按**等价生命周期**收容重复 helper：起服务（启动 deadline + 启动失败 reap）、
 拆服务、建会话，以及 #1746 的 SSE 有界读辅助器 `iter_sse_lines`（单次读
-deadline，超时抛带等待点的 AssertionError）。只收容证实等价的实现；带专属
+deadline，超时抛带等待点的 AssertionError）与 #1761 的入口/非流读有界包装
+（`bounded_stream`/`bounded_post`/`bounded_aread`: 单次等待 deadline，超时抛
+带等待点的 AssertionError）。只收容证实等价的实现；带专属
 monkeypatch / 请求载荷差异的文件保留一层薄 wrapper，调用点不动（差异逐组记在
 `docs/1534-test-harness-cohesion.md`）。
 
@@ -17,6 +19,7 @@ import asyncio
 import json
 import math
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 #: SSE 帧前缀（`test_progress_api` / `test_artifacts_api` /
@@ -235,6 +238,104 @@ async def iter_sse_lines(
             yield line
     finally:
         await lines.aclose()
+
+
+def _timeout_exception_types() -> tuple[type[BaseException], ...]:
+    """`asyncio.timeout` 的 `TimeoutError` + httpx/httpx2 的 `TimeoutException`。
+
+    `httpx2.ReadTimeout`/`httpx.ReadTimeout` 既不继承内建 `TimeoutError` 也不继承
+    `AssertionError`（#1761）；若某个调用点辅以有限 client timeout，bounded_* 也必须
+    把它转成带等待点的 `AssertionError`。
+    """
+    import importlib
+
+    types: list[type[BaseException]] = [TimeoutError]
+    for module_name in ("httpx", "httpx2"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:  # pragma: no cover - 两个库都是依赖
+            continue
+        exc = getattr(module, "TimeoutException", None)
+        if isinstance(exc, type) and issubclass(exc, BaseException):
+            types.append(exc)
+    return tuple(types)
+
+
+def _validate_timeout(timeout: float) -> None:
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite number")
+
+
+@asynccontextmanager
+async def bounded_stream(
+    client,
+    method: str,
+    url: str,
+    wait_point: str,
+    *,
+    timeout: float = SSE_LINE_TIMEOUT_SECONDS,
+    **kwargs: Any,
+):
+    """`client.stream(...)` 的**入口**（等响应头 `__aenter__`）包单次 deadline。
+
+    #1761：`AsyncClient(timeout=None)` 的 27 处 `client.stream(...)` 入口在服务端不回
+    响应头时永久阻塞；本 helper 只包入口，不包整条流（流内逐行读由 `iter_sse_lines`
+    的 per-read deadline 负责，合法长流不受影响）。超时抛带等待点的 `AssertionError`
+    而不是等 300s 看门狗。
+
+    超时路径不调 `ctx.__aexit__`：生成器在 `__aenter__` 里被取消后再 `athrow` 会抛
+    `RuntimeError: generator didn't stop after athrow()`（httpx2 实测）；被取消的
+    stream 连接由 httpx2 自己关闭，调用方 `client.aclose()` 兜底。
+    """
+    _validate_timeout(timeout)
+    context = client.stream(method, url, **kwargs)
+    try:
+        async with asyncio.timeout(timeout):
+            response = await context.__aenter__()
+    except _timeout_exception_types():
+        raise AssertionError(
+            f"SSE 入口超时（{timeout:g}s 未收到响应头）：等待点「{wait_point}」未到达"
+        ) from None
+    try:
+        yield response
+    finally:
+        await context.__aexit__(None, None, None)
+
+
+async def bounded_post(
+    client,
+    url: str,
+    wait_point: str,
+    *,
+    timeout: float = SSE_LINE_TIMEOUT_SECONDS,
+    **kwargs: Any,
+):
+    """`client.post(...)` 包单次 deadline；超时抛带等待点的 `AssertionError`（#1761）。"""
+    _validate_timeout(timeout)
+    try:
+        async with asyncio.timeout(timeout):
+            return await client.post(url, **kwargs)
+    except _timeout_exception_types():
+        raise AssertionError(
+            f"POST 响应超时（{timeout:g}s 未收到响应）：等待点「{wait_point}」未到达"
+        ) from None
+
+
+async def bounded_aread(
+    response,
+    wait_point: str,
+    *,
+    timeout: float = SSE_LINE_TIMEOUT_SECONDS,
+):
+    """`response.aread()` 包单次 deadline；超时抛带等待点的 `AssertionError`（#1761）。"""
+    _validate_timeout(timeout)
+    try:
+        async with asyncio.timeout(timeout):
+            return await response.aread()
+    except _timeout_exception_types():
+        raise AssertionError(
+            f"响应体读超时（{timeout:g}s 无新字节）：等待点「{wait_point}」未到达"
+        ) from None
 
 
 def create_session(

@@ -48,8 +48,9 @@ async def _start_run_and_read_first_delta(port: int) -> str:
     session_id = None
     client = httpx2.AsyncClient(timeout=None)
     try:
-        async with client.stream(
-            "POST", f"http://127.0.0.1:{port}/api/sessions",
+        async with harness.bounded_stream(
+            client, "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首帧 session_id + 首个 text/delta",
             json={"task": "慢任务"},
         ) as response:
             assert response.status_code == 200

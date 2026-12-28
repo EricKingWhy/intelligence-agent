@@ -58,9 +58,11 @@ async def test_http_200_approval_survives_barrier_kill_and_startup_recovery(
         assert ready.startswith("READY:"), ready
         port = int(ready.partition(":")[2])
 
-        async with httpx.AsyncClient(timeout=None) as client, client.stream(
+        async with httpx.AsyncClient(timeout=None) as client, harness.bounded_stream(
+            client,
             "POST",
             f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested（取 session_id/approval_id）",
             json={
                 "task": "等待一次高危工具审批",
                 "permission_mode": "workspace-write",
