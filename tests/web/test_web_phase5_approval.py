@@ -92,8 +92,10 @@ async def test_interactive_approval_pauses_and_resolves(tmp_path, monkeypatch):
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         approval_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             assert response.status_code == 200
@@ -147,8 +149,10 @@ async def test_approve_unknown_id_404(tmp_path, monkeypatch):
         # 先建一个交互式 session（触发 queue 注册）
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(
@@ -186,8 +190,10 @@ async def test_approve_already_resolved_409(tmp_path, monkeypatch):
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         approval_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(
@@ -252,8 +258,10 @@ async def test_auto_approve_mode_skips_queue(tmp_path, monkeypatch):
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         saw_approval_event = False
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 终态 run/completed 或 run/failed",
             json={"task": "跑 bash", "auto_approve": True},  # 显式 opt-in auto-approve
         ) as response:
             async for line in harness.iter_sse_lines(

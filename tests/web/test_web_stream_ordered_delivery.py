@@ -90,10 +90,13 @@ async def _collect(port: int, path: str, body: dict | None) -> list[dict]:
     frames: list[dict] = []
     client = httpx2.AsyncClient(timeout=None)
     try:
+        wait_point = f"{'POST' if body is not None else 'GET'} {path} 重放 SSE 到流结束"
         if body is not None:
-            context = client.stream("POST", f"http://127.0.0.1:{port}{path}", json=body)
+            context = harness.bounded_stream(
+                client, "POST", f"http://127.0.0.1:{port}{path}", wait_point, json=body)
         else:
-            context = client.stream("GET", f"http://127.0.0.1:{port}{path}")
+            context = harness.bounded_stream(
+                client, "GET", f"http://127.0.0.1:{port}{path}", wait_point)
         async with context as response:
             assert response.status_code == 200
             async for line in harness.iter_sse_lines(
@@ -122,8 +125,9 @@ class _Follow:
 
         client = httpx2.AsyncClient(timeout=None)
         try:
-            async with client.stream(
-                "GET", f"http://127.0.0.1:{self.port}{self.path}"
+            async with harness.bounded_stream(
+                client, "GET", f"http://127.0.0.1:{self.port}{self.path}",
+                f"GET {self.path} follow=1 入口（等响应头）",
             ) as response:
                 self.status = response.status_code
                 if response.status_code != 200:
@@ -186,8 +190,9 @@ async def _start_run_background(port: int, session_id: str) -> asyncio.Task:
     async def drain() -> None:
         client = httpx2.AsyncClient(timeout=None)
         try:
-            async with client.stream(
-                "POST", f"http://127.0.0.1:{port}/api/sessions/{session_id}/messages",
+            async with harness.bounded_stream(
+                client, "POST", f"http://127.0.0.1:{port}/api/sessions/{session_id}/messages",
+                f"POST /api/sessions/{session_id}/messages 到 run/completed 或 run/failed",
                 json={"content": "hi", "mode": "queue"},
             ) as response:
                 assert response.status_code == 200

@@ -93,8 +93,9 @@ async def _read_until(line_marker: str, port: int) -> None:
 
     client = httpx2.AsyncClient(timeout=None)
     try:
-        async with client.stream(
-            "POST", f"http://127.0.0.1:{port}/api/sessions",
+        async with harness.bounded_stream(
+            client, "POST", f"http://127.0.0.1:{port}/api/sessions",
+            f"POST /api/sessions SSE 流出现标记 {line_marker!r}（随后立刻断连）",
             json={"task": "慢任务", "auto_approve": True},
         ) as response:
             assert response.status_code == 200

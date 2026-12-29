@@ -94,10 +94,15 @@ async def _collect(port: int, path: str, body: dict | None,
     frames: list[dict] = []
     client = httpx2.AsyncClient(timeout=None)
     try:
+        wait_point = (
+            f"{'POST' if body is not None else 'GET'} {path} SSE 到 stop_types / stop_if / max_frames 或流结束"
+        )
         if body is not None:
-            context = client.stream("POST", f"http://127.0.0.1:{port}{path}", json=body)
+            context = harness.bounded_stream(
+                client, "POST", f"http://127.0.0.1:{port}{path}", wait_point, json=body)
         else:
-            context = client.stream("GET", f"http://127.0.0.1:{port}{path}")
+            context = harness.bounded_stream(
+                client, "GET", f"http://127.0.0.1:{port}{path}", wait_point)
         async with context as response:
             assert response.status_code == 200
             async for line in harness.iter_sse_lines(
@@ -380,8 +385,9 @@ async def test_truncated_branch_leaves_no_subscriber(tmp_path, monkeypatch):
         # 起 run 但立刻断开（detached 仍在途）——与 WS 那条用例同一手法。
         import httpx2
 
-        async with httpx2.AsyncClient(timeout=None) as client, client.stream(
-            "POST", f"http://127.0.0.1:{port}/api/sessions",
+        async with httpx2.AsyncClient(timeout=None) as client, harness.bounded_stream(
+            client, "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首帧 session_id",
             json={"task": "慢任务"},
         ) as response:
             session_id = None

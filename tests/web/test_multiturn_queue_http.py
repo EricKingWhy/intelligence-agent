@@ -67,13 +67,18 @@ async def _collect_stream(port: int, method: str, path: str,
     frames: list[dict] = []
     client = httpx2.AsyncClient(timeout=None)
     try:
+        wait_point = f"{method} {path} 终态 run/completed 或 run/failed"
         if body is not None:
-            context = client.stream(method, f"http://127.0.0.1:{port}{path}", json=body)
+            context = harness.bounded_stream(
+                client, method, f"http://127.0.0.1:{port}{path}", wait_point, json=body)
         else:
-            context = client.stream(method, f"http://127.0.0.1:{port}{path}")
+            context = harness.bounded_stream(
+                client, method, f"http://127.0.0.1:{port}{path}", wait_point)
         async with context as response:
             if response.status_code != 200:
-                await response.aread()
+                await harness.bounded_aread(
+                    response, f"{method} {path} 非 200 响应体",
+                )
             assert response.status_code == 200, response.text
             async for line in harness.iter_sse_lines(
                 response, f"{method} {path} 终态 run/completed 或 run/failed",

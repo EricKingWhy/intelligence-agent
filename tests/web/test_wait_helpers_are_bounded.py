@@ -11,6 +11,8 @@
 
 本文件用**替身 ws 与 SSE 响应**直接钉这些语义（不启服务器，跑得快且不怕负载）：
 被违反时必须在有限时间内抛出、且错误里带得出等待点，而不是返回半截结果。
+例外：#1761 的 3 个 `bounded_*` 反控起本地 TCP 替身 `_HangingHttpServer`
+（`127.0.0.1` 随机端口）以覆盖真实的「等响应头 / 等 body」回流路径，其余用例仍不启服务器。
 
 变异判据（改完必须复跑，见回报）：
 
@@ -25,6 +27,10 @@
 - `iter_sse_lines`：去掉单次 `anext` 外层的 `async with asyncio.timeout(timeout)`
   （#1746），本文件的静默 SSE 反控用例必须挂死并被外层 pytest test_timeout
   杀掉（不是 0.3s 内 AssertionError）；恢复 deadline 后转绿。
+- `bounded_stream`/`bounded_post`/`bounded_aread`（#1761）：去掉任一 helper 的
+  `async with asyncio.timeout(timeout)` 层，对应反控节点（永不回响应头 / 永不回
+  body 的本地 TCP 夹具）必须挂死并被 `pytest -o test_timeout=4` 的看门狗以
+  `[test-timeout]` 杀掉（rc=1）；恢复 deadline 后转绿。
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from typing import Self
 
 import pytest
 
@@ -259,3 +266,175 @@ async def test_iter_sse_lines_rejects_non_positive_or_infinite_timeout() -> None
                 _ScriptedSseResponse([]), "非法 deadline", timeout=bad
             ):
                 pass  # pragma: no cover
+
+
+class _HangingHttpServer:
+    """本地 TCP 替身：按 `mode` 在响应不同阶段挂住（#1761 反控夹具）。
+
+    - `never_headers`：读完请求头后**永不回响应头**（`bounded_stream` 入口 /
+      `bounded_post` 等响应）。
+    - `never_body`：立刻回 200 + `Content-Length`，**永不回 body**
+      （`bounded_aread` 等响应体）。
+
+    记录 `accepted`（接受连接事件）与 `closed`（客户端关连接事件）：`closed` 置位
+    可证超时路径确实关掉了底层连接，而不是留着一条悬空 TCP 连接等进程退出。
+    """
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.accepted = asyncio.Event()
+        self.closed = asyncio.Event()
+        self._server: asyncio.AbstractServer | None = None
+        self.port = 0
+
+    async def __aenter__(self) -> Self:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.accepted.set()
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            if self.mode == "never_body":
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                    b"Content-Length: 100\r\n\r\n"
+                )
+                await writer.drain()
+            # 两种模式都在这里等客户端关连接（读返回 EOF 即关）：超时路径若没关
+            # 连接，本协程会一直挂着、`closed` 不置位，用例超时失败。
+            while await reader.read(1024):
+                pass
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            self.closed.set()
+            writer.close()
+
+
+class _RecordingStreamContext:
+    """`client.stream(...)` 替身：`__aenter__` 永不返回（无响应头），支持 `async with`。"""
+
+    def __init__(self) -> None:
+        self.entered = 0
+        self.exited = 0
+
+    async def __aenter__(self):
+        self.entered += 1
+        await asyncio.sleep(3600)
+
+    async def __aexit__(self, *exc):  # pragma: no cover - 超时路径不会走到
+        self.exited += 1
+
+
+class _FakeClient:
+    """只提供 `stream` 的 client 替身：`stream` 产出 `_RecordingStreamContext`。"""
+
+    def __init__(self) -> None:
+        self.contexts: list[_RecordingStreamContext] = []
+
+    def stream(self, *args, **kwargs):
+        ctx = _RecordingStreamContext()
+        self.contexts.append(ctx)
+        return ctx
+
+
+@pytest.mark.asyncio
+async def test_bounded_stream_fails_within_deadline_when_server_never_sends_headers() -> None:
+    """反控（#1761）：服务端只收请求不回响应头 ⇒ deadline 内 AssertionError 点名等待点。"""
+    import httpx2
+
+    async with (
+        _HangingHttpServer("never_headers") as server,
+        httpx2.AsyncClient(timeout=None) as client,
+    ):
+        started = time.monotonic()
+        with pytest.raises(AssertionError) as excinfo:
+            async with harness.bounded_stream(
+                client, "POST", f"http://127.0.0.1:{server.port}/api/sessions",
+                "POST /api/sessions 首个 tool/approval-requested",
+                timeout=0.3, json={"task": "慢任务"},
+            ):
+                pass  # pragma: no cover - 不会进入流
+        elapsed = time.monotonic() - started
+
+        message = str(excinfo.value)
+        assert elapsed < 5.0, f"bounded_stream 无界：{elapsed:.1f}s 才失败（应 ~0.3s）"
+        assert "POST /api/sessions 首个 tool/approval-requested" in message, message
+        assert server.accepted.is_set(), "夹具没收到请求，反控没测到目标路径"
+        await asyncio.wait_for(server.closed.wait(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_bounded_post_fails_within_deadline_when_server_never_responds() -> None:
+    """反控（#1761）：服务端收请求后不回响应 ⇒ deadline 内 AssertionError 点名等待点。"""
+    import httpx2
+
+    async with (
+        _HangingHttpServer("never_headers") as server,
+        httpx2.AsyncClient(timeout=None) as client,
+    ):
+        started = time.monotonic()
+        with pytest.raises(AssertionError) as excinfo:
+            await harness.bounded_post(
+                client, f"http://127.0.0.1:{server.port}/api/sessions/s1/approve",
+                "POST /api/sessions/s1/approve（批准审批卡）",
+                timeout=0.3, json={"decision": "approve"},
+            )
+        elapsed = time.monotonic() - started
+
+        message = str(excinfo.value)
+        assert elapsed < 5.0, f"bounded_post 无界：{elapsed:.1f}s 才失败（应 ~0.3s）"
+        assert "POST /api/sessions/s1/approve（批准审批卡）" in message, message
+        assert server.accepted.is_set(), "夹具没收到请求，反控没测到目标路径"
+        await asyncio.wait_for(server.closed.wait(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_bounded_aread_fails_within_deadline_when_body_never_arrives() -> None:
+    """反控（#1761）：已回响应头、body 永不回 ⇒ `bounded_aread` deadline 内 AssertionError。"""
+    import httpx2
+
+    async with (
+        _HangingHttpServer("never_body") as server,
+        httpx2.AsyncClient(timeout=None) as client,
+        harness.bounded_stream(
+            client, "GET", f"http://127.0.0.1:{server.port}/api/sessions/s1/events",
+            "GET /api/sessions/s1/events 响应头", timeout=2.0,
+        ) as response,
+    ):
+        started = time.monotonic()
+        with pytest.raises(AssertionError) as excinfo:
+            await harness.bounded_aread(
+                response, "GET /api/sessions/s1/events 非 200 响应体", timeout=0.3,
+            )
+        elapsed = time.monotonic() - started
+
+        message = str(excinfo.value)
+        assert elapsed < 5.0, f"bounded_aread 无界：{elapsed:.1f}s 才失败（应 ~0.3s）"
+        assert "GET /api/sessions/s1/events 非 200 响应体" in message, message
+        assert server.accepted.is_set(), "夹具没收到请求，反控没测到目标路径"
+        await asyncio.wait_for(server.closed.wait(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_bounded_helpers_reject_non_positive_or_infinite_timeout() -> None:
+    """调用方显式给非法 deadline 时立刻报 ValueError，不退化成无界等待。"""
+    for bad in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            async with harness.bounded_stream(
+                _FakeClient(), "POST", "http://127.0.0.1:1/x", "非法 deadline", timeout=bad,
+            ):
+                pass  # pragma: no cover
+        with pytest.raises(ValueError):
+            await harness.bounded_post(
+                _FakeClient(), "http://127.0.0.1:1/x", "非法 deadline", timeout=bad,
+            )
+        with pytest.raises(ValueError):
+            await harness.bounded_aread(_SilentSseResponse(), "非法 deadline", timeout=bad)

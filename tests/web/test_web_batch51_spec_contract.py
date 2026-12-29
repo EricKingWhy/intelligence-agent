@@ -116,8 +116,10 @@ async def test_approval_requested_payload_has_spec_fields(tmp_path, monkeypatch)
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         requested_frame = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             assert response.status_code == 200
@@ -166,8 +168,10 @@ async def test_approve_with_decision_field(tmp_path, monkeypatch):
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         approval_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(
@@ -216,8 +220,10 @@ async def test_approve_session_decision_resolved_for_cacheable_request(tmp_path,
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         approval_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(
@@ -273,8 +279,10 @@ async def test_approve_rejects_disallowed_decision(tmp_path, monkeypatch):
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         approval_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "记个计划", "permission_mode": "read-only"},
         ) as response:
             async for line in harness.iter_sse_lines(
@@ -325,8 +333,10 @@ async def test_approve_invalid_decision_string_422(tmp_path, monkeypatch):
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         approval_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(
@@ -374,8 +384,10 @@ async def test_permission_resolved_event_in_jsonl(tmp_path, monkeypatch):
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         approval_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(
@@ -428,8 +440,10 @@ async def test_approval_queue_gc_after_run_completes(tmp_path, monkeypatch):
         client = httpx2.AsyncClient(timeout=None)
         session_id = None
         approval_id = None
-        async with client.stream(
+        async with harness.bounded_stream(
+            client,
             "POST", f"http://127.0.0.1:{port}/api/sessions",
+            "POST /api/sessions 首个 tool/approval-requested",
             json={"task": "跑 bash", "permission_mode": "workspace-write"},
         ) as response:
             async for line in harness.iter_sse_lines(

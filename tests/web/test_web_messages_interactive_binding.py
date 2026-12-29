@@ -85,7 +85,11 @@ async def _launch(client, url: str, payload: dict) -> tuple[str | None, dict | N
     """
     session_id = None
     approval_frame = None
-    async with client.stream("POST", url, json=payload) as response:
+    async with harness.bounded_stream(
+        client, "POST", url,
+        f"POST {url} 首个 tool/approval-requested（取 session_id/帧）",
+        json=payload,
+    ) as response:
         assert response.status_code == 200, f"POST {url} → {response.status_code}"
         async for line in harness.iter_sse_lines(
             response, f"POST {url} 首个 tool/approval-requested（取 session_id/帧）",
@@ -102,8 +106,10 @@ async def _launch(client, url: str, payload: dict) -> tuple[str | None, dict | N
 
 
 async def _approve(client, base: str, session_id: str, approval_id: str) -> dict:
-    resp = await client.post(
+    resp = await harness.bounded_post(
+        client,
         f"{base}/api/sessions/{session_id}/approve",
+        f"POST /api/sessions/{session_id}/approve（批准审批卡）",
         json={"approval_id": approval_id, "approved": True, "reason": "test"},
     )
     assert resp.status_code == 200, resp.text
@@ -281,8 +287,10 @@ async def test_interactive_lifecycle_permission_change_pending_block_and_cancel(
             assert (await _wait_terminal(store, session_id)).type == "run/completed"
 
             # leg 4：permission changed（此刻无 pending → 200，ADR-0041 D2/D4）
-            resp = await client.post(
+            resp = await harness.bounded_post(
+                client,
                 f"{base}/api/sessions/{session_id}/permission",
+                f"POST /api/sessions/{session_id}/permission（改档）",
                 json={"permission_mode": "workspace-write", "auto_approve": False},
             )
             assert resp.status_code == 200, resp.text
@@ -296,8 +304,10 @@ async def test_interactive_lifecycle_permission_change_pending_block_and_cancel(
             )
             assert approval5, "改档后续聊仍须弹审批卡"
             pending_id = approval5["data"]["approval_id"]
-            resp = await client.post(
+            resp = await harness.bounded_post(
+                client,
                 f"{base}/api/sessions/{session_id}/permission",
+                f"POST /api/sessions/{session_id}/permission（pending 审批禁改档）",
                 json={"permission_mode": "read-only", "auto_approve": False},
             )
             assert resp.status_code == 409, (
@@ -305,7 +315,11 @@ async def test_interactive_lifecycle_permission_change_pending_block_and_cancel(
             )
 
             # leg 6：cancel → run/failed[reason=cancelled] + pending 审批 fail-closed 结清
-            resp = await client.post(f"{base}/api/sessions/{session_id}/cancel")
+            resp = await harness.bounded_post(
+                client,
+                f"{base}/api/sessions/{session_id}/cancel",
+                f"POST /api/sessions/{session_id}/cancel（取消）",
+            )
             assert resp.status_code == 200, resp.text
             assert resp.json()["status"] == "cancelling"
             terminal = await _wait_terminal(store, session_id)

@@ -56,10 +56,15 @@ async def _collect_stream(port: int, method: str, path: str, body: dict | None,
     frames: list[dict] = []
     client = httpx2.AsyncClient(timeout=None)
     try:
+        wait_point = (
+            f"{method} {path} 到 stop_types={sorted(stop_types) if stop_types else None} 或流结束"
+        )
         if body is not None:
-            context = client.stream(method, f"http://127.0.0.1:{port}{path}", json=body)
+            context = harness.bounded_stream(
+                client, method, f"http://127.0.0.1:{port}{path}", wait_point, json=body)
         else:
-            context = client.stream(method, f"http://127.0.0.1:{port}{path}")
+            context = harness.bounded_stream(
+                client, method, f"http://127.0.0.1:{port}{path}", wait_point)
         async with context as response:
             assert response.status_code == 200, f"期望 200，实际 {response.status_code}"
             async for line in harness.iter_sse_lines(
