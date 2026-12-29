@@ -73,7 +73,7 @@ def _run_probe(
 
 def _pid_alive(pid: int) -> bool:
     """父进程侧核查：Linux/Windows 各自查进程表（AC2 要求，不是只看退出码）。"""
-    if sys.platform == "win32":  # pragma: no cover - 本机 Linux，Windows 未取证
+    if sys.platform == "win32":  # pragma: no cover - GH windows-latest runner 上本文件 10 例随三文件 24 passed（run 51973432600），见 docs/agents/verification.md §7；Windows 真机仍未取证
         result = subprocess.run(
             ["tasklist", "/FO", "CSV", "/NH", "/FI", f"PID eq {pid}"],
             capture_output=True, text=True, check=False,
@@ -111,7 +111,7 @@ def _kill_verified_process(pid: int) -> None:
     """父进程收尾：把「应当存活」的探针子进程杀掉，防泄漏。"""
     if not _pid_alive(pid):
         return
-    if sys.platform == "win32":  # pragma: no cover - 同上
+    if sys.platform == "win32":  # pragma: no cover - GH windows-latest runner 上本文件 10 例随三文件 24 passed（run 51973432600），见 docs/agents/verification.md §7；Windows 真机仍未取证
         subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(pid)],
             capture_output=True, check=False,
@@ -174,7 +174,7 @@ def test_registered_process_group_descendants_are_killed(
 
     只杀直接子进程的实现（`os.kill(pid, …)`）会在这里留活口——这正是本用例要钉的。
     """
-    if sys.platform == "win32":  # pragma: no cover - Windows 走 taskkill /T，本机取证不了
+    if sys.platform == "win32":  # pragma: no cover - Windows 无 POSIX 进程组语义（GH runner 上按设计早退，见 docs/agents/verification.md §7）；Windows 真机仍未取证
         return
     result = _run_probe(
         tmp_path,
