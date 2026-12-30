@@ -106,6 +106,40 @@ def test_drain_blocking_is_bounded_end_to_end_when_no_frame_ever_arrives() -> No
     assert elapsed < 20.0, f"多轮 drain 累加成无界等待：{elapsed:.1f}s"
 
 
+@pytest.mark.asyncio
+async def test_ws_auth_ws_receive_is_bounded_and_names_its_wait_point(
+    tmp_path, monkeypatch,
+) -> None:
+    """#1765：钉住真实被改行 `test_ws_auth.py` 的 WS 收帧 deadline。
+
+    把 app 里的 `handle_websocket` 换成「accept 后只读不回帧」的静默处理器，
+    并把 `tests/web/test_ws_auth.py._WS_RECEIVE_TIMEOUT_SECONDS` 调成 0.3s，
+    然后**直接 await 真实用例函数**（不复制调用形态）：超时必须抛顶层
+    `AssertionError`（不是 ExceptionGroup）且点名等待点，耗时 < 5.0s。
+    """
+    from tests.web import test_ws_auth
+
+    silent_calls: list[bool] = []
+
+    async def _silent_handle_websocket(websocket, state) -> None:
+        silent_calls.append(True)
+        await websocket.accept()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(
+        "agent_harness.web.websocket.handle_websocket", _silent_handle_websocket
+    )
+    monkeypatch.setattr(test_ws_auth, "_WS_RECEIVE_TIMEOUT_SECONDS", 0.3)
+    started = time.monotonic()
+    with pytest.raises(AssertionError) as excinfo:
+        await test_ws_auth.test_unauthorized_handshake_starts_no_session_work(tmp_path)
+    elapsed = time.monotonic() - started
+
+    assert silent_calls, "静默处理器没被调用：路径没走到带凭据的连接"
+    assert "pong" in str(excinfo.value), f"失败未点名等待点：{excinfo.value}"
+    assert elapsed < 5.0, f"WS 收帧没有时间界：{elapsed:.1f}s 才返回（应 ~0.3s 失败）"
+
+
 class _RecordingWs:
     """给 `_recv_until` 用的替身：按剧本吐帧，剧本耗尽后静默。
 
