@@ -9,10 +9,14 @@
   空/短列表，失败点无法归因（聚合方案簇 C 的原话：**不能把所有超时都称为假绿**，
   要逐调用方确认判据）。
 
-本文件用**替身 ws 与 SSE 响应**直接钉这些语义（不启服务器，跑得快且不怕负载）：
+本文件用**替身 ws 与 SSE 响应**直接钉这些语义（替身用例不启服务器，跑得快且不怕负载）：
 被违反时必须在有限时间内抛出、且错误里带得出等待点，而不是返回半截结果。
 例外：#1761 的 3 个 `bounded_*` 反控起本地 TCP 替身 `_HangingHttpServer`
-（`127.0.0.1` 随机端口）以覆盖真实的「等响应头 / 等 body」回流路径，其余用例仍不启服务器。
+（`127.0.0.1` 随机端口）以覆盖真实的「等响应头 / 等 body」回流路径；#1765 的
+`test_ws_auth_ws_receive_is_bounded_and_names_its_wait_point` 直接调真实用例函数
+（起真实 uvicorn，随机端口 127.0.0.1）以走真实 httpx2 anyio TaskGroup 路径。
+只有 #1765 这条起真实服务：墙钟上界用宽值 30s（与 `tests/web/test_metrics.py:400`
+先例同值，含服务起停；挂死路径是 300s 看门狗），其余用例仍不启服务器。
 
 变异判据（改完必须复跑，见回报）：
 
@@ -31,6 +35,11 @@
   `async with asyncio.timeout(timeout)` 层，对应反控节点（永不回响应头 / 永不回
   body 的本地 TCP 夹具）必须挂死并被 `pytest -o test_timeout=4` 的看门狗以
   `[test-timeout]` 杀掉（rc=1）；恢复 deadline 后转绿。
+- `tests/web/test_ws_auth.py:461-463`（#1765）：去掉 `asyncio.wait_for` 改回裸
+  `await ws.receive_text()`，本文件的
+  `test_ws_auth_ws_receive_is_bounded_and_names_its_wait_point` 必须挂死并被
+  `pytest -o test_timeout=10` 的看门狗以 `[test-timeout]` 杀掉（rc=1）；恢复
+  deadline 后转绿。
 """
 
 from __future__ import annotations
@@ -115,7 +124,8 @@ async def test_ws_auth_ws_receive_is_bounded_and_names_its_wait_point(
     把 app 里的 `handle_websocket` 换成「accept 后只读不回帧」的静默处理器，
     并把 `tests/web/test_ws_auth.py._WS_RECEIVE_TIMEOUT_SECONDS` 调成 0.3s，
     然后**直接 await 真实用例函数**（不复制调用形态）：超时必须抛顶层
-    `AssertionError`（不是 ExceptionGroup）且点名等待点，耗时 < 5.0s。
+    `AssertionError`（不是 ExceptionGroup）且点名等待点，耗时 < 30.0s
+    （含真实 uvicorn 起停；挂死路径是 300s 看门狗）。
     """
     from tests.web import test_ws_auth
 
@@ -137,7 +147,11 @@ async def test_ws_auth_ws_receive_is_bounded_and_names_its_wait_point(
 
     assert silent_calls, "静默处理器没被调用：路径没走到带凭据的连接"
     assert "pong" in str(excinfo.value), f"失败未点名等待点：{excinfo.value}"
-    assert elapsed < 5.0, f"WS 收帧没有时间界：{elapsed:.1f}s 才返回（应 ~0.3s 失败）"
+    # 真实 uvicorn 起停 ~3s 且并发敏感（终审 P2-1 实测 3 并发 >5s）；上界与
+    # tests/web/test_metrics.py:400 先例同值 30s，挂死路径是 300s 看门狗。
+    assert elapsed < 30.0, (
+        f"WS 收帧用例未在有界时间内返回（含真实服务起停）：{elapsed:.1f}s"
+    )
 
 
 class _RecordingWs:
