@@ -1,0 +1,161 @@
+{
+  "schema": 1,
+  "gate": "gate0",
+  "recorded_at": "2026-12-30T20:34:42+00:00",
+  "sha": "0ba21ed1c4e9472eed7b370ca2a6a3f12e33edf6",
+  "tree": "9c947919af99cec07a1c674ca90d09f47202e5a7",
+  "argv": [],
+  "result": "PASS",
+  "passed": 7,
+  "total": 7,
+  "failed": [],
+  "env_failures": [],
+  "wall_seconds": 102.92,
+  "budget_seconds": 60.0,
+  "lane_timeout_seconds": 300.0,
+  "tool_versions": {
+    "git": "git version 2.43.0",
+    "python": "Python 3.13.16",
+    "ruff": "ruff 0.17.2",
+    "node": "v24.22.1",
+    "oxlint": "Version: 1.85.0",
+    "tsc": "Version 6.0.3"
+  },
+  "scope": {
+    "covers": "gate0.py 的机械车道（见 lanes）",
+    "does_not_cover": [
+      "AGENTS.md §14.10 的集成前**完整**门禁重车道：pytest-full / pytest-clean / vitest / build / e2e / live",
+      "两轴独立审查与 Runtime Verification 的人工判据"
+    ]
+  },
+  "affected": null,
+  "worktree": {
+    "tracked_matches_head": true,
+    "untracked": [],
+    "untracked_total": 0
+  },
+  "lanes": [
+    {
+      "name": "diff-check",
+      "desc": "git diff --check",
+      "status": "PASS",
+      "rc": 0,
+      "seconds": 0.27,
+      "cwd": ".",
+      "argv": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "command": "git diff --check"
+    },
+    {
+      "name": "ruff",
+      "desc": "ruff check .",
+      "status": "PASS",
+      "rc": 0,
+      "seconds": 0.11,
+      "cwd": ".",
+      "argv": [
+        "./.venv/bin/ruff",
+        "check",
+        "."
+      ],
+      "command": "./.venv/bin/ruff check ."
+    },
+    {
+      "name": "oxlint",
+      "desc": "oxlint（web/）",
+      "status": "PASS",
+      "rc": 0,
+      "seconds": 1.5,
+      "cwd": "web",
+      "argv": [
+        "/usr/bin/node",
+        "node_modules/oxlint/bin/oxlint"
+      ],
+      "command": "/usr/bin/node node_modules/oxlint/bin/oxlint"
+    },
+    {
+      "name": "tsc",
+      "desc": "tsc -b（web/，类型检查；不含 vite build）",
+      "status": "PASS",
+      "rc": 0,
+      "seconds": 18.67,
+      "cwd": "web",
+      "argv": [
+        "/usr/bin/node",
+        "node_modules/typescript/bin/tsc",
+        "-b"
+      ],
+      "command": "/usr/bin/node node_modules/typescript/bin/tsc -b"
+    },
+    {
+      "name": "stylelint",
+      "desc": "stylelint（web/src 的 CSS：禁颜色字面量）",
+      "status": "PASS",
+      "rc": 0,
+      "seconds": 1.05,
+      "cwd": "web",
+      "argv": [
+        "/usr/bin/node",
+        "node_modules/stylelint/bin/stylelint.mjs",
+        "--config",
+        "stylelint.config.mjs",
+        "src/**/*.css"
+      ],
+      "command": "/usr/bin/node node_modules/stylelint/bin/stylelint.mjs --config stylelint.config.mjs src/**/*.css"
+    },
+    {
+      "name": "guards",
+      "desc": "pytest 机械守卫：生成物同步 + 验证映射 + 索引可执行位 + 收据锚点 + e2e 选测 + CI 3.14（7 文件）",
+      "status": "PASS",
+      "rc": 0,
+      "seconds": 43.35,
+      "cwd": ".",
+      "argv": [
+        "./.venv/bin/python",
+        "-m",
+        "pytest",
+        "tests/test_event_types_generated.py",
+        "tests/test_event_vocabulary_generated.py",
+        "tests/test_verification_map.py",
+        "tests/test_exec_bit_matches_shebang.py",
+        "tests/tooling/test_gate0_bootstrap_anchor.py",
+        "tests/tooling/test_e2e_scope.py",
+        "tests/tooling/test_ci_python314_validation.py",
+        "-q",
+        "-p",
+        "no:randomly",
+        "-p",
+        "no:cacheprovider"
+      ],
+      "command": "./.venv/bin/python -m pytest tests/test_event_types_generated.py tests/test_event_vocabulary_generated.py tests/test_verification_map.py tests/test_exec_bit_matches_shebang.py tests/tooling/test_gate0_bootstrap_anchor.py tests/tooling/test_e2e_scope.py tests/tooling/test_ci_python314_validation.py -q -p no:randomly -p no:cacheprovider",
+      "env": {
+        "PYTHONPATH": "",
+        "PYTHONUTF8": "1"
+      }
+    },
+    {
+      "name": "coverage",
+      "desc": "覆盖闸门 check_review_coverage.py",
+      "status": "PASS",
+      "rc": 0,
+      "seconds": 9.98,
+      "cwd": ".",
+      "argv": [
+        "./.venv/bin/python",
+        "scripts/check_review_coverage.py"
+      ],
+      "command": "./.venv/bin/python scripts/check_review_coverage.py"
+    }
+  ],
+  "review_ledger": {
+    "sha256": "191232b23ae9393b24943cd76e98e0735294d81ed7b93d96c85e4db83419efc9",
+    "coverage": {
+      "base": "09ca47a12c45bf273e46494be0fedef143cd89d3",
+      "total": 8213,
+      "covered": 7986
+    }
+  }
+}

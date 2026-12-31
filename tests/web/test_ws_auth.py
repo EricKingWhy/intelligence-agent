@@ -53,6 +53,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from datetime import UTC, datetime, timedelta
@@ -72,6 +73,7 @@ from agent_harness.web.app import (
 from tests.web import _harness as harness
 
 _SECRET = "ws-auth-test-signing-secret-at-least-32-chars"
+_WS_RECEIVE_TIMEOUT_SECONDS = 5.0
 
 
 def _token(secret: str = _SECRET, *, expires_in: int | None = 600) -> str:
@@ -450,12 +452,23 @@ async def test_unauthorized_handshake_starts_no_session_work(tmp_path: Path) -> 
                 f"http://127.0.0.1:{port}/api/health"
             )).status_code == 200
             # ③ 带凭据：建连成功且既有协议行为不变
-            async with client.websocket(
-                f"ws://127.0.0.1:{port}/api/ws",
-                headers={"Authorization": f"Bearer {_token()}"},
-            ) as ws:
-                await ws.send_text(json.dumps({"type": "ping"}))
-                assert json.loads(await ws.receive_text())["type"] == "pong"
+            try:
+                async with client.websocket(
+                    f"ws://127.0.0.1:{port}/api/ws",
+                    headers={"Authorization": f"Bearer {_token()}"},
+                ) as ws:
+                    await ws.send_text(json.dumps({"type": "ping"}))
+                    raw = await asyncio.wait_for(
+                        ws.receive_text(), timeout=_WS_RECEIVE_TIMEOUT_SECONDS
+                    )
+                    assert json.loads(raw)["type"] == "pong"
+            except* TimeoutError:
+                # httpx2 的 async with 会把块内异常包成 ExceptionGroup；转译在块外
+                # 才能得到顶层 AssertionError（#1765）。
+                raise AssertionError(
+                    "等待点「带凭据连接等 ping→pong 的 pong 响应帧」超时："
+                    f"{_WS_RECEIVE_TIMEOUT_SECONDS}s 内未收到 pong"
+                ) from None
     finally:
         await _shutdown(server, serve_task)
 
