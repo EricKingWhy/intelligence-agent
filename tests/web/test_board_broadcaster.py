@@ -41,6 +41,7 @@ from agent_harness.session import JsonlSessionStore, Session
 from agent_harness.session.task import apply_task_definition
 from agent_harness.web.app import create_app
 from agent_harness.web.board import PUBLISH_THROTTLE_MS, BoardBroadcaster
+from tests.web import _harness as harness
 
 #: 突发间隔：10 条 × 20ms = 200ms，整体落在同一个 250ms 窗口内。
 _BURST_INTERVAL_S = 0.02
@@ -70,57 +71,9 @@ async def _drain(queue: asyncio.Queue) -> list[dict]:
     return frames
 
 
-def _receive_text_in_portal(ws, timeout: float) -> str:
-    """Apply an async timeout while the TestClient portal is responsive."""
-    portal = getattr(ws, "portal", None)
-    if portal is None:
-        raise AssertionError("WebSocket test session has no portal")
-    send_rx = getattr(ws, "_send_rx", None)
-    if send_rx is None:
-        raise AssertionError("WebSocket test session has no receive stream")
-
-    async def bounded_receive() -> str:
-        message = await asyncio.wait_for(send_rx.receive(), timeout)
-        ws._raise_on_close(message)
-        return message["text"]
-
-    try:
-        return portal.call(bounded_receive)
-    except TimeoutError:
-        raise AssertionError(f"WebSocket receive timed out after {timeout:g}s") from None
-
-
 def _receive_text_within(ws, timeout: float) -> str:
-    """Keep the caller bounded if the portal itself cannot service its timeout.
-
-    Starlette's private ``portal``, ``_send_rx`` and ``_raise_on_close`` members are
-    used here; re-check this helper when upgrading Starlette. A permanently blocked
-    portal cannot cancel the daemon worker's synchronous ``portal.call``. Tests that
-    exercise that case must run in a child process supervised and terminated by the
-    pytest parent.
-    """
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be a positive finite number")
-
-    result: queue.Queue[str | Exception] = queue.Queue(maxsize=1)
-
-    def receive() -> None:
-        try:
-            result.put(_receive_text_in_portal(ws, timeout * 0.8))
-        except Exception as exc:  # noqa: BLE001 - propagate receive failures
-            result.put(exc)
-
-    worker = threading.Thread(target=receive, daemon=True, name="board-receive")
-    worker.start()
-    try:
-        outcome = result.get(timeout=timeout)
-    except queue.Empty:
-        raise AssertionError(
-            f"WebSocket receive exceeded its {timeout:g}s wall-clock deadline"
-        ) from None
-    if isinstance(outcome, Exception):
-        raise outcome
-    return outcome
+    """兼容薄包装（#1766）：实现在 `tests/web/_harness.py::bounded_ws_receive`。"""
+    return harness.bounded_ws_receive(ws, timeout=timeout, wait_point="board 流收帧")
 
 
 def _send_text_within(ws, text: str, timeout: float) -> None:

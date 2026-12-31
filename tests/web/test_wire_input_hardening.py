@@ -42,6 +42,7 @@ from fastapi.testclient import TestClient
 from agent_harness.config import Settings
 from agent_harness.web.app import create_app
 from agent_harness.web.wire_safety import BODY_MAX_DEPTH
+from tests.web import _harness as harness
 
 JSON_HDR = {"content-type": "application/json"}
 
@@ -295,7 +296,9 @@ def _ws_deep_frame(
 def _recv_ws_frame(ws) -> dict:
     """收一帧业务帧，跳过服务端心跳 ``server_ping``（默认 2s 一次，正常不出现）。"""
     for _ in range(10):
-        frame = json.loads(ws.receive_text())
+        frame = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS 业务帧（跳过 server_ping）")
+        )
         if frame.get("type") != "server_ping":
             return frame
     raise AssertionError("连续多帧都是 server_ping，未收到业务帧")
