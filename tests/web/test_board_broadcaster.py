@@ -41,7 +41,7 @@ from agent_harness.session import JsonlSessionStore, Session
 from agent_harness.session.task import apply_task_definition
 from agent_harness.web.app import create_app
 from agent_harness.web.board import PUBLISH_THROTTLE_MS, BoardBroadcaster
-from tests.web._harness import bounded_ws_receive
+from tests.web import _harness as harness
 
 #: 突发间隔：10 条 × 20ms = 200ms，整体落在同一个 250ms 窗口内。
 _BURST_INTERVAL_S = 0.02
@@ -73,7 +73,7 @@ async def _drain(queue: asyncio.Queue) -> list[dict]:
 
 def _receive_text_within(ws, timeout: float) -> str:
     """兼容薄包装（#1766）：实现在 `tests/web/_harness.py::bounded_ws_receive`。"""
-    return bounded_ws_receive(ws, timeout=timeout, wait_point="board 流收帧")
+    return harness.bounded_ws_receive(ws, timeout=timeout, wait_point="board 流收帧")
 
 
 def _send_text_within(ws, text: str, timeout: float) -> None:

@@ -20,8 +20,9 @@
 
 变异判据（改完必须复跑，见回报）：
 
-- `_receive_text_within`：去掉 **worker 线程 + `result.get(timeout=…)`** 那层（内层
-  `wait_for` 只挡得住"portal 还能跑"的情况，portal 本身卡死时它是冗余的），
+- `bounded_ws_receive`（共享实现现在 `tests/web/_harness.py`；board 的
+  `_receive_text_within` 仅为薄包装）：去掉 **worker 线程 + `result.get(timeout=…)`**
+  那层（内层 `wait_for` 只挡得住"portal 还能跑"的情况，portal 本身卡死时它是冗余的），
   `tests/web/test_board_broadcaster.py` 的
   `test_pong_wait_is_bounded_when_portal_loop_stalls` /
   `test_permanent_portal_stall_is_confined_to_a_supervised_child[receive…]` 必须红。
@@ -40,11 +41,15 @@
   `test_ws_auth_ws_receive_is_bounded_and_names_its_wait_point` 必须挂死并被
   `pytest -o test_timeout=10` 的看门狗以 `[test-timeout]` 杀掉（rc=1）；恢复
   deadline 后转绿。
-- `bounded_ws_receive`（#1766，`tests/web/_harness.py`）：拿掉外层
-  `result.get(timeout=…)` 或把超时改极大（如 3600），本文件的
+- `bounded_ws_receive`（#1766，`tests/web/_harness.py`）：把超时改极大（如 3600，内/
+  外两层同时失效）或同时拿掉内层 `wait_for` 与外层 `result.get(timeout=…)`，本文件的
   `test_bounded_ws_receive_fails_within_deadline_when_ws_stays_silent` 必须挂死并被
   `pytest -o test_timeout=4` 的看门狗以 `[test-timeout]` 杀掉（rc=1）；恢复
-  deadline 后同命令转绿。（`_SilentWs` 无 `receive_text` 方法，换回裸
+  deadline 后同命令转绿。**仅**拿掉外层 `result.get(timeout=…)` 时本文件不杀这一支
+  （`_FakePortal.call` = `asyncio.run`，内层 `wait_for(0.8×timeout)` 自己就能有界返回，
+  实测 1 passed）：该支由 `test_board_broadcaster.py` 的
+  `test_permanent_portal_stall_is_confined_to_a_supervised_child[receive…]` 钉住
+  （其替身 portal 会卡死）。（`_SilentWs` 无 `receive_text` 方法，换回裸
   `ws.receive_text()` 会 `AttributeError` 秒红而非挂死，不作为变异候选。）
 """
 

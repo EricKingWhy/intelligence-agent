@@ -7,9 +7,8 @@ deadline，超时抛带等待点的 AssertionError）、#1761 的入口/非流�
 带等待点的 AssertionError）与 #1766 的同步 WS 收帧有界包装
 `bounded_ws_receive`（上移自 `test_board_broadcaster.py` 的
 `_receive_text_within`，保留 `board-receive` worker 线程名）。只收容证实等价的
-实现；带专属
-monkeypatch / 请求载荷差异的文件保留一层薄 wrapper，调用点不动（差异逐组记在
-`docs/1534-test-harness-cohesion.md`）。
+实现；带专属 monkeypatch / 请求载荷差异的文件保留一层薄 wrapper，调用点不动
+（差异逐组记在 `docs/1534-test-harness-cohesion.md`）。
 
 回收边界：本模块只负责**调用方 teardown 路径**（启动失败 / 断言失败 / 取消时
 经 try/finally + `shutdown_test_server` 真实回收 serve_task 与 lifespan task）。
@@ -367,8 +366,8 @@ def _receive_text_in_portal(ws, timeout: float, wait_point: str) -> str:
         return portal.call(bounded_receive)
     except TimeoutError:
         raise AssertionError(
-            f"WebSocket receive timed out（{timeout:g}s wall-clock deadline）："
-            f"等待点「{wait_point}」未到达"
+            f"WebSocket receive timed out（{timeout:g}s async receive deadline，"
+            f"内层 0.8× 预算）：等待点「{wait_point}」未到达"
         ) from None
 
 
@@ -390,7 +389,7 @@ def bounded_ws_receive(
 
     上移自 `test_board_broadcaster.py`（#1305 的 `_receive_text_within` /
     `_receive_text_in_portal`）：worker 线程名 `"board-receive"` 是该文件外部契约
-    （`:221` / `:314` / `:379` 按名判存活），不得改名。
+    （test_board_broadcaster.py:174 / :267 / :332 按名判存活），不得改名。
 
     Starlette's private ``portal``, ``_send_rx`` and ``_raise_on_close`` members are
     used here; re-check this helper when upgrading Starlette. A permanently blocked
