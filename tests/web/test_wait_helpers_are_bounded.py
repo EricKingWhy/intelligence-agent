@@ -40,6 +40,12 @@
   `test_ws_auth_ws_receive_is_bounded_and_names_its_wait_point` 必须挂死并被
   `pytest -o test_timeout=10` 的看门狗以 `[test-timeout]` 杀掉（rc=1）；恢复
   deadline 后转绿。
+- `bounded_ws_receive`（#1766，`tests/web/_harness.py`）：拿掉外层
+  `result.get(timeout=…)` 或把超时改极大（如 3600），本文件的
+  `test_bounded_ws_receive_fails_within_deadline_when_ws_stays_silent` 必须挂死并被
+  `pytest -o test_timeout=4` 的看门狗以 `[test-timeout]` 杀掉（rc=1）；恢复
+  deadline 后同命令转绿。（`_SilentWs` 无 `receive_text` 方法，换回裸
+  `ws.receive_text()` 会 `AttributeError` 秒红而非挂死，不作为变异候选。）
 """
 
 from __future__ import annotations
@@ -83,6 +89,57 @@ class _SilentWs:
 
     def _raise_on_close(self, message) -> None:  # pragma: no cover - 不会走到
         raise AssertionError(f"不该收到消息：{message!r}")
+
+
+class _SingleFrameSendRx:
+    """`_send_rx` 替身：一次 `receive()` 立刻返回一帧文本消息。"""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    async def receive(self):
+        return {"type": "websocket.send", "text": self._text}
+
+
+class _SingleFrameWs:
+    """正常出帧的 ws 替身（同步 TestClient 接口，供 `bounded_ws_receive` 正常路径）。"""
+
+    def __init__(self, text: str) -> None:
+        self.portal = _FakePortal()
+        self._send_rx = _SingleFrameSendRx(text)
+
+    def _raise_on_close(self, message) -> None:
+        assert message["type"] != "websocket.close", message
+
+
+def test_bounded_ws_receive_fails_within_deadline_when_ws_stays_silent() -> None:
+    """反控（#1766）：永不发帧的同步 ws ⇒ 短 deadline 内 AssertionError 且点名等待点。"""
+    ws = _SilentWs()
+    started = time.monotonic()
+    with pytest.raises(AssertionError) as excinfo:
+        harness.bounded_ws_receive(
+            ws, timeout=0.3, wait_point="bounded_ws_receive 静默反控的等待点"
+        )
+    elapsed = time.monotonic() - started
+
+    message = str(excinfo.value)
+    assert elapsed < 5.0, f"bounded_ws_receive 无界：{elapsed:.1f}s 才失败（应 ~0.3s）"
+    assert "bounded_ws_receive 静默反控的等待点" in message, f"未点名等待点：{message}"
+
+
+def test_bounded_ws_receive_returns_text_when_a_frame_arrives() -> None:
+    """正常路径不受影响：`_SingleFrameWs` 立即出帧 ⇒ 原样返回文本。"""
+    text = json.dumps({"type": "pong"})
+    assert harness.bounded_ws_receive(_SingleFrameWs(text), wait_point="正常出帧") == text
+
+
+def test_bounded_ws_receive_rejects_non_positive_or_infinite_timeout() -> None:
+    """非法 deadline（0/负/NaN/inf）立刻 ValueError，不退化成无界读。"""
+    for bad in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            harness.bounded_ws_receive(
+                _SingleFrameWs("{}"), timeout=bad, wait_point="非法 deadline"
+            )
 
 
 def test_read_until_pong_fails_within_a_bound_instead_of_hanging() -> None:

@@ -103,7 +103,9 @@ def _app(tmp_path: Path, *, jwt_secret: str | None = None):
 def _ping_pong(ws) -> str:
     """放行的连接必须是既有 `handle_websocket` 的协议行为（不是被换成了桩）。"""
     ws.send_text(json.dumps({"type": "ping"}))
-    return json.loads(ws.receive_text())["type"]
+    return json.loads(
+        harness.bounded_ws_receive(ws, wait_point="WS 鉴权放行后 ping 的 pong 帧")
+    )["type"]
 
 
 # ── 配置 jwt_secret：fail-closed（验收 1）──────────────────────────────

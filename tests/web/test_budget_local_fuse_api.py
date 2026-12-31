@@ -34,6 +34,7 @@ from langchain_core.messages import AIMessage
 from agent_harness.config import Settings
 from agent_harness.web.app import create_app
 from tests.scripted_model import ScriptedModel
+from tests.web import _harness as harness
 
 _DEFAULT_CEILING = 500
 
@@ -875,10 +876,14 @@ def test_ws_budget_shape_error_returns_error_frame(tmp_path):
             "content": "继续",
             "budget": {"local": {"max_agent_turns": 5, "max_turn": 5}},
         }))
-        payload = json.loads(ws.receive_text())
+        payload = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS 预算形状错误的 error 帧")
+        )
         assert payload["type"] == "error", payload
         ws.send_text(json.dumps({"type": "ping"}))
-        assert json.loads(ws.receive_text())["type"] == "pong"
+        assert json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS 预算形状错误后的 pong 帧")
+        )["type"] == "pong"
 
 
 def test_ws_retired_alias_returns_error_frame(tmp_path):
@@ -898,7 +903,9 @@ def test_ws_retired_alias_returns_error_frame(tmp_path):
             "max_steps": 8,
             "budget": {"local": {"max_agent_turns": 9}},
         }))
-        payload = json.loads(ws.receive_text())
+        payload = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS 退役 max_steps 字段的 error 帧")
+        )
     assert payload["type"] == "error", payload
     assert "max_steps" in payload["message"], payload
     after = [e["type"] for e in client.get(f"/api/sessions/{session_id}/events").json()]

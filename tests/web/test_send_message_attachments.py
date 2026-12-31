@@ -275,7 +275,9 @@ def test_ws_send_message_accepts_attachments(tmp_path: Path) -> None:
                 }
             )
         )
-        payload = json.loads(ws.receive_text())
+        payload = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS send_message 附件帧的 launched 帧")
+        )
         assert payload["type"] == "launched", payload
         # 在连接上下文内等 durable 落盘：退出上下文会停掉该连接的 loop，
         # 尚未写出 user/message 的 run 任务无法再落盘（#1753）。
@@ -299,7 +301,9 @@ def test_ws_send_message_rejects_non_list_attachments(tmp_path: Path) -> None:
                 }
             )
         )
-        payload = json.loads(ws.receive_text())
+        payload = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS 非列表 attachments 的 error 帧")
+        )
 
     assert payload["type"] == "error", payload
 
@@ -320,7 +324,9 @@ def test_ws_send_message_rejects_unknown_attachment(tmp_path: Path) -> None:
                 }
             )
         )
-        payload = json.loads(ws.receive_text())
+        payload = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS 未知 attachment 的 error 帧")
+        )
 
     assert payload["type"] == "error", payload
     # 校验失败发生在任何落盘之前：事件流里没有引用。

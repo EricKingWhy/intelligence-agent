@@ -24,6 +24,7 @@ from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
 from agent_harness.web.app import RunBudgetRequest, SessionBudgetRequest
+from tests.web import _harness as harness
 from tests.web.test_budget_local_fuse_api import _create_idle_session, _web
 from tests.web.test_run_pause_resume_api import (
     _events,
@@ -217,7 +218,9 @@ def test_ws_rejects_oversize_session_ceiling_without_budget_write(tmp_path):
             "content": "继续",
             "budget": {"session": {"max_total_tokens": OVERSIZE}},
         }))
-        payload = json.loads(ws.receive_text())
+        payload = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS 超大 session ceiling 的 error 帧")
+        )
 
     assert payload["type"] == "error", payload
     assert _events(client, session_id) == before

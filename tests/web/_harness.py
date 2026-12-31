@@ -2,9 +2,12 @@
 
 按**等价生命周期**收容重复 helper：起服务（启动 deadline + 启动失败 reap）、
 拆服务、建会话，以及 #1746 的 SSE 有界读辅助器 `iter_sse_lines`（单次读
-deadline，超时抛带等待点的 AssertionError）与 #1761 的入口/非流读有界包装
+deadline，超时抛带等待点的 AssertionError）、#1761 的入口/非流读有界包装
 （`bounded_stream`/`bounded_post`/`bounded_aread`: 单次等待 deadline，超时抛
-带等待点的 AssertionError）。只收容证实等价的实现；带专属
+带等待点的 AssertionError）与 #1766 的同步 WS 收帧有界包装
+`bounded_ws_receive`（上移自 `test_board_broadcaster.py` 的
+`_receive_text_within`，保留 `board-receive` worker 线程名）。只收容证实等价的
+实现；带专属
 monkeypatch / 请求载荷差异的文件保留一层薄 wrapper，调用点不动（差异逐组记在
 `docs/1534-test-harness-cohesion.md`）。
 
@@ -18,6 +21,8 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import queue
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -31,6 +36,9 @@ DATA_PREFIX = "data:"
 #: 秒下发一条 keepalive 注释帧（`src/agent_harness/web/app.py::SSE_PING_INTERVAL_SECONDS`），
 #: 10s = 连续 5 个 ping 周期没有任何字节到达才判定读挂死。
 SSE_LINE_TIMEOUT_SECONDS = 10.0
+
+#: 同步 WS 单次收帧的等待上限（秒），与 `SSE_LINE_TIMEOUT_SECONDS` 同值。
+WS_RECEIVE_TIMEOUT_SECONDS = 10.0
 
 #: 起服务的总 deadline。取代 15 份裸 `for _ in range(100): sleep(0.05)`：那些
 #: 写法起不来时只 `assert server.started`，既无归因也不 reap 已经起来的任务。
@@ -339,6 +347,79 @@ async def bounded_aread(
         raise AssertionError(
             f"响应体读超时（{timeout:g}s 无新字节）：等待点「{wait_point}」未到达"
         ) from None
+
+
+def _receive_text_in_portal(ws, timeout: float, wait_point: str) -> str:
+    """Apply an async timeout while the TestClient portal is responsive."""
+    portal = getattr(ws, "portal", None)
+    if portal is None:
+        raise AssertionError("WebSocket test session has no portal")
+    send_rx = getattr(ws, "_send_rx", None)
+    if send_rx is None:
+        raise AssertionError("WebSocket test session has no receive stream")
+
+    async def bounded_receive() -> str:
+        message = await asyncio.wait_for(send_rx.receive(), timeout)
+        ws._raise_on_close(message)
+        return message["text"]
+
+    try:
+        return portal.call(bounded_receive)
+    except TimeoutError:
+        raise AssertionError(
+            f"WebSocket receive timed out（{timeout:g}s wall-clock deadline）："
+            f"等待点「{wait_point}」未到达"
+        ) from None
+
+
+def bounded_ws_receive(
+    ws,
+    *,
+    timeout: float = WS_RECEIVE_TIMEOUT_SECONDS,
+    wait_point: str,
+) -> str:
+    """同步 Starlette `TestClient` WS 的单次收帧 deadline（#1766）。
+
+    Starlette 1.6.0 的 `WebSocketTestSession.receive_text()` 没有 timeout 形参
+    （`portal.call(self._send_rx.receive)` 同步阻塞在 portal 线程）。两层 deadline：
+    内层在 portal loop 里 `asyncio.wait_for(send_rx.receive(), timeout * 0.8)` ——
+    正常路径的接收 deadline（有效 deadline = 0.8×timeout，如默认 10s→8s）；
+    外层 daemon worker 线程 + `queue.Queue.get(timeout=timeout)` 是 portal 卡死时
+    无法取消 `portal.call` 时的墙钟兜底。超时抛带 `wait_point` 的 `AssertionError`，
+    而不是等 300s 看门狗；`_validate_timeout` 对非法 timeout 抛 `ValueError`。
+
+    上移自 `test_board_broadcaster.py`（#1305 的 `_receive_text_within` /
+    `_receive_text_in_portal`）：worker 线程名 `"board-receive"` 是该文件外部契约
+    （`:221` / `:314` / `:379` 按名判存活），不得改名。
+
+    Starlette's private ``portal``, ``_send_rx`` and ``_raise_on_close`` members are
+    used here; re-check this helper when upgrading Starlette. A permanently blocked
+    portal cannot cancel the daemon worker's synchronous ``portal.call``. Tests that
+    exercise that case must run in a child process supervised and terminated by the
+    pytest parent.
+    """
+    _validate_timeout(timeout)
+
+    result: queue.Queue[str | Exception] = queue.Queue(maxsize=1)
+
+    def receive() -> None:
+        try:
+            result.put(_receive_text_in_portal(ws, timeout * 0.8, wait_point))
+        except Exception as exc:  # noqa: BLE001 - propagate receive failures
+            result.put(exc)
+
+    worker = threading.Thread(target=receive, daemon=True, name="board-receive")
+    worker.start()
+    try:
+        outcome = result.get(timeout=timeout)
+    except queue.Empty:
+        raise AssertionError(
+            f"WebSocket receive exceeded its {timeout:g}s wall-clock deadline："
+            f"等待点「{wait_point}」未到达"
+        ) from None
+    if isinstance(outcome, Exception):
+        raise outcome
+    return outcome
 
 
 def create_session(

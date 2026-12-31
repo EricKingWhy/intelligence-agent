@@ -40,6 +40,7 @@ from agent_harness.config import Settings
 from agent_harness.web.app import create_app
 from agent_harness.web.wire_safety import lone_surrogate_path
 from tests.scripted_model import ScriptedModel
+from tests.web import _harness as harness
 
 JSON_HDR = {"content-type": "application/json"}
 
@@ -215,7 +216,9 @@ def test_ws_send_message_lone_surrogate_is_refused_with_error_frame(
         ws.send_text(
             json.dumps({"type": "send_message", "session_id": sid, "content": LONE_HIGH})
         )
-        frame = json.loads(ws.receive_text())
+        frame = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS lone surrogate 帧的 error 帧")
+        )
 
     assert frame["type"] == "error", frame
     assert events.read_bytes() == before, "被拒帧不得留下任何副作用"
@@ -232,7 +235,9 @@ def test_ws_send_message_legal_cjk_emoji_still_launches(
         ws.send_text(
             json.dumps({"type": "send_message", "session_id": sid, "content": CJK_EMOJI})
         )
-        frame = json.loads(ws.receive_text())
+        frame = json.loads(
+            harness.bounded_ws_receive(ws, wait_point="WS 合法 CJK/emoji 帧的响应帧")
+        )
 
     assert frame["type"] != "error", frame
 

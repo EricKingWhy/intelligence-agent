@@ -17,6 +17,7 @@ from starlette.websockets import WebSocketDisconnect
 from agent_harness.config import Settings
 from agent_harness.web.app import create_app
 from agent_harness.web.projects import check_trusted_host, require_trusted_origin
+from tests.web import _harness as harness
 
 _LOCAL_ORIGIN = "http://localhost:5173"
 _LOCAL_HOST = "127.0.0.1:8000"
@@ -222,7 +223,11 @@ def test_extra_origin_and_host_require_explicit_configuration(tmp_path: Path) ->
             },
         ) as websocket:
             websocket.send_text(json.dumps({"type": "ping"}))
-            assert json.loads(websocket.receive_text())["type"] == "pong"
+            assert json.loads(
+                harness.bounded_ws_receive(
+                    websocket, wait_point="显式配置的跨源 WS ping 的 pong 帧"
+                )
+            )["type"] == "pong"
 
         not_configured = client.get(
             _PRIVATE_PATH,
@@ -316,4 +321,8 @@ def test_websocket_central_boundary_rejects_forged_host(tmp_path: Path) -> None:
             headers={"Host": _LOCAL_HOST, "Origin": _LOCAL_ORIGIN},
         ) as websocket:
             websocket.send_text(json.dumps({"type": "ping"}))
-            assert json.loads(websocket.receive_text())["type"] == "pong"
+            assert json.loads(
+                harness.bounded_ws_receive(
+                    websocket, wait_point="本机 Host WS ping 的 pong 帧"
+                )
+            )["type"] == "pong"

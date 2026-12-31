@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from agent_harness.config import Settings
 from agent_harness.web.app import create_app
+from tests.web import _harness as harness
 
 
 @pytest.fixture
@@ -247,7 +248,7 @@ class TestWebSocketBasics:
         _, client = app_and_client
         with client.websocket_connect("/api/ws") as ws:
             ws.send_text(json.dumps({"type": "ping"}))
-            msg = ws.receive_text()
+            msg = harness.bounded_ws_receive(ws, wait_point="WS 建连后 ping 的 pong 帧")
             payload = json.loads(msg)
             assert payload["type"] == "pong"
 
@@ -256,7 +257,7 @@ class TestWebSocketBasics:
         _, client = app_and_client
         with client.websocket_connect("/api/ws") as ws:
             ws.send_text(json.dumps({"type": "subscribe", "session_id": "nonexistent"}))
-            msg = ws.receive_text()
+            msg = harness.bounded_ws_receive(ws, wait_point="WS subscribe 不存在会话的 error 帧")
             payload = json.loads(msg)
             assert payload["type"] == "error"
 
@@ -265,7 +266,7 @@ class TestWebSocketBasics:
         _, client = app_and_client
         with client.websocket_connect("/api/ws") as ws:
             ws.send_text("not json at all")
-            msg = ws.receive_text()
+            msg = harness.bounded_ws_receive(ws, wait_point="WS 非法 JSON 的 error 帧")
             payload = json.loads(msg)
             assert payload["type"] == "error"
             assert "invalid JSON" in payload["message"]
@@ -276,7 +277,7 @@ class TestWebSocketBasics:
         with client.websocket_connect("/api/ws") as ws:
             ws.send_text(json.dumps({"type": "unknown_command"}))
             ws.send_text(json.dumps({"type": "ping"}))
-            msg = ws.receive_text()
+            msg = harness.bounded_ws_receive(ws, wait_point="WS 未知消息类型后 ping 的 pong 帧")
             payload = json.loads(msg)
             assert payload["type"] == "pong"
 
@@ -289,12 +290,12 @@ class TestWebSocketMultisession:
         _, client = app_and_client
         with client.websocket_connect("/api/ws") as ws:
             ws.send_text(json.dumps({"type": "subscribe", "session_id": "sess-a"}))
-            msg1 = ws.receive_text()
+            msg1 = harness.bounded_ws_receive(ws, wait_point="WS 多会话订阅第一个 error 帧")
             payload1 = json.loads(msg1)
             assert payload1["type"] == "error"
 
             ws.send_text(json.dumps({"type": "subscribe", "session_id": "sess-b"}))
-            msg2 = ws.receive_text()
+            msg2 = harness.bounded_ws_receive(ws, wait_point="WS 多会话订阅第二个 error 帧")
             payload2 = json.loads(msg2)
             assert payload2["type"] == "error"
 
@@ -303,10 +304,10 @@ class TestWebSocketMultisession:
         _, client = app_and_client
         with client.websocket_connect("/api/ws") as ws:
             ws.send_text(json.dumps({"type": "subscribe", "session_id": "nope"}))
-            ws.receive_text()  # error frame
+            harness.bounded_ws_receive(ws, wait_point="WS subscribe 后 error 帧")  # error frame
 
             ws.send_text(json.dumps({"type": "ping"}))
-            msg = ws.receive_text()
+            msg = harness.bounded_ws_receive(ws, wait_point="WS subscribe 后 ping 的 pong 帧")
             payload = json.loads(msg)
             assert payload["type"] == "pong"
 
@@ -324,11 +325,11 @@ class TestWebSocketDisconnectCleanup:
         _, client = app_and_client
         with client.websocket_connect("/api/ws") as ws:
             ws.send_text(json.dumps({"type": "ping"}))
-            ws.receive_text()
+            harness.bounded_ws_receive(ws, wait_point="WS 断连前 ping 的帧")
         # 断开后再次建连验证服务端仍然正常
         with client.websocket_connect("/api/ws") as ws2:
             ws2.send_text(json.dumps({"type": "ping"}))
-            msg = ws2.receive_text()
+            msg = harness.bounded_ws_receive(ws2, wait_point="WS 重连后 ping 的 pong 帧")
             payload = json.loads(msg)
             assert payload["type"] == "pong"
 
