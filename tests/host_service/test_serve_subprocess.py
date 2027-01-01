@@ -31,6 +31,8 @@ from agent_harness.host_service import (
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _STARTUP_TIMEOUT = 90.0
 _POLL_INTERVAL = 0.1
+#: #1767：等 lock holder 写出持锁 sentinel 的上界（原先裸 `stdout.readline()` 无界）。
+_LOCK_HOLDER_WAIT_SECONDS = 10.0
 
 
 def _serve_env(root: Path, tokfile: Path, **overrides: str) -> dict[str, str]:
@@ -72,13 +74,17 @@ def _spawn_serve(root: Path, tokfile: Path, **overrides: str) -> subprocess.Pope
     )
 
 
-def _spawn_lock_holder(root: Path) -> subprocess.Popen[bytes]:
-    """占锁但不发布端点的进程 = 在途 CLI 写者（无端点可附着）。"""
+def _spawn_lock_holder(root: Path, sentinel: Path) -> subprocess.Popen[bytes]:
+    """占锁但不发布端点的进程 = 在途 CLI 写者（无端点可附着）。
+
+    #1767：持锁后写 sentinel 文件（替代 print 到 stdout——管道同步读无 timeout）。
+    """
     script = (
         "import sys, time\n"
+        "from pathlib import Path\n"
         "from agent_harness.instance_lock import InstanceLock\n"
         f"InstanceLock({str(root)!r}).acquire()\n"
-        "print('locked', flush=True)\n"
+        f"Path({str(sentinel)!r}).write_text('locked')\n"
         "time.sleep(60)\n"
     )
     return subprocess.Popen(
@@ -276,9 +282,17 @@ def test_stale_endpoint_then_cold_start_recovers(workspace: Path, tmp_path: Path
 
 
 def test_lock_held_by_live_writer_refuses_cold_start(workspace: Path, tmp_path: Path) -> None:
-    holder = _spawn_lock_holder(workspace)
+    sentinel = tmp_path / "lock-holder.locked"
+    holder = _spawn_lock_holder(workspace, sentinel)
     try:
-        holder.stdout.readline()  # 等占用者确认已持锁
+        _wait_predicate(
+            lambda: sentinel.exists(),
+            timeout=_LOCK_HOLDER_WAIT_SECONDS,
+            message=(
+                "等占用者确认已持锁：lock holder "
+                f"{_LOCK_HOLDER_WAIT_SECONDS:g}s 内未写出持锁 sentinel"
+            ),
+        )
         serve = _spawn_serve(workspace, tmp_path / "tokens.json", AGENT_HARNESS_ATTACH_WAIT_SECONDS="3")
         try:
             # 锁在活进程手里且无端点可附着 → 二次检查超时 → 响亮拒绝（exit 2），不强抢。
@@ -508,3 +522,41 @@ def test_serve_reuses_old_data_root_in_place(workspace: Path, tmp_path: Path) ->
     after = _snapshot_files(workspace)
     missing = before - after
     assert not missing, f"服务启动/停机删除了既有数据：{sorted(missing)[:5]}"
+
+
+# ── #1767 反控：等持锁确认被违反时必须在有限时间失败并点名等待点 ─────────────
+
+
+def _spawn_silent_lock_holder(_root: Path, _sentinel: Path) -> subprocess.Popen[bytes]:
+    """#1767 AC2 替身：活着但不写 sentinel、也不向 stdout 输出（sleep 3600）。
+
+    签名须与 `_spawn_lock_holder` 一致（monkeypatch 替换），本替身故意不写 sentinel。
+    """
+    return subprocess.Popen(
+        [sys.executable, "-u", "-c", "import time\ntime.sleep(3600)\n"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def test_lock_holder_wait_is_bounded_when_sentinel_never_appears(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1767 AC2 反控：holder 不写 sentinel → 短 timeout 内 pytest.fail 且点名等待点。"""
+    monkeypatch.setattr(
+        sys.modules[__name__], "_LOCK_HOLDER_WAIT_SECONDS", 0.3,
+    )
+    monkeypatch.setattr(
+        sys.modules[__name__], "_spawn_lock_holder", _spawn_silent_lock_holder,
+    )
+    started = time.monotonic()
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        test_lock_held_by_live_writer_refuses_cold_start(workspace, tmp_path)
+    elapsed = time.monotonic() - started
+
+    message = str(excinfo.value)
+    assert elapsed < 5.0, (
+        f"等占用者确认已持锁 没被 0.3s deadline 截住：{elapsed:.1f}s 才失败"
+    )
+    assert "等占用者确认已持锁" in message, f"未点名等待点：{message}"
+    assert "sentinel" in message, message

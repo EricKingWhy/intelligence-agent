@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import signal
 import sqlite3
@@ -606,6 +607,61 @@ class TestToolContentPrefix:
 # ------------------------------------------------------------------- AC5 ---
 
 
+#: #1767：等子进程输出进度字节的有界读（原 read(40-seen) 在两次 read 之间判 deadline，
+#: 读本身无界；stderr.read() 在失败路径读活子进程也无界）。
+_PROGRESS_WAIT_POINT = "等子进程输出 40 字节进度"
+_PROGRESS_READ_TIMEOUT_SECONDS = 30.0
+
+
+def _stderr_after_kill(proc: subprocess.Popen[bytes]) -> str:
+    """#1767 P3：读失败诊断前先收尸（kill + 10s 有界 wait 后管道 EOF 即返）。"""
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGKILL)
+        proc.wait(timeout=10)
+    return proc.stderr.read().decode() if proc.stderr else "no progress"
+
+
+def _read_progress_bounded(
+    proc: subprocess.Popen[bytes],
+    *,
+    target: int,
+    timeout: float,
+    wait_point: str,
+) -> int:
+    """#1767 P2：有界读 stdout 进度字节（同步 Popen 不变，daemon 读线程 + queue 墙钟兜底）。
+
+    读线程里阻塞的 `proc.stdout.read()` 由主线程 `queue.get(timeout=timeout)` 兜住；
+    超时显式转译成带等待点与 timeout 的 `AssertionError`（不是挂死等 300s 看门狗）。
+    """
+    result: queue.Queue[int | Exception] = queue.Queue(maxsize=1)
+
+    def read_progress() -> None:
+        try:
+            seen = 0
+            while seen < target:
+                chunk = proc.stdout.read(target - seen)
+                if not chunk:
+                    break
+                seen += len(chunk)
+            result.put(seen)
+        except Exception as exc:  # noqa: BLE001 - propagate read failures
+            result.put(exc)
+
+    worker = threading.Thread(
+        target=read_progress, daemon=True, name="archive-progress-read",
+    )
+    worker.start()
+    try:
+        outcome = result.get(timeout=timeout)
+    except queue.Empty:
+        raise AssertionError(
+            f"等待点「{wait_point}」超时：{timeout:g}s 内子进程输出未达 {target} 字节"
+        ) from None
+    if isinstance(outcome, Exception):
+        raise outcome
+    return outcome
+
+
 class TestConcurrencyAndCrash:
     def test_concurrent_writers_lose_nothing(self, archive: SessionArchive) -> None:
         """AC5：`messages.id` 自增序 == 写入提交序（记录与 append 同处一个临界区）。"""
@@ -676,14 +732,21 @@ class TestConcurrencyAndCrash:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
         )
         try:
-            deadline = time.time() + 30
-            seen = 0
-            while seen < 40 and time.time() < deadline:
-                chunk = proc.stdout.read(40 - seen)
-                if not chunk:
-                    break
-                seen += len(chunk)
-            assert seen >= 40, proc.stderr.read().decode() if proc.stderr else "no progress"
+            try:
+                seen = _read_progress_bounded(
+                    proc,
+                    target=40,
+                    timeout=_PROGRESS_READ_TIMEOUT_SECONDS,
+                    wait_point=_PROGRESS_WAIT_POINT,
+                )
+            except AssertionError as exc:
+                raise AssertionError(
+                    f"{exc}；stderr={_stderr_after_kill(proc)}"
+                ) from None
+            assert seen >= 40, (
+                f"等待点「{_PROGRESS_WAIT_POINT}」：仅收到 {seen} 字节；"
+                f"stderr={_stderr_after_kill(proc)}"
+            )
         finally:
             proc.send_signal(signal.SIGKILL)
             proc.wait(timeout=10)
@@ -701,6 +764,84 @@ class TestConcurrencyAndCrash:
         assert rows >= 40
         reopened = SessionArchive(db_path, cjk_so_path=cjk_so)
         assert reopened.get_messages("k")
+
+
+#: #1767 AC2 反控：静默子进程（不输出、不退出）+ 带 stderr 的活子进程。
+class TestProgressReadIsBounded:
+    def test_progress_read_fails_within_deadline_when_child_stays_silent(self) -> None:
+        """#1767 AC2 反控：子进程不输出不退出 → 短 deadline 内 AssertionError 点名等待点。"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(3600)"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            started = time.monotonic()
+            with pytest.raises(AssertionError) as excinfo:
+                _read_progress_bounded(
+                    proc, target=40, timeout=0.3, wait_point=_PROGRESS_WAIT_POINT,
+                )
+            elapsed = time.monotonic() - started
+
+            message = str(excinfo.value)
+            assert elapsed < 5.0, (
+                f"等子进程输出 40 字节进度 没被 0.3s deadline 截住：{elapsed:.1f}s 才失败"
+            )
+            assert _PROGRESS_WAIT_POINT in message, f"未点名等待点：{message}"
+            assert "0.3s" in message, message
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+
+    def test_progress_read_returns_seen_on_eof_when_child_exits(self) -> None:
+        """#1767 AC2 正常路径：子进程已死（部分输出后退出）→ EOF 正常返回 seen。"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdout.write('abcde'); sys.stdout.flush()"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            started = time.monotonic()
+            seen = _read_progress_bounded(
+                proc, target=40, timeout=10.0, wait_point=_PROGRESS_WAIT_POINT,
+            )
+            elapsed = time.monotonic() - started
+            assert seen == 5, f"EOF 前已读 5 字节，实得 {seen}"
+            assert elapsed < 5.0, f"子进程已退出仍慢了：{elapsed:.1f}s"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+
+    @pytest.mark.skipif(
+        not sys.platform.startswith("linux"),
+        reason="#1767 AC2 反控用 signal.SIGKILL 收尸（POSIX-only）",
+    )
+    def test_stderr_diagnostic_is_bounded_for_live_child(self) -> None:
+        """#1767 AC2 反控 P3：活子进程的 stderr 诊断必须先收尸再读，不得挂死。"""
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import sys, time; sys.stderr.write('boom'); sys.stderr.flush(); time.sleep(3600)",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            started = time.monotonic()
+            with pytest.raises(AssertionError) as excinfo:
+                _read_progress_bounded(
+                    proc, target=40, timeout=0.3, wait_point=_PROGRESS_WAIT_POINT,
+                )
+            diagnostic = _stderr_after_kill(proc)
+            elapsed = time.monotonic() - started
+
+            assert "boom" in diagnostic, f"失败诊断丢了 stderr：{diagnostic!r}"
+            assert proc.poll() is not None, "读 stderr 前应先收尸"
+            assert _PROGRESS_WAIT_POINT in str(excinfo.value)
+            assert elapsed < 5.0, f"活子进程 stderr 诊断挂住：{elapsed:.1f}s"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
 
 
 # ------------------------------------------------------------------- AC6 ---
