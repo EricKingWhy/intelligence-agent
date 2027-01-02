@@ -67,18 +67,6 @@ def _parse(line: str) -> dict:
     return json.loads(line.removeprefix("data:").strip())
 
 
-async def _read_until(stream, predicate, deadline_seconds: float = 8.0) -> dict | None:
-    """从 SSE 响应流读到 predicate(frame) 为真的帧；超时返 None。"""
-    async with asyncio.timeout(deadline_seconds):
-        async for line in stream:
-            if not line.startswith("data:"):
-                continue
-            frame = _parse(line)
-            if predicate(frame):
-                return frame
-    return None
-
-
 @pytest.mark.asyncio
 async def test_interactive_approval_pauses_and_resolves(tmp_path, monkeypatch):
     """workspace-write + DANGER 工具 → emit approval-requested + run 暂停 +

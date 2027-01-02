@@ -1,3 +1,6 @@
+import asyncio
+import time
+
 import pytest
 from mcp.shared.auth import (
     OAuthClientInformationFull,
@@ -38,6 +41,25 @@ def _metadata(**overrides):
     }
     values.update(overrides)
     return OAuthMetadata(**values)
+
+
+async def _await_queue(queue, *, wait_point: str, timeout: float = 5.0):
+    """有界等队列出队；超时抛带等待点的 AssertionError（#1768）。"""
+    try:
+        return await asyncio.wait_for(queue.get(), timeout=timeout)
+    except TimeoutError:
+        raise AssertionError(f"{wait_point} 等待超时（{timeout}s）") from None
+
+
+def _raise_flow_exceptions(results):
+    """把 gather(..., return_exceptions=True) 收集的 flow 异常重新抛出（#1768）。
+
+    正常路径实测结果为 [None, None]（drive_flow 内已吞 StopAsyncIteration，无良性异常项），
+    故不做过滤；Q1 的 AssertionError 超时不再被静默吞掉。
+    """
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 @pytest.mark.asyncio
@@ -556,7 +578,9 @@ async def test_queued_oauth_flow_does_not_extend_an_expired_token(monkeypatch):
         try:
             outgoing = await anext(flow)
             await requests.put((name, outgoing))
-            response = await responses[name].get()
+            response = await _await_queue(
+                responses[name], wait_point="等 drive_flow 取回响应"
+            )
             try:
                 await flow.asend(response)
             except StopAsyncIteration:
@@ -579,19 +603,53 @@ async def test_queued_oauth_flow_does_not_extend_an_expired_token(monkeypatch):
     storage.release_metadata_read.set()
 
     try:
-        leader_name, leader_request = await requests.get()
+        leader_name, leader_request = await _await_queue(
+            requests, wait_point="等 leader flow 的请求入队"
+        )
         assert leader_request.headers.get("authorization") == "Bearer short-lived"
         initial_expiry = provider.context.token_expiry_time
         clock.now = 1011.0
         await responses[leader_name].put(httpx2.Response(403))
-        waiting_name, waiting_request = await requests.get()
+        waiting_name, waiting_request = await _await_queue(
+            requests, wait_point="等第二个 flow 的请求入队"
+        )
         assert waiting_name != leader_name
         assert waiting_request.headers.get("authorization") is None
         assert provider.context.token_expiry_time == initial_expiry
     finally:
         await responses["first"].put(httpx2.Response(403))
         await responses["second"].put(httpx2.Response(403))
-        await asyncio.gather(first_task, second_task, return_exceptions=True)
+        flow_results = await asyncio.gather(first_task, second_task, return_exceptions=True)
+    _raise_flow_exceptions(flow_results)
+
+
+@pytest.mark.asyncio
+async def test_await_queue_fails_within_timeout_naming_the_wait_point():
+    queue = asyncio.Queue()
+    started = time.monotonic()
+    with pytest.raises(AssertionError) as error:
+        await _await_queue(queue, wait_point="反控等待点", timeout=0.3)
+    assert "反控等待点" in str(error.value)
+    assert "0.3s" in str(error.value)
+    assert time.monotonic() - started < 5.0
+
+
+@pytest.mark.asyncio
+async def test_await_queue_returns_a_put_item():
+    queue = asyncio.Queue()
+    await queue.put(("name", "request"))
+    assert await _await_queue(queue, wait_point="反控等待点", timeout=5.0) == ("name", "request")
+
+
+@pytest.mark.asyncio
+async def test_flow_exceptions_are_not_silently_swallowed():
+    async def failing_flow():
+        raise AssertionError("等 drive_flow 取回响应 等待超时（0.3s）")
+
+    assert _raise_flow_exceptions([None, None]) is None
+    results = await asyncio.gather(failing_flow(), asyncio.sleep(0), return_exceptions=True)
+    with pytest.raises(AssertionError, match="等 drive_flow 取回响应 等待超时"):
+        _raise_flow_exceptions(results)
 
 
 @pytest.mark.asyncio
